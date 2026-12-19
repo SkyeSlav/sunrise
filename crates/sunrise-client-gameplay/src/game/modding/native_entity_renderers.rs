@@ -163,7 +163,6 @@ impl EntityRendererTable {
             experience_orb: None,
             painting: None,
             item_frame: None,
-            dragon_fireball: None,
             glow_item_frame: None,
             dragon_fireball: None,
             general: vec![None; general.len()],
