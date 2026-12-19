@@ -71,7 +71,7 @@ jobs:
           echo "fmt: ${{ steps.fmt.outcome }}"
           echo "check: ${{ steps.check.outcome }}"
           echo "clippy: ${{ steps.clippy.outcome }}"
-          echo "test(${inputs.test_filter}): ${{ steps.test.outcome }}"
+          echo "test: ${{ steps.test.outcome }}"
           df -h . | tail -1
           du -sh target 2>/dev/null || true
           if [ "${{ steps.fmt.outcome }}" != success ] || [ "${{ steps.check.outcome }}" != success ] || [ "${{ steps.clippy.outcome }}" != success ]; then exit 1; fi
