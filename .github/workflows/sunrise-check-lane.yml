@@ -1,0 +1,78 @@
+name: Sunrise check lane
+# Standing check lane for open Sunrise wave PR branches (fork only).
+# Dispatch with a branch name; runs fmt/check/clippy/resolve-test legs
+# on pinned Rust 1.99.1 (matches local proof claims; repo has no pin).
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch on this fork to check"
+        required: true
+        type: string
+      test_filter:
+        description: "cargo test filter (substring), empty to skip test leg"
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: sunrise-check-lane-${{ inputs.branch }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+      - name: Show head
+        run: git log -1 --format='%H %s' && df -h . | tail -1
+      - name: Install pinned Rust 1.99.1
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.99.1
+          rustc --version && cargo --version && cargo clippy --version
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sunrise-check-1.99.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sunrise-check-1.99.1-
+      - name: fmt
+        id: fmt
+        continue-on-error: true
+        run: time cargo fmt --all -- --check
+      - name: check vocab and gameplay all targets
+        id: check
+        continue-on-error: true
+        run: time cargo check -p sunrise-mod-vocab -p sunrise-client-gameplay --all-targets
+      - name: clippy vocab and gameplay all targets
+        id: clippy
+        continue-on-error: true
+        run: time cargo clippy -p sunrise-mod-vocab -p sunrise-client-gameplay --all-targets -- -D warnings
+      - name: resolve test
+        id: test
+        if: inputs.test_filter != ''
+        continue-on-error: true
+        run: time cargo test -p sunrise-client-gameplay --lib ${{ inputs.test_filter }}
+      - name: Summary
+        if: always()
+        run: |
+          echo "branch: ${{ inputs.branch }}"
+          echo "fmt: ${{ steps.fmt.outcome }}"
+          echo "check: ${{ steps.check.outcome }}"
+          echo "clippy: ${{ steps.clippy.outcome }}"
+          echo "test(${inputs.test_filter}): ${{ steps.test.outcome }}"
+          df -h . | tail -1
+          du -sh target 2>/dev/null || true
+          if [ "${{ steps.fmt.outcome }}" != success ] || [ "${{ steps.check.outcome }}" != success ] || [ "${{ steps.clippy.outcome }}" != success ]; then exit 1; fi
+          if [ -n "${{ inputs.test_filter }}" ] && [ "${{ steps.test.outcome }}" != success ]; then exit 1; fi
