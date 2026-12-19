@@ -1432,10 +1432,9 @@ impl ClientGame<'_> {
                 // outline marking stays around the replacement; shadow, fire and the name tag
                 // stay on the replica route. On failure the vanilla draw below is unchanged.
                 let kind = shows.kind();
-                let resolved =
-                    super::native_entity_renderers::block_item_display_renderer(
-                        shows == Shows::Block,
-                    );
+                let resolved = super::native_entity_renderers::block_item_display_renderer(
+                    shows == Shows::Block,
+                );
                 if resolved.is_some()
                     || super::native_render_state_modifiers::has_render_state_modifiers(kind)
                 {
@@ -1477,9 +1476,10 @@ impl ClientGame<'_> {
                                 height: d.height,
                                 glow_color: d.glow_color,
                                 block: shown_block.and_then(|state| {
-                                    sunrise_gameplay_common::game::api_values::block_state::current()
-                                        .ok()
-                                        .and_then(|index| index.to_api(state).ok())
+                                    sunrise_gameplay_common::game::api_values::block_state::current(
+                                    )
+                                    .ok()
+                                    .and_then(|index| index.to_api(state).ok())
                                 }),
                                 item: shown_item.as_ref().and_then(|stack| {
                                     use sunrise_gameplay_common::game::api_values::TryIntoApi;

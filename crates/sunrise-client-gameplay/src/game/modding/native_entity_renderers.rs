@@ -398,8 +398,7 @@ impl crate::game::ClientGame<'_> {
         let any_experience_orb = table.experience_orb.is_some();
         let any_painting = table.painting.is_some();
         let any_item_frame = table.item_frame.is_some() || table.glow_item_frame.is_some();
-        let any_block_item_display =
-            table.block_display.is_some() || table.item_display.is_some();
+        let any_block_item_display = table.block_display.is_some() || table.item_display.is_some();
         let any_general = table.general.iter().any(Option::is_some);
         *TABLE.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(table));
         ANY_LIVING.store(any_living, Ordering::Relaxed);
