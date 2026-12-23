@@ -1339,14 +1339,19 @@ impl crate::game::ClientGame<'_> {
                     }
                     let raw = raw_key
                         .as_deref()
-                        .and_then(keybinds::key_code)
-                        .or_else(|| keybinds::key_code(&key));
+                        .and_then(super::input_trace::parse_unnamed_raw_identity)
+                        .or_else(|| {
+                            raw_key
+                                .as_deref()
+                                .and_then(keybinds::key_code)
+                                .or_else(|| keybinds::key_code(&key))
+                                .map(winit::keyboard::PhysicalKey::Code)
+                        });
                     let hold = raw
                         .and_then(|raw| {
-                            self.client.held_keys.remove(&(
-                                winit::keyboard::PhysicalKey::Code(raw),
-                                sunrise_client::held::Source::Agent,
-                            ))
+                            self.client
+                                .held_keys
+                                .remove(&(raw, sunrise_client::held::Source::Agent))
                         })
                         .unwrap_or_else(|| {
                             let identities = std::iter::once(key.as_str())
@@ -1378,8 +1383,14 @@ impl crate::game::ClientGame<'_> {
                 };
                 let raw = raw_key
                     .as_deref()
-                    .and_then(keybinds::key_code)
-                    .unwrap_or(dispatch);
+                    .and_then(super::input_trace::parse_unnamed_raw_identity)
+                    .or_else(|| {
+                        raw_key
+                            .as_deref()
+                            .and_then(keybinds::key_code)
+                            .map(winit::keyboard::PhysicalKey::Code)
+                    })
+                    .unwrap_or(winit::keyboard::PhysicalKey::Code(dispatch));
                 if let Err(error) = self.control_key(lp, raw, dispatch, &key, &action, event_loop) {
                     log::warn!("Sunrise: replay: key {key} {action}: {error}");
                 }
@@ -1470,8 +1481,6 @@ impl crate::game::ClientGame<'_> {
         &mut self,
         lp: &mut crate::game::ClientTurn,
     ) {
-        self.clear_device_keys();
-        self.client.physical_keys.clear();
         // A reset drops every replay hold, so retire what each one acquired instead of orphaning it: a later release finds no hold and cannot retire its mapping. One hold at a time, so the ownership guards still see the holds that remain — a keyboard hold from before the replay survives it, and a mapping the keyboard still owns is never retired by the replay's reset.
         let agent_keys: Vec<winit::keyboard::PhysicalKey> = self
             .client
@@ -1494,10 +1503,13 @@ impl crate::game::ClientGame<'_> {
         }
         self.client.physical_buttons.clear();
         self.client.gui_margin_buttons.clear();
-        self.set_mapping_held("key.attack", false);
-        self.set_mapping_held("key.use", false);
-        self.client.modifiers = winit::keyboard::ModifiersState::empty();
-        self.client.debug_keys.modifier_down = false;
+        // Surviving keyboard holds keep their shared mapping, modifier and debug state; only unowned state clears.
+        if self.client.held_keys.is_empty() {
+            self.set_mapping_held("key.attack", false);
+            self.set_mapping_held("key.use", false);
+            self.client.modifiers = winit::keyboard::ModifiersState::empty();
+            self.client.debug_keys.modifier_down = false;
+        }
     }
 
     pub(in crate::game::client_side) fn finish_replay(

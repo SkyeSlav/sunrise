@@ -13,8 +13,56 @@ use serde_json::json;
 use sunrise_client::{keybinds, window::PointerSample};
 use winit::{
     event::{ElementState, MouseScrollDelta, WindowEvent},
-    keyboard::PhysicalKey,
+    keyboard::{NativeKeyCode, PhysicalKey},
 };
+
+/// Stable per-trace identity for a physical key vanilla does not name, so replay holds it apart from a named key with the same dispatch.
+pub(in crate::game::client_side) fn unnamed_raw_identity(physical: PhysicalKey) -> Option<String> {
+    match physical {
+        PhysicalKey::Unidentified(NativeKeyCode::Xkb(code)) => Some(format!("unnamed:xkb:{code}")),
+        PhysicalKey::Unidentified(NativeKeyCode::MacOS(code)) => {
+            Some(format!("unnamed:macos:{code}"))
+        }
+        PhysicalKey::Unidentified(NativeKeyCode::Windows(code)) => {
+            Some(format!("unnamed:windows:{code}"))
+        }
+        PhysicalKey::Unidentified(NativeKeyCode::Android(code)) => {
+            Some(format!("unnamed:android:{code}"))
+        }
+        PhysicalKey::Unidentified(NativeKeyCode::Unidentified) => {
+            Some("unnamed:unidentified".to_owned())
+        }
+        PhysicalKey::Code(_) => None,
+    }
+}
+
+/// Inverse of [`unnamed_raw_identity`]; `None` for a named raw key.
+pub(in crate::game::client_side) fn parse_unnamed_raw_identity(raw: &str) -> Option<PhysicalKey> {
+    let rest = raw.strip_prefix("unnamed:")?;
+    if rest == "unidentified" {
+        return Some(PhysicalKey::Unidentified(NativeKeyCode::Unidentified));
+    }
+    let (platform, code) = rest.split_once(':')?;
+    match platform {
+        "xkb" => code
+            .parse()
+            .ok()
+            .map(|code| PhysicalKey::Unidentified(NativeKeyCode::Xkb(code))),
+        "macos" => code
+            .parse()
+            .ok()
+            .map(|code| PhysicalKey::Unidentified(NativeKeyCode::MacOS(code))),
+        "windows" => code
+            .parse()
+            .ok()
+            .map(|code| PhysicalKey::Unidentified(NativeKeyCode::Windows(code))),
+        "android" => code
+            .parse()
+            .ok()
+            .map(|code| PhysicalKey::Unidentified(NativeKeyCode::Android(code))),
+        _ => None,
+    }
+}
 
 pub(in crate::game) use sunrise_client_gameplay::input_trace::{
     HELP, InputOrigin, InputTrace, TraceEvent, TraceKind, is_read_only, is_session_command,
@@ -116,6 +164,7 @@ impl crate::game::ClientGame<'_> {
         repeat: bool,
         is_synthetic: bool,
         raw_name: Option<&str>,
+        raw_physical: PhysicalKey,
     ) {
         if origin == InputOrigin::Agent || !self.tracing_input() {
             return;
@@ -143,7 +192,10 @@ impl crate::game::ClientGame<'_> {
                 key: name.to_owned(),
                 action: action.to_owned(),
                 cleanup: false,
-                raw_key: raw_name.filter(|raw| *raw != name).map(str::to_owned),
+                raw_key: raw_name
+                    .filter(|raw| *raw != name)
+                    .map(str::to_owned)
+                    .or_else(|| unnamed_raw_identity(raw_physical)),
                 retired: Vec::new(),
             },
         );
@@ -177,6 +229,7 @@ impl crate::game::ClientGame<'_> {
                     event.repeat,
                     *is_synthetic,
                     raw_name,
+                    event.physical_key,
                 );
             }
             WindowEvent::MouseInput { state, button, .. } => self.note_input(
@@ -205,5 +258,19 @@ impl crate::game::ClientGame<'_> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod unnamed_identity_tests {
+    use super::*;
+
+    #[test]
+    fn unnamed_raw_identity_round_trips_apart_from_named_keys() {
+        let unnamed = PhysicalKey::Unidentified(NativeKeyCode::Xkb(1));
+        let encoded = unnamed_raw_identity(unnamed).expect("unnamed identity");
+        assert_eq!(encoded, "unnamed:xkb:1");
+        assert_eq!(parse_unnamed_raw_identity(&encoded), Some(unnamed));
+        assert_eq!(parse_unnamed_raw_identity("key.keyboard.f3"), None);
     }
 }

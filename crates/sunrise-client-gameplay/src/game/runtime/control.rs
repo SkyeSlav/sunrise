@@ -514,31 +514,20 @@ impl crate::game::ClientGame<'_> {
         }
     }
 
-    /// One control-socket (or replayed) key: `raw` is the physical key the hold is keyed by,
-    /// `dispatch` the code the screens, mappings and debug keys see, `name` the name as typed
-    /// (for the shortcut letter). The socket types on QWERTY, so its raw and dispatch are the
-    /// same key; a replay passes the trace's raw key and dispatch name apart, so its holds
-    /// match the live window path's. The hold is the ownership table's Agent entry for the
-    /// key: a press acquires it, a release retires it, and shared dispatch and mapping state
-    /// retires only when the last owning hold releases. The mappings and `input_key` hear
-    /// the key through `socket_key_input`, called by the caller after this returns.
+    /// One control-socket or replayed key through the Agent ownership table; shared state retires only on the last owning release.
     pub(in crate::game::client_side) fn control_key(
         &mut self,
         lp: &mut crate::game::ClientTurn,
-        raw: KeyCode,
+        raw: winit::keyboard::PhysicalKey,
         dispatch: KeyCode,
         name: &str,
         action: &str,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         use crate::game::client_side::{HeldKey, HeldKeyIdentity};
-        use winit::keyboard::PhysicalKey;
         // A release retires its hold even when the world is gone: a lost release keeps the key down. A tap's down half re-acquires below, and its up half retires that fresh hold.
         if action == "up" || action == "tap" {
-            let hold = self
-                .client
-                .held_keys
-                .remove(&(PhysicalKey::Code(raw), Source::Agent));
+            let hold = self.client.held_keys.remove(&(raw, Source::Agent));
             if action == "up"
                 && let Some(hold) = hold
             {
@@ -569,16 +558,13 @@ impl crate::game::ClientGame<'_> {
         }
         // A press acquires a hold for the table: the dispatch it acquired and the native mapping name that edge registers (the dispatch name, as `socket_key_input` hears it). A fresh down retires a hold the key already owns first; a repeat adds its dispatch identity when it is new.
         if action == "down" || action == "tap" {
-            if let Some(old) = self
-                .client
-                .held_keys
-                .remove(&(PhysicalKey::Code(raw), Source::Agent))
+            if let Some(old) = self.client.held_keys.remove(&(raw, Source::Agent))
                 && let Err(error) = self.cancelled_key_release(lp, &old)
             {
                 self.common.error = Some(error);
             }
             self.client.held_keys.insert(
-                (PhysicalKey::Code(raw), Source::Agent),
+                (raw, Source::Agent),
                 HeldKey {
                     identities: vec![HeldKeyIdentity {
                         dispatch,
@@ -591,7 +577,7 @@ impl crate::game::ClientGame<'_> {
             let hold = self
                 .client
                 .held_keys
-                .entry((PhysicalKey::Code(raw), Source::Agent))
+                .entry((raw, Source::Agent))
                 .or_insert_with(|| HeldKey {
                     identities: Vec::new(),
                     source: Source::Agent,
@@ -642,9 +628,7 @@ impl crate::game::ClientGame<'_> {
                 if !menu_modal && self.debug_key(lp, physical, KeyAction::Press) {
                     if action == "tap" {
                         // The tap's press was consumed: retire its fresh hold before the release steps, or it leaks.
-                        self.client
-                            .held_keys
-                            .remove(&(PhysicalKey::Code(raw), Source::Agent));
+                        self.client.held_keys.remove(&(raw, Source::Agent));
                         self.press_modifier_key(physical, false);
                         if !self.dispatch_owned_by_other_hold(physical)
                             && !self
@@ -668,9 +652,7 @@ impl crate::game::ClientGame<'_> {
             if self.screenshot_shortcut(physical, repeat) {
                 if action == "tap" {
                     // The tap's press was consumed: retire its fresh hold before the release steps, or it leaks.
-                    self.client
-                        .held_keys
-                        .remove(&(PhysicalKey::Code(raw), Source::Agent));
+                    self.client.held_keys.remove(&(raw, Source::Agent));
                     self.finish_control_tap_release(lp, physical);
                 }
                 return Ok(Some(json!({ "ok": true })));
@@ -693,9 +675,7 @@ impl crate::game::ClientGame<'_> {
         }
         if action == "up" || action == "tap" {
             // The tap's down half acquired a fresh hold above; retire it here. A plain up already retired its hold at the top, so this is a no-op for it.
-            self.client
-                .held_keys
-                .remove(&(PhysicalKey::Code(raw), Source::Agent));
+            self.client.held_keys.remove(&(raw, Source::Agent));
             if action == "tap" {
                 self.settle_title_mode(lp);
                 self.finish_control_tap_release(lp, physical);
@@ -1062,21 +1042,40 @@ impl crate::game::ClientGame<'_> {
                     )
                     .into());
                 }
-                self.control_key(lp, key, key, arg(1)?, action, event_loop)
+                self.control_key(
+                    lp,
+                    winit::keyboard::PhysicalKey::Code(key),
+                    key,
+                    arg(1)?,
+                    action,
+                    event_loop,
+                )
             }
             "release" => {
-                self.clear_device_keys();
-                self.client.physical_keys.clear();
-                self.client.held_keys.clear();
+                // Drain only Agent holds through the ownership table; keyboard holds and their shared state survive.
+                let agent_keys: Vec<winit::keyboard::PhysicalKey> = self
+                    .client
+                    .held_keys
+                    .keys()
+                    .filter(|(_, source)| *source == Source::Agent)
+                    .map(|(raw, _)| *raw)
+                    .collect();
+                for raw in agent_keys {
+                    if let Some(hold) = self.client.held_keys.remove(&(raw, Source::Agent))
+                        && let Err(error) = self.cancelled_key_release(lp, &hold)
+                    {
+                        self.common.error = Some(error);
+                    }
+                }
                 self.client.screen_state.0.context_menu_input.clear_agent();
-                self.client.mod_keys.set_all_up();
-                self.client.modifiers = winit::keyboard::ModifiersState::empty();
-                let options = self.toggle_options();
-                self.client
-                    .vanilla_mappings
-                    .set_keys_up_on_focus_loss(options);
-                self.set_mapping_held("key.attack", false);
-                self.set_mapping_held("key.use", false);
+                if self.client.held_keys.is_empty() {
+                    self.clear_device_keys();
+                    self.client.physical_keys.clear();
+                    self.client.mod_keys.set_all_up();
+                    self.client.modifiers = winit::keyboard::ModifiersState::empty();
+                    self.set_mapping_held("key.attack", false);
+                    self.set_mapping_held("key.use", false);
+                }
                 ok()
             }
             "mouse" => {

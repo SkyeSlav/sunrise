@@ -3789,8 +3789,6 @@ impl crate::game::ClientGame<'_> {
             self.client.window_pointer_space.take();
         }
         if let WindowEvent::Focused(false) = event {
-            self.client.modifiers = winit::keyboard::ModifiersState::empty();
-            self.client.physical_keys.clear();
             // A reset drops every keyboard hold, so retire what each one acquired (mappings and device keys especially) instead of orphaning it: a later release finds no hold and cannot retire it. One hold at a time, so the ownership guards still see the holds that remain — the control socket's holds survive focus loss, and a mapping the socket still owns is never retired by the window's drain.
             let keyboard_keys: Vec<winit::keyboard::PhysicalKey> = self
                 .client
@@ -3815,13 +3813,33 @@ impl crate::game::ClientGame<'_> {
             self.client.gui_margin_buttons.clear();
             self.client.drag_button = None;
             self.client.container_buttons.clear();
-            self.client.screen_state.0.context_menu_input.clear();
+            self.client
+                .screen_state
+                .0
+                .context_menu_input
+                .clear_keyboard();
+            // Surviving Agent holds keep shared physical, modifier and debug state; only unowned state clears.
+            if self.client.held_keys.is_empty() {
+                self.client.modifiers = winit::keyboard::ModifiersState::empty();
+                self.client.physical_keys.clear();
+            } else {
+                let owned: Vec<_> = self
+                    .client
+                    .physical_keys
+                    .iter()
+                    .copied()
+                    .filter(|key| self.dispatch_owned_by_other_hold(*key))
+                    .collect();
+                self.client.physical_keys.retain(|key| owned.contains(key));
+            }
             self.mod_browser_focus_lost();
         }
         if let WindowEvent::ModifiersChanged(m) = event {
             self.update_modifiers(m.state());
         }
-        if let WindowEvent::Focused(false) = event {
+        if let WindowEvent::Focused(false) = event
+            && self.client.held_keys.is_empty()
+        {
             self.update_modifiers(winit::keyboard::ModifiersState::empty());
             self.client.debug_keys.reset();
         }
@@ -3876,7 +3894,7 @@ impl crate::game::ClientGame<'_> {
                     || (action != KeyAction::Press
                         && self.context_menu_owns_key(Source::Keyboard, key)))
             {
-                if action == KeyAction::Release {
+                if action == KeyAction::Release && !debug_held_elsewhere {
                     self.debug_key_release_cleanup(key);
                 }
             } else if !debug_held_elsewhere && self.debug_key(lp, key, action) {

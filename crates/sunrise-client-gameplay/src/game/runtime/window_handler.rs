@@ -369,6 +369,13 @@ impl crate::game::ClientGame<'_> {
             && !self.scripted_run()
             && !self.client.unclaimed_window
             && !parts.is_synthetic;
+        // Zero subscribers and no existing hold: no key_pre dispatch, no hold table entry, no identity allocation on this edge.
+        let key_pre_active = real_key
+            && (mod_api::__private::listened(mod_api::HookId::KeyPre)
+                || self
+                    .client
+                    .held_keys
+                    .contains_key(&(parts.physical, sunrise_client::held::Source::Keyboard)));
         // The keymap remaps the physical key for dispatch from the active logical key, the same one `follow_keymap` used on the window event, so the prepare step and the seam agree on one identity; the raw identity stays with `key_pre` and `input_key`.
         let mut physical = parts.physical;
         crate::game::client_side::key_codes::follow_named_keymap(&parts.active, &mut physical);
@@ -378,7 +385,7 @@ impl crate::game::ClientGame<'_> {
             PhysicalKey::Unidentified(_) => None,
         };
         let mut key_input_payload = None;
-        if real_key {
+        if key_pre_active || (real_key && mod_api::__private::listened(mod_api::HookId::InputKey)) {
             let name = raw_name;
             let layout_key =
                 sunrise_client::keybinds::layout_key_name(parts.physical, &parts.logical);
@@ -390,15 +397,17 @@ impl crate::game::ClientGame<'_> {
             };
             let modifiers = glfw_modifiers(self.client.modifiers);
             let mut canceled = false;
-            self.native_key_pre(
-                lp,
-                name.unwrap_or("key.keyboard.unknown"),
-                layout_key,
-                raw_code,
-                action,
-                modifiers,
-                &mut canceled,
-            );
+            if key_pre_active {
+                self.native_key_pre(
+                    lp,
+                    name.unwrap_or("key.keyboard.unknown"),
+                    layout_key,
+                    raw_code,
+                    action,
+                    modifiers,
+                    &mut canceled,
+                );
+            }
             if canceled {
                 if action == mod_api::KeyAction::Release {
                     // The accepted press left a hold; retire exactly what it acquired, not the release edge's remap, then record it so a replay retires the same hold. A release with no hold behind it retires nothing.
@@ -417,7 +426,15 @@ impl crate::game::ClientGame<'_> {
                         if let Some((first, rest)) = dispatch_names.split_first() {
                             let retired: Vec<String> =
                                 rest.iter().map(|name| (*name).to_owned()).collect();
-                            self.trace_vetoed_key_release(origin, first, name, &retired);
+                            let raw_identity = name.map(str::to_owned).or_else(|| {
+                                super::input_trace::unnamed_raw_identity(parts.physical)
+                            });
+                            self.trace_vetoed_key_release(
+                                origin,
+                                first,
+                                raw_identity.as_deref(),
+                                &retired,
+                            );
                         }
                         if let Err(error) = self.cancelled_key_release(lp, &hold) {
                             self.common.error = Some(error);
@@ -437,6 +454,7 @@ impl crate::game::ClientGame<'_> {
             parts.repeat,
             parts.is_synthetic,
             raw_name,
+            parts.physical,
         );
         // The hold goes first: every retirement below consults the table, so the releasing hold must be out of it before anything retires, and a fresh press retires the hold its raw key already owns before the new identities take over.
         let mut released_hold = None;
@@ -458,7 +476,7 @@ impl crate::game::ClientGame<'_> {
             }
         }
         self.track_physical_key(physical, parts.state);
-        if parts.state == ElementState::Pressed {
+        if parts.state == ElementState::Pressed && key_pre_active {
             // The accepted press's identities, kept for the raw hold: a vetoed release retires these, not the release edge's remap. A repeat adds a dispatch identity when the level changed since the press; only a real key registers a native mapping, under the raw name.
             if let PhysicalKey::Code(dispatch) = physical {
                 let identity = HeldKeyIdentity {
@@ -497,6 +515,8 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             // Layout learning runs only on the accepted path: a vetoed press must not mutate the layout's display state.
+            sunrise_client::keybinds::learn_layout_from_parts(physical, &parts.logical);
+        } else if parts.state == ElementState::Pressed {
             sunrise_client::keybinds::learn_layout_from_parts(physical, &parts.logical);
         }
         if let Some(hold) = released_hold {
@@ -907,11 +927,12 @@ impl crate::game::ClientGame<'_> {
         &self,
         dispatch: winit::keyboard::KeyCode,
     ) -> bool {
-        self.client.held_keys.values().any(|hold| {
-            hold.identities
-                .iter()
-                .any(|identity| identity.dispatch == dispatch)
-        })
+        !self.client.held_keys.is_empty()
+            && self.client.held_keys.values().any(|hold| {
+                hold.identities
+                    .iter()
+                    .any(|identity| identity.dispatch == dispatch)
+            })
     }
     /// Whether another active hold with this source still owns this dispatch code.
     pub(in crate::game::client_side) fn dispatch_owned_by_other_hold_with_source(
@@ -929,11 +950,12 @@ impl crate::game::ClientGame<'_> {
     }
     /// Whether another active hold still owns this native mapping name.
     pub(in crate::game::client_side) fn mapping_owned_by_other_hold(&self, name: &str) -> bool {
-        self.client.held_keys.values().any(|hold| {
-            hold.identities
-                .iter()
-                .any(|identity| identity.mapping == Some(name))
-        })
+        !self.client.held_keys.is_empty()
+            && self.client.held_keys.values().any(|hold| {
+                hold.identities
+                    .iter()
+                    .any(|identity| identity.mapping == Some(name))
+            })
     }
     /// Retire one native mapping, but only when no hold still owns it: a release retires what its own hold acquired, never a mapping another raw key or the control socket still holds.
     pub(in crate::game::client_side) fn retire_mod_mapping(&mut self, name: &str) {
@@ -950,6 +972,8 @@ impl crate::game::ClientGame<'_> {
     ) -> sunrise_game_data::Result<()> {
         for identity in &hold.identities {
             let key = identity.dispatch;
+            // Context-menu ownership is per (source, key): this source's entry retires even when another source still holds the dispatch.
+            let swallowed = self.context_menu_key_event(lp, hold.source, key, false, false);
             if !self.dispatch_owned_by_other_hold(key) {
                 if !self
                     .client
@@ -963,8 +987,6 @@ impl crate::game::ClientGame<'_> {
                 self.client.held_key_text.released(key);
                 // The debug modifier and crash countdown are latched by the press's `prepare_window_event` path, so the release must clear them here.
                 self.debug_key_release_cleanup(key);
-                // The context menu owns the key while it is down; a release drops it, and when it owned the key the screen never saw the press, so it holds no state for the release.
-                let swallowed = self.context_menu_key_event(lp, hold.source, key, false, false);
                 if !swallowed {
                     self.screen_key_release_cleanup(lp, key)?;
                 }
