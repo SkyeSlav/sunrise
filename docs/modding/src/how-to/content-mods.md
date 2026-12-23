@@ -338,6 +338,16 @@ ticks grows: `"random_ticks": true` for every state (or `false`, to stop a templ
 `state_properties`) is one of the values. The block's native `random_tick` hook then fires as it does
 for a vanilla block that ticks, and its sections count it.
 
+`weathering_stage` takes `"unaffected"`, `"exposed"`, `"weathered"` or `"oxidized"` (`WeatheringAge` in code drafts,
+`BlockProperties::weathering_stage`) and makes the block a `WeatheringCopper` at that stage: nearby weathering copper,
+vanilla's or a mod's, counts it when it ages, lightning's cleaning walks land on it, and a lightning strike on it starts
+those walks. Stages before `"oxidized"` tick randomly unless `random_ticks` says otherwise. The stage names no other
+block: list the block in [`neoforge:oxidizables`](items/data-maps.md#neoforges-built-in-block-maps) to give it the next
+stage it ages into, which is also what scraping and lightning step it back from. For a waxed block that still counts as
+weathering copper, give it the stage and `"random_ticks": false`, name it as the `waxed` twin in
+`neoforge:waxables` and leave it out of `neoforge:oxidizables`: it never ages, and a lightning strike leaves it
+unchanged but still starts the walks.
+
 `render_shape` says how a block is drawn whatever its template does, as vanilla's `getRenderShape`:
 `"MODEL"` puts its block model in the chunk mesh, `"ENTITYBLOCK_ANIMATED"` leaves the model out for a block whose
 moving parts its block entity draws every frame (a turning shaft, a machine's arm), and `"INVISIBLE"` draws nothing.
@@ -544,10 +554,25 @@ signs `template_hanging_sign_rot_0` to `_rot_3`, `template_attached_hanging_sign
 wall form a loot table of its own, or name it `<x>_wall_sign` so that it drops what `<x>_sign`'s table does.
 
 `sign_text_color` (a `DyeColor` name such as `"white"` or `"light_blue"`, black when unset) and `sign_text_glow`
-(`true` or `false`) are the text a new sign starts with, as `SignBlockEntity.createDefaultSignText` gives it, for a
-dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
-dye and glow ink work on it as usual; a saved sign loads as vanilla's does. A sign and its `wall_block` declare the
-same values, so a sign does not change colour when it is hung on a wall.
+(`true` or `false`) are the text a new sign starts with (replacing vanilla `SignBlockEntity`'s default `SignText.EMPTY`)
+for a dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
+dye and glow ink work on it as usual; a saved sign keeps any readable loaded side, while missing or unreadable sides
+fall back to the declared text. A sign and its `wall_block` declare the same values, so a sign does not change colour
+when it is hung on a wall.
+
+A native mod can choose the default text dynamically instead (as a mod customizing its `SignBlockEntity` subclass
+does): answer the `BlockPart::sign_default_text` hook of your sign block with `Some(SignDefaultText)`, a
+`SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the back. It is asked in a live
+level when the sign's block entity is created (by placement, `/setblock`, or any level write) and again for each new
+sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
+`sign_text_color` and `sign_text_glow` apply. As a Sunrise content-sign-only contract, when a content sign that
+declares custom text or registers `sign_default_text` is loaded with a missing or unreadable `front_text` or
+`back_text` side, any present readable side keeps its loaded text while only the missing or unreadable side falls back
+to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, and client
+`BlockEntityData`) consult `sign_default_text` first and then the declared colour/glow, whereas chunk loads and
+worldgen structure promotion do not call `sign_default_text` and fall back only to the statically declared
+`sign_text_color` and `sign_text_glow`. Vanilla `minecraft:` signs and ordinary content signs without declared text
+or a hook are never affected and keep `SignText.EMPTY` on missing or unreadable sides.
 
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial
