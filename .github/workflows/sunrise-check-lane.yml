@@ -1,7 +1,16 @@
+# Sunrise check lane (fork only).
+# Dispatch with a branch name on this fork; do not run from upstream.
+# Legs mirror upstream sunrise-org/sunrise:
+#   - ci.yml verify (tree/tools, format and lint minus fmt, Rust tests)
+#   - dco.yml
+#   - mod-api-gate surface
+# NOT included because they need upstream Dyna self-hosted runners with
+# prepared vanilla data (/cache/sunrise-local) and cannot run on
+# GitHub-hosted runners: daily/ignored-tests, fn-replace-check, hot-paths
+# (which measures and never judges, never runs on PRs).
+# The ignored content-root tests in verify-test pass at once without
+# prepared data, so daily coverage is not proven here.
 name: Sunrise check lane
-# Standing check lane for open Sunrise wave PR branches (fork only).
-# Dispatch with a branch name; runs fmt/check/clippy/resolve-test legs
-# on pinned Rust 1.99.1 (matches local proof claims; repo has no pin).
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +23,16 @@ on:
         required: false
         type: string
         default: ""
+      surface:
+        description: "Mod API surface and ABI report against upstream merge base"
+        required: false
+        type: boolean
+        default: true
+      verify:
+        description: "Upstream verify legs: tree/tools, workspace lint, workspace tests"
+        required: false
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -25,17 +44,24 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout branch under test
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.branch }}
+          persist-credentials: false
       - name: Show head
         run: git log -1 --format='%H %s' && df -h . | tail -1
       - name: Install pinned Rust 1.99.1
         run: |
-          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
-          rustup default 1.99.1
+          if [ -f tools/ci/rustup_install.sh ]; then
+            bash tools/ci/rustup_install.sh --profile minimal
+          else
+            rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+            rustup default 1.99.1
+          fi
           rustc --version && cargo --version && cargo clippy --version
       - name: Cache cargo registry and target
         uses: actions/cache@v4
@@ -44,9 +70,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: sunrise-check-1.99.1-${{ hashFiles('Cargo.lock') }}
+          key: sunrise-check-check-1.99.1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            sunrise-check-1.99.1-
+            sunrise-check-check-1.99.1-
       - name: fmt
         id: fmt
         continue-on-error: true
@@ -76,3 +102,282 @@ jobs:
           du -sh target 2>/dev/null || true
           if [ "${{ steps.fmt.outcome }}" != success ] || [ "${{ steps.check.outcome }}" != success ] || [ "${{ steps.clippy.outcome }}" != success ]; then exit 1; fi
           if [ -n "${{ inputs.test_filter }}" ] && [ "${{ steps.test.outcome }}" != success ]; then exit 1; fi
+
+  dco:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Mirrors upstream dco.yml (checker from branch checkout here, base is merge base).
+      - name: DCO check against upstream merge base
+        run: |
+          git remote add upstream https://github.com/sunrise-org/sunrise.git || true
+          git fetch --no-tags upstream main
+          BASE=$(git merge-base HEAD upstream/main)
+          if [ -z "$BASE" ]; then
+            echo "merge base is empty"
+            exit 1
+          fi
+          if [ "$BASE" = "$(git rev-parse HEAD)" ]; then
+            echo "no commits beyond upstream main"
+            exit 0
+          fi
+          python3 tools/ci/dco_check.py "$BASE" HEAD
+
+  surface:
+    if: ${{ inputs.surface }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runner packages
+        run: |
+          if [ -f tools/ci/runner-packages.txt ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends $(grep -v '^#' tools/ci/runner-packages.txt)
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+          fi
+      - name: Install pinned Rust 1.99.1
+        run: |
+          if [ -f tools/ci/rustup_install.sh ]; then
+            bash tools/ci/rustup_install.sh --profile minimal
+          else
+            rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+            rustup default 1.99.1
+          fi
+          rustc --version && cargo --version && cargo clippy --version
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sunrise-check-surface-1.99.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sunrise-check-surface-1.99.1-
+      # Mirrors upstream mod-api-gate surface job; --base is the local form
+      # pr_ready.py uses, includes ABI report and breaking-note gate.
+      - name: Surface report against upstream merge base
+        run: |
+          git remote add upstream https://github.com/sunrise-org/sunrise.git || true
+          git fetch --no-tags upstream main
+          BASE=$(git merge-base HEAD upstream/main)
+          if [ -z "$BASE" ]; then
+            echo "merge base is empty"
+            exit 1
+          fi
+          python3 tools/ci/surface_report.py --base "$BASE"
+
+  verify-tree:
+    if: ${{ inputs.verify }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Mirrors upstream ci.yml verify (tree and tools).
+      - name: check public tree
+        id: public_tree
+        continue-on-error: true
+        run: python3 tools/check_public_tree.py
+      - name: check public tree history
+        id: public_tree_history
+        continue-on-error: true
+        run: python3 tools/check_public_tree.py --history
+      - name: check layers
+        id: layers
+        continue-on-error: true
+        run: python3 tools/check_layers.py
+      - name: check addresses
+        id: addresses
+        continue-on-error: true
+        run: python3 tools/check_addresses.py
+      - name: check api boundary source only
+        id: api_boundary
+        continue-on-error: true
+        run: python3 tools/ci/check_api_boundary.py --source-only
+      - name: check mod vocabulary state
+        id: mod_vocabulary
+        continue-on-error: true
+        run: python3 tools/check_mod_vocabulary_state.py
+      - name: unittest discover
+        id: unittest
+        continue-on-error: true
+        run: python3 -m unittest discover -s tests -v
+      - name: Summary
+        if: always()
+        run: |
+          echo "public_tree: ${{ steps.public_tree.outcome }}"
+          echo "public_tree_history: ${{ steps.public_tree_history.outcome }}"
+          echo "layers: ${{ steps.layers.outcome }}"
+          echo "addresses: ${{ steps.addresses.outcome }}"
+          echo "api_boundary: ${{ steps.api_boundary.outcome }}"
+          echo "mod_vocabulary: ${{ steps.mod_vocabulary.outcome }}"
+          echo "unittest: ${{ steps.unittest.outcome }}"
+          if [ "${{ steps.public_tree.outcome }}" != success ] || [ "${{ steps.public_tree_history.outcome }}" != success ] || [ "${{ steps.layers.outcome }}" != success ] || [ "${{ steps.addresses.outcome }}" != success ] || [ "${{ steps.api_boundary.outcome }}" != success ] || [ "${{ steps.mod_vocabulary.outcome }}" != success ] || [ "${{ steps.unittest.outcome }}" != success ]; then exit 1; fi
+
+  verify-lint:
+    if: ${{ inputs.verify }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+      - name: Install runner packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Install pinned Rust 1.99.1
+        run: |
+          if [ -f tools/ci/rustup_install.sh ]; then
+            bash tools/ci/rustup_install.sh --profile minimal
+          else
+            rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+            rustup default 1.99.1
+          fi
+          rustc --version && cargo --version && cargo clippy --version
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sunrise-check-verify-lint-1.99.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sunrise-check-verify-lint-1.99.1-
+      # Mirrors upstream ci.yml verify (format and lint) minus fmt, which check job runs.
+      - name: clippy workspace all targets
+        id: clippy_workspace
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy client game mod-host no default features
+        id: clippy_no_default
+        continue-on-error: true
+        run: cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --locked --no-default-features -- -D warnings
+      - name: clippy client game mod-host sunrise-extras
+        id: clippy_extras
+        continue-on-error: true
+        run: cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --locked --no-default-features --features sunrise-extras -- -D warnings
+      - name: clippy sunrise-game vanilla
+        id: clippy_vanilla
+        continue-on-error: true
+        run: |
+          cargo clippy -p sunrise-game --all-targets --locked $(python3 -c 'import sys; sys.path.insert(0, "tools"); import lab; print(" ".join(lab.VANILLA_GAME))') -- -D warnings
+      - name: check api boundary
+        id: api_boundary
+        continue-on-error: true
+        run: python3 tools/ci/check_api_boundary.py
+      - name: Summary
+        if: always()
+        run: |
+          echo "clippy_workspace: ${{ steps.clippy_workspace.outcome }}"
+          echo "clippy_no_default: ${{ steps.clippy_no_default.outcome }}"
+          echo "clippy_extras: ${{ steps.clippy_extras.outcome }}"
+          echo "clippy_vanilla: ${{ steps.clippy_vanilla.outcome }}"
+          echo "api_boundary: ${{ steps.api_boundary.outcome }}"
+          if [ "${{ steps.clippy_workspace.outcome }}" != success ] || [ "${{ steps.clippy_no_default.outcome }}" != success ] || [ "${{ steps.clippy_extras.outcome }}" != success ] || [ "${{ steps.clippy_vanilla.outcome }}" != success ] || [ "${{ steps.api_boundary.outcome }}" != success ]; then exit 1; fi
+
+  verify-test:
+    if: ${{ inputs.verify }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      SUNRISE_TELEMETRY_URL: "off"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout branch under test
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          persist-credentials: false
+      - name: Install runner packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+      - name: Install pinned Rust 1.99.1
+        run: |
+          if [ -f tools/ci/rustup_install.sh ]; then
+            bash tools/ci/rustup_install.sh --profile minimal
+          else
+            rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+            rustup default 1.99.1
+          fi
+          rustc --version && cargo --version && cargo clippy --version
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sunrise-check-verify-test-1.99.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            sunrise-check-verify-test-1.99.1-
+      # Mirrors upstream ci.yml verify (Rust tests).
+      - name: build holder_actor example
+        id: build_holder
+        continue-on-error: true
+        run: cargo build -p sunrise-mod-package --features runtime-process --example holder_actor
+      - name: workspace tests
+        id: test_workspace
+        continue-on-error: true
+        run: cargo test --locked --workspace --lib --bins --tests
+      - name: ignored mod_content tests
+        id: test_ignored
+        continue-on-error: true
+        run: "cargo test --locked --workspace --lib --bins --tests mod_content::tests:: -- --ignored"
+      - name: workspace doc tests
+        id: test_doc
+        continue-on-error: true
+        run: cargo test --locked --workspace --doc
+      - name: Summary
+        if: always()
+        run: |
+          echo "build_holder: ${{ steps.build_holder.outcome }}"
+          echo "test_workspace: ${{ steps.test_workspace.outcome }}"
+          echo "test_ignored: ${{ steps.test_ignored.outcome }}"
+          echo "test_doc: ${{ steps.test_doc.outcome }}"
+          if [ "${{ steps.build_holder.outcome }}" != success ] || [ "${{ steps.test_workspace.outcome }}" != success ] || [ "${{ steps.test_ignored.outcome }}" != success ] || [ "${{ steps.test_doc.outcome }}" != success ]; then exit 1; fi
