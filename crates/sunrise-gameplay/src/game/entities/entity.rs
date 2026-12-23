@@ -72,10 +72,8 @@ pub(in crate::game::server_side) trait ServerEntity: Entity {
     #[allow(dead_code)]
     const SERIALIZES_ATTACHMENTS: bool = false;
     /// The entity type's registry key, written once at construction into the entity's base kind.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumed by typed entity hooks and tick walk")
-    )]
+    // Not `expect`: the staged SDK build makes this trait public, where the lint never fires.
+    #[allow(dead_code, reason = "consumed by typed entity hooks and tick walk")]
     fn type_key(&self) -> mod_api::EntityTypeKey;
     /// Saves entity `index` of this kind into its chunk's entity list: the
     /// chunk and the NBT when it lies in `keys` and is saved with its chunk.
@@ -2984,7 +2982,7 @@ impl ServerEntity for FallingBlock {
 impl ServerEntity for Projectile {
     #[inline(always)]
     fn type_key(&self) -> mod_api::EntityTypeKey {
-        self.kind.type_key()
+        Projectile::type_key(self)
     }
     fn portal_after_move(&self) -> bool {
         !matches!(
@@ -3011,6 +3009,9 @@ impl ServerEntity for Projectile {
     ) -> Result<(), Tag> {
         match kind {
             "minecraft:arrow" | "minecraft:spectral_arrow" => {
+                game.load_arrow(lp, kind, tag, uuid, player_uuid);
+            }
+            id if sunrise_sim::projectiles::arrow_type(id).is_some() => {
                 game.load_arrow(lp, kind, tag, uuid, player_uuid);
             }
             "minecraft:llama_spit" | "minecraft:shulker_bullet" => {

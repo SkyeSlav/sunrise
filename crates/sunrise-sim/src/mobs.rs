@@ -602,6 +602,7 @@ pub struct Extra {
     /// the local player's own, and on a server every living entity's from its
     /// attribute updates; 0 is the default, 1 (`Mob::model_scale`).
     pub model_scale: f32,
+    pub no_overlay: bool,
     /// A player's or mannequin's synced pose (`Entity.DATA_POSE`), which
     /// sets its box (`Avatar.POSES`).
     pub avatar_pose: crate::pose::Pose,
@@ -770,7 +771,7 @@ pub struct Extra {
     pub bed: Option<[i32; 3]>,
     /// `Player.hurtDir` received from `ClientboundHurtAnimationPacket`.
     pub hurt_dir: f32,
-    /// `LivingEntity.refreshDirtyAttributes`: clamp health to max health on next living tick.
+    /// `LivingEntity.refreshDirtyAttributes`: clamp health to max health on next living tick (a client's replica, a server's load).
     pub max_health_dirty: bool,
     /// Synced client-side mob effects from `UpdateMobEffect` / `RemoveMobEffect`.
     pub client_effects: crate::effects::PlayerEffects,
@@ -2298,6 +2299,11 @@ impl Mob {
         let stack = self.equipment_stacks()[6].clone();
         self.extra.set_body_stack(None);
         stack
+    }
+
+    /// How many writes the hands and armour have taken: unequal across a hook means it wrote them.
+    pub fn equipment_writes(&self) -> u64 {
+        self.extra.equipment.writes()
     }
 
     /// Set the complete equipment stack by the protocol slot ordinal.

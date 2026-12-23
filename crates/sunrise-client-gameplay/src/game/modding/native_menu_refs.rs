@@ -285,6 +285,48 @@ impl ClientGame<'_> {
         Ok(Some(&merchant.session.offers))
     }
 
+    /// Selected offer index (`MerchantScreen.shopItem`) while it still names a synchronized offer.
+    pub(in crate::game) fn menu_selected_trade(
+        &self,
+        lp: &crate::game::ClientTurn,
+        menu: MenuRef,
+    ) -> Option<usize> {
+        if self.native_client_menu_name(menu) != Some("minecraft:merchant") {
+            return None;
+        }
+        let session = &lp
+            .common
+            .pl
+            .station
+            .as_ref()
+            .and_then(|station| station.merchant.as_ref())?
+            .session;
+        (session.selection_hint < session.offers.len()).then_some(session.selection_hint)
+    }
+
+    /// Select an offer on the open merchant menu via the same prediction and `SelectTrade` send path.
+    pub(in crate::game) fn menu_select_trade(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        menu: MenuRef,
+        index: usize,
+    ) -> bool {
+        if self.common.is_logical_server()
+            || self.native_client_menu_name(menu) != Some("minecraft:merchant")
+            || lp
+                .common
+                .pl
+                .station
+                .as_ref()
+                .and_then(|station| station.merchant.as_ref())
+                .is_none_or(|merchant| index >= merchant.session.offers.len())
+        {
+            return false;
+        }
+        self.try_move_items(lp, index);
+        true
+    }
+
     pub(in crate::game) fn native_client_menu_name(&self, menu: MenuRef) -> Option<&str> {
         let remote = self
             .client
@@ -1007,20 +1049,35 @@ pub mod tests {
                     game.client.creative_screen.0.scroll = 1.0;
                     is_potion(hover(game, lp, Creative::DISPLAY));
 
-                    game.client.creative_screen.0 = Creative::from_json(&serde_json::json!({
-                        "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
-                            "id": "minecraft:search", "type": "SEARCH", "title": "Search Items",
-                            "build": [], "search_metadata": [{
-                                "stack": r#"{id:"minecraft:stone",count:17}"#,
-                                "ungrouped": true
-                            }]
-                        }]
-                    }))
-                    .unwrap();
+                    search_only_stone(&mut game.client.creative_screen.0);
                     is_stone(hover(game, lp, Creative::DISPLAY));
                     is_sword(hover(game, lp, 0));
                 });
             },
+        );
+    }
+
+    #[cfg(test)]
+    /// A new screen whose one tab, Search, holds 17 stone.
+    fn search_only_stone(creative: &mut sunrise_client::creative::Creative) {
+        use sunrise_items::creative_catalog::TabContents;
+
+        *creative = sunrise_client::creative::Creative::from_json(&serde_json::json!({
+            "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
+                "id": "minecraft:search", "type": "SEARCH", "title": "Search Items", "build": []
+            }]
+        }))
+        .unwrap();
+        let stone = ItemStack::new("minecraft:stone", 17);
+        let search = TabContents {
+            display: vec![stone.clone()],
+            search: vec![stone],
+        };
+        creative.publish(
+            vec![Arc::new(search)].into(),
+            Default::default(),
+            Default::default(),
+            &Default::default(),
         );
     }
 
@@ -1033,7 +1090,6 @@ pub mod tests {
             "game::client_side::native_menu_refs::tests::creative_catalog_shows_the_scrolled_list",
             || {
                 use mod_api::{Tag, prelude::ScreensClientHost};
-                use sunrise_client::creative::Creative;
                 use sunrise_core::nbt::JavaString;
                 use sunrise_gameplay_common::game::{
                     api_values::TryIntoEngine as _, tables::GameItems as _,
@@ -1147,16 +1203,7 @@ pub mod tests {
                     assert_eq!(menu.creative_catalog(host), None, "inventory screen");
 
                     game.client.screen = super::super::Screen::Creative;
-                    game.client.creative_screen.0 = Creative::from_json(&serde_json::json!({
-                        "schema": 4, "item_features": {}, "potion_features": {}, "tabs": [{
-                            "id": "minecraft:search", "type": "SEARCH", "title": "Search Items",
-                            "build": [], "search_metadata": [{
-                                "stack": r#"{id:"minecraft:stone",count:17}"#,
-                                "ungrouped": true
-                            }]
-                        }]
-                    }))
-                    .unwrap();
+                    search_only_stone(&mut game.client.creative_screen.0);
                     check(game, lp, &|cell| {
                         (cell == 0).then_some(("minecraft:stone", 17, None))
                     });

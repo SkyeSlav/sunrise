@@ -24,6 +24,18 @@ impl GameLevel<'_> {
     ) {
         self.fire_block_entity(block, state, entity);
     }
+    /// The text a new content sign of `state` starts with (`SignBlockEntity`
+    /// construction): a mod's answer replaces the block's declared colour and
+    /// glow. Asked as the sign's block entity is created, never for a loaded or
+    /// saved one. The level is read-only.
+    #[inline(always)]
+    pub(in crate::game) fn native_sign_default_text(
+        &self,
+        state: BlockStateId,
+        answer: &mut Option<mod_api::SignDefaultText>,
+    ) {
+        self.fire_sign_default_text(state, answer);
+    }
     /// A hopper at `pos` is about to pick up `count` of `item`. Set `cancel` to leave the dropped stack in the world. Server-side.
     #[inline(always)]
     pub(in crate::game) fn native_hopper_pickup_item(
@@ -417,7 +429,7 @@ impl GameLevel<'_> {
     /// said yes: grow it here, `state` its state at `pos`. The meal is used up
     /// either way. Change the block with the level's
     /// `native_set_block_property`, and schedule with `native_schedule_block_tick`
-    /// (`ticks` is the hook's). Authoritative servers only.
+    /// (`ticks` is the hook's). Authoritative servers only. True when a part ran.
     #[inline(always)]
     pub(in crate::game) fn native_perform_bonemeal(
         &mut self,
@@ -425,8 +437,17 @@ impl GameLevel<'_> {
         dimension: LevelDimension,
         pos: BlockPos,
         state: BlockStateId,
-    ) {
-        self.fire_perform_bonemeal(ticks, dimension, pos, state);
+    ) -> bool {
+        use crate::game::api_values::TryIntoApi;
+        let Ok(state) = state.try_into_api() else {
+            return false;
+        };
+        mod_api::dispatch_perform_bonemeal(
+            &mut super::mod_api_host::LevelTicks::new(self, ticks),
+            dimension,
+            pos,
+            state,
+        )
     }
 
     /// On both sides, `CampfireBlock.isSmokeSource` for the
@@ -1201,12 +1222,7 @@ impl LevelView<'_> {
         inert: &mut bool,
     ) {
         let pos = BlockPos::new(ground_pos.x, ground_pos.y.saturating_add(1), ground_pos.z);
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::MayPlaceOn,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_may_place_on(dimension, state, ground, ground_pos, may, inert);
@@ -1231,12 +1247,7 @@ impl LevelView<'_> {
         survives: &mut Option<bool>,
         inert: &mut bool,
     ) {
-        let Some(_active) = super::survival_query_guard::enter_part(
-            self.world,
-            pos,
-            state,
-            super::survival_query_guard::PartHook::CanSurvive,
-        ) else {
+        let Some(_active) = super::survival_query_guard::enter_part(self.world, pos, state) else {
             return;
         };
         self.fire_can_survive(dimension, pos, state, survives, inert);

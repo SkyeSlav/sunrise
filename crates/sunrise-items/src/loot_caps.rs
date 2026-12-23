@@ -457,7 +457,7 @@ impl<'a> LootItems for ItemCaps<'a> {
             "item" => Some(self.items.item_in_tag(&tag, &id)),
             "enchantment" => Some(self.items.enchantments.in_tag(&tag, &id)),
             bare @ ("block" | "fluid" | "entity_type" | "worldgen/biome" | "worldgen/structure"
-            | "potion" | "damage_type" | "world_clock") => {
+            | "potion" | "damage_type" | "world_clock" | "instrument") => {
                 Some(LootTags::contains(self.items, bare, &tag, &id))
             }
             _ => None,
@@ -536,10 +536,11 @@ impl<'a> LootItems for ItemCaps<'a> {
     /// `ItemStack.getComponents`: the prototype with the stack's patch over it.
     fn stack_components(&self, s: &dyn LootStackAccess) -> Result<Compound, LootError> {
         let stack = self.from_view(s)?.into_item_stack(self.items);
-        Ok(sunrise_world::loot::copy::components_with_patch(
-            self.items.component_defaults.get(stack.item.as_ref()),
-            crate::item_data::component_snapshot(&stack).as_ref(),
-        ))
+        Ok(crate::item_data::effective_components(&stack, self.items))
+    }
+
+    fn item_prototype(&self, item: &str) -> Option<&Compound> {
+        self.items.component_defaults.get(item)
     }
 
     /// The tool's components: its prototype, its enchantments and, for a resident stack, its own patch.

@@ -24,6 +24,7 @@ use sunrise_game_data::tags::TagGeneration;
 use sunrise_gameplay_common::game::advancements_common::TagSources;
 use sunrise_gameplay_common::game::global_loot_modifiers::root_caps_with;
 use sunrise_gameplay_common::game::location_world::{LevelLocation, LocationRefs};
+use sunrise_gameplay_common::game::loot_types;
 use sunrise_gameplay_common::game::scoreboard_common::ScoreState;
 use sunrise_gameplay_common::game::weather::loot_weather;
 use sunrise_gameplay_common::game::{CommonGame, CommonLevel, Dim, WorldTables};
@@ -71,6 +72,7 @@ struct LoadedRegistries {
     snapshot: Arc<Registries>,
     enchantments: Arc<Enchantments>,
     instruments: FxHashSet<String>,      // LOOKUP
+    instrument_tags: FxHashSet<String>,  // LOOKUP
     structure_tags: FxHashSet<String>,   // LOOKUP
     potion_tags: FxHashSet<String>,      // LOOKUP
     world_clock_tags: FxHashSet<String>, // LOOKUP
@@ -82,6 +84,7 @@ impl LoadedRegistries {
             snapshot: Arc::clone(&items.component_registry),
             enchantments: Arc::clone(&items.enchantments),
             instruments: items.instruments.keys().cloned().collect(), // ORDER-FREE: membership set only
+            instrument_tags: items.instrument_tag_order.keys().cloned().collect(),
             structure_tags: items.structure_tag_order.keys().cloned().collect(),
             potion_tags: items.potion_tag_order.keys().cloned().collect(),
             world_clock_tags: items.world_clock_tag_order.keys().cloned().collect(),
@@ -90,16 +93,22 @@ impl LoadedRegistries {
 
     fn has_entry(&self, registry: RegistryKind, id: &Identifier) -> bool {
         let id = id.as_str();
+        let prepared = || {
+            self.snapshot
+                .ids(registry_name(registry))
+                .iter()
+                .any(|entry| entry == id)
+        };
         match registry {
             RegistryKind::MobEffect => sunrise_game_data::potions::effect(id).is_some(),
             RegistryKind::Potion => sunrise_game_data::potions::potion(id).is_some(),
             RegistryKind::Enchantment => self.enchantments.get(id).is_some(),
             RegistryKind::Instrument => self.instruments.contains(id),
-            _ => self
-                .snapshot
-                .ids(registry_name(registry))
-                .iter()
-                .any(|entry| entry == id),
+            // The prepared report holds vanilla's types; a mod's register at startup.
+            RegistryKind::DataComponentType => {
+                prepared() || sunrise_protocol::item::custom::id(id).is_some()
+            }
+            _ => prepared(),
         }
     }
 
@@ -107,6 +116,7 @@ impl LoadedRegistries {
         let tag = tag.as_str();
         match registry {
             RegistryKind::Enchantment => self.enchantments.tags.contains_key(tag),
+            RegistryKind::Instrument => self.instrument_tags.contains(tag),
             RegistryKind::Structure => self.structure_tags.contains(tag),
             RegistryKind::Potion => self.potion_tags.contains(tag),
             RegistryKind::WorldClock => self.world_clock_tags.contains(tag),
@@ -163,11 +173,11 @@ fn row_tag_exists(tags: &TagGeneration, registry: RowRegistry, tag: &Identifier)
     matches!(tags.tag_members(registry, tag), TagMembership::Members(_))
 }
 
-/// `GenerationSources` over one tag generation and the loaded registries, with the mods' loot codecs when the caller binds rules that name them.
+/// `GenerationSources` over one tag generation and the loaded registries; the mods' loot codecs are read from the installed mods when a bind first asks.
 pub(in crate::game) struct ServerGenerationSources<'a> {
     tags: &'a TagGeneration,
     registries: LoadedRegistries,
-    registry: Option<&'a dyn LootRegistry>,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn generation_sources<'a>(
@@ -177,16 +187,7 @@ pub(in crate::game) fn generation_sources<'a>(
     ServerGenerationSources {
         tags,
         registries: LoadedRegistries::of(items),
-        registry: None,
-    }
-}
-
-impl<'a> ServerGenerationSources<'a> {
-    #[must_use]
-    #[allow(dead_code)]
-    pub(in crate::game) fn with_registry(mut self, registry: &'a dyn LootRegistry) -> Self {
-        self.registry = Some(registry);
-        self
+        registry: OnceLock::new(),
     }
 }
 
@@ -246,6 +247,8 @@ impl GenerationSources for ServerGenerationSources<'_> {
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
         self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 
@@ -253,6 +256,7 @@ impl GenerationSources for ServerGenerationSources<'_> {
 pub(in crate::game) struct OwnedGenerationSources {
     tags: Arc<TagGeneration>,
     registries: LoadedRegistries,
+    registry: OnceLock<Option<Arc<dyn LootRegistry>>>,
 }
 
 pub(in crate::game) fn owned_generation_sources(
@@ -262,6 +266,7 @@ pub(in crate::game) fn owned_generation_sources(
     Arc::new(OwnedGenerationSources {
         tags,
         registries: LoadedRegistries::of(items),
+        registry: OnceLock::new(),
     })
 }
 
@@ -287,7 +292,9 @@ impl GenerationSources for OwnedGenerationSources {
     }
 
     fn registered(&self) -> Option<&dyn LootRegistry> {
-        None
+        self.registry
+            .get_or_init(loot_types::optional_registry)
+            .as_deref()
     }
 }
 
@@ -1944,6 +1951,19 @@ mod tests {
     }
 
     /// A roll reads the saved NBT of its subject: `nbt`, `copy_name` and `copy_custom_data` of a mob, and `nbt` of the player.
+    #[test]
+    fn instrument_tags_come_from_the_loaded_items() {
+        let mut items = Items::empty();
+        items.set_tags(
+            sunrise_items::items::TagRegistry::Instrument,
+            [("demo:horns".to_owned(), Vec::new())].into(),
+        );
+        let registries = LoadedRegistries::of(&items);
+        let id = |name| Identifier::parse(name).unwrap();
+        assert!(registries.has_tag(RegistryKind::Instrument, &id("demo:horns")));
+        assert!(!registries.has_tag(RegistryKind::Instrument, &id("demo:missing")));
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_roll_reads_the_saved_nbt_of_entity_and_player_subjects() {

@@ -43,6 +43,8 @@ mod native_entity_previous_tests_server;
 mod native_heal_motion_view_tests;
 #[path = "modding/native_mob_attack.rs"]
 pub(in crate::game) mod native_mob_attack;
+#[path = "modding/native_mob_crossbow.rs"]
+pub(in crate::game) mod native_mob_crossbow;
 #[path = "modding/native_player_post_effects.rs"]
 pub(in crate::game) mod native_player_post_effects;
 #[path = "modding/native_saved_chunks.rs"]
@@ -534,6 +536,9 @@ pub(in crate::game) mod native_tick_time;
 pub mod native_unspawned_mob;
 #[path = "modding/native_world_edit.rs"]
 pub(in crate::game) mod native_world_edit;
+#[cfg(test)]
+#[path = "modding/native_worldgen_session_tests.rs"]
+mod native_worldgen_session_tests;
 #[path = "mobs/natural_spawning.rs"]
 pub mod natural_spawning;
 #[path = "modding/neoforge_block_maps.rs"]
@@ -1291,6 +1296,9 @@ pub struct ServerState {
     pub structure_templates: HashMap<String, Option<structure_blocks::TemplateEntry>>,
     pub(in crate::game::server_side) structure_spawns:
         sunrise_sim::mobs::spawn_selection::StructureSpawns,
+    /// This world's ownership of the published worldgen tables, retired as the server drops.
+    pub(in crate::game) worldgen_publisher:
+        sunrise_gameplay_common::game::native_worldgen_parts::Publisher,
     /// The natural spawning policy mods set on each level (`LevelRef::set_spawn_limits`,
     /// `set_spawn_flags`); a level with none spawns as vanilla. Kept while the world is open.
     pub(in crate::game::server_side) spawn_policies:
@@ -1372,6 +1380,8 @@ pub struct ServerState {
     pub pending_particles: Vec<sunrise_sim::lan::server_effects::ServerQueuedParticle>,
     pub(in crate::game) pending_explosions: Vec<sunrise_sim::lan::server_effects::ServerExplosion>,
     pub pending_native_sounds: Vec<sunrise_gameplay_common::game::creatures::NativeSound>,
+    /// Whether an `armor_hurt` dispatch is running, which `LivingRef::hurt_armor` refuses to nest in.
+    pub(in crate::game) armor_hurt_dispatching: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub effect_rng: sunrise_core::random::LegacyRandom,
     pub sculk: sculk_server::SculkState,
 
@@ -1768,6 +1778,7 @@ impl ServerState {
             settings,
             profile,
             structure_spawns,
+            worldgen_publisher: Default::default(),
             vehicle_contact_hurts: Vec::new(),
             vehicle_walk: std::cell::Cell::default(),
             broken_cart: None,
@@ -1871,6 +1882,7 @@ impl ServerState {
             pending_particles: Vec::new(),
             pending_explosions: Vec::new(),
             pending_native_sounds: Vec::new(),
+            armor_hurt_dispatching: Default::default(),
             effect_rng,
             sculk,
             session,

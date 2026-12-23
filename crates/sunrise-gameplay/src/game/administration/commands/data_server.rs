@@ -242,11 +242,12 @@ impl crate::game::ServerGame<'_> {
                 if let Some(k) = kind {
                     set_key(&mut tag, "id", Tag::String(k.as_str().into()));
                 }
-                let (loaded_base, mut new, mut synced) = entity_nbt::mob_from_nbt(
+                let (loaded_base, mut new, mut synced) = entity_nbt::mob_from_nbt_into(
                     &tag,
                     self.common.res.mob_types(),
                     id,
                     Some(self.common.pack.assets.registry),
+                    key.and_then(|key| lp.common.lv.bodies.mobs.get(key)),
                 )
                 .ok_or_else(stale)?;
                 sunrise_sim::mobs::armor::prepare(&new, self.common.motion.attributes());
@@ -797,13 +798,9 @@ impl crate::game::ServerGame<'_> {
                 let uuid = self.uuid_for(lp, id);
                 let key = entity_key(lp, id).ok_or_else(stale)?;
                 let shot = lp.common.lv.bodies.projectiles.get(key).ok_or_else(stale)?;
-                if let Some(spectral) = shot.arrow.as_ref().map(|_| {
-                    matches!(
-                        shot.kind,
-                        sunrise_sim::projectiles::ProjectileKind::SpectralArrow { .. }
-                    )
-                }) {
-                    self.load_resident_arrow(lp, key, spectral, &tag)
+                if shot.arrow.is_some() {
+                    let kind = shot.entity_type();
+                    self.load_resident_arrow(lp, key, kind, &tag)
                         .ok_or_else(stale)?;
                     let p = lp
                         .common

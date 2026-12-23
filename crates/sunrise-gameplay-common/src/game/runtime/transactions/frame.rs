@@ -717,6 +717,7 @@ pub enum After {
     BulkBlocks(
         sunrise_level::block_edit::BulkPublication,
         Vec<super::super::block_edits_common::Tracked>,
+        Vec<sunrise_level::world::WatchedWrite>,
         Vec<[i32; 3]>,
         StrictBlockSteps,
     ),
@@ -724,6 +725,8 @@ pub enum After {
     ConnectionCell(Pos, CellEdit),
     /// A validated level write host effect; never published on abort.
     LevelWrite(Box<super::super::journal_level_effects::PendingWrite>),
+    /// A block hook's teleport; never run on abort.
+    EntityTeleport(Box<super::super::spill_common::EntityTeleport>),
     PlacementEffect(Box<sunrise_world::level::ticks::PlacementEffect>),
     WitherPattern(sunrise_sim::block_pattern::PatternMatch, Vec<[i32; 3]>),
     UpdatePlacedBlockEntity(Pos, u64),
@@ -864,6 +867,7 @@ impl After {
             | Self::BulkBlocks(..)
             | Self::ConnectionCell(..)
             | Self::LevelWrite(_)
+            | Self::EntityTeleport(_)
             | Self::PlacementEffect(_)
             | Self::WitherPattern(..)
             | Self::UpdatePlacedBlockEntity(..)
