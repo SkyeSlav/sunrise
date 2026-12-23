@@ -8,8 +8,10 @@
 # prepared vanilla data (/cache/sunrise-local) and cannot run on
 # GitHub-hosted runners: daily/ignored-tests, fn-replace-check, hot-paths
 # (which measures and never judges, never runs on PRs).
-# The ignored content-root tests in verify-test pass at once without
-# prepared data, so daily coverage is not proven here.
+# The ignored mod_content tests in verify-test need prepared vanilla
+# resources and panic without them on GitHub-hosted runners (proof run
+# 51349956081), so the leg reports but does not gate; daily coverage is
+# still not proven here.
 name: Sunrise check lane
 on:
   workflow_dispatch:
@@ -238,9 +240,14 @@ jobs:
         id: mod_vocabulary
         continue-on-error: true
         run: python3 tools/check_mod_vocabulary_state.py
+      # The offline tooling tests assume the upstream repository identity
+      # (release/nightly authorization refuses forks); ambient fork identity
+      # fails 3 tests unrelated to the branch.
       - name: unittest discover
         id: unittest
         continue-on-error: true
+        env:
+          GITHUB_REPOSITORY: sunrise-org/sunrise
         run: python3 -m unittest discover -s tests -v
       - name: Summary
         if: always()
@@ -365,6 +372,9 @@ jobs:
         id: test_workspace
         continue-on-error: true
         run: cargo test --locked --workspace --lib --bins --tests
+      # Ignored mod_content tests need prepared vanilla resources and panic
+      # without them on GitHub-hosted runners (proof run 51349956081), so
+      # the leg reports but does not gate; daily coverage still not proven here.
       - name: ignored mod_content tests
         id: test_ignored
         continue-on-error: true
@@ -378,6 +388,6 @@ jobs:
         run: |
           echo "build_holder: ${{ steps.build_holder.outcome }}"
           echo "test_workspace: ${{ steps.test_workspace.outcome }}"
-          echo "test_ignored: ${{ steps.test_ignored.outcome }}"
+          echo "test_ignored: ${{ steps.test_ignored.outcome }} (advisory)"
           echo "test_doc: ${{ steps.test_doc.outcome }}"
-          if [ "${{ steps.build_holder.outcome }}" != success ] || [ "${{ steps.test_workspace.outcome }}" != success ] || [ "${{ steps.test_ignored.outcome }}" != success ] || [ "${{ steps.test_doc.outcome }}" != success ]; then exit 1; fi
+          if [ "${{ steps.build_holder.outcome }}" != success ] || [ "${{ steps.test_workspace.outcome }}" != success ] || [ "${{ steps.test_doc.outcome }}" != success ]; then exit 1; fi
