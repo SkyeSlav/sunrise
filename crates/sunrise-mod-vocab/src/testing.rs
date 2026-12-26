@@ -611,6 +611,21 @@ impl crate::prelude::ItemsHost for FakeHost {
             _ => None,
         }
     }
+    fn item_burn_time(&self, item: crate::ItemKey) -> Option<i32> {
+        let id = FakeRegistries::resolved_item_id(item)?;
+        if let Some(component) = self
+            .registries
+            .default_component(id, "minecraft:cooking_fuel")
+        {
+            return match component.get("burn_time") {
+                Some(Tag::Int(ticks)) => Some(*ticks),
+                Some(Tag::Byte(ticks)) => Some(i32::from(*ticks)),
+                Some(Tag::Short(ticks)) => Some(i32::from(*ticks)),
+                _ => None,
+            };
+        }
+        crate::__private::declared_fuel_burn_ticks(id)
+    }
 }
 impl crate::prelude::TagsHost for FakeHost {
     fn tags(&self) -> &dyn crate::Tags {

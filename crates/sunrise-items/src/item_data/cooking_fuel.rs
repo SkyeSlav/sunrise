@@ -3,19 +3,19 @@ use crate::{
     items::{ItemStack, Items},
     properties::resolvable::{self, Float, Int},
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use sunrise_core::nbt::Tag;
 
 pub(super) const ID: &str = "minecraft:cooking_fuel";
 pub(super) const REMOVED: &str = "!minecraft:cooking_fuel";
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Resolvable<T> {
     Constant(T),
     Reference(String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CookingFuel {
     pub burn_time: Resolvable<i32>,
     pub speed_multiplier: Resolvable<f32>,
@@ -61,22 +61,33 @@ fn fields(value: &Tag) -> Result<(Int<'_>, Float<'_>), &'static str> {
 }
 
 /// `ItemStack.get(DataComponents.COOKING_FUEL)`: read the retained payload, or its
-/// prototype if the stack neither replaces nor removes the component.
-pub fn for_stack<'a>(items: &'a Items, stack: &'a ItemStack) -> Option<&'a CookingFuel> {
+/// prototype if the stack neither replaces nor removes the component. When neither
+/// is present, a mod's `declare_fuel` default applies, with speed multiplier `1.0`.
+///
+/// Precedence: stack component (including removal), then prototype component,
+/// then declared fuel, then none.
+pub fn for_stack<'a>(items: &'a Items, stack: &'a ItemStack) -> Option<Cow<'a, CookingFuel>> {
     match stack
         .data()
         .and_then(|data| data.cooking_fuel.as_ref())
         .or_else(|| {
             items
-                .get(&stack.item)?
-                .component_prototype
-                .data()?
-                .cooking_fuel
-                .as_ref()
-        })? {
-        Patch::Set(fuel) => Some(fuel),
-        Patch::Unavailable => None,
+                .get(&stack.item)
+                .and_then(|item| item.component_prototype.data())
+                .and_then(|data| data.cooking_fuel.as_ref())
+        }) {
+        Some(Patch::Set(fuel)) => Some(Cow::Borrowed(fuel)),
+        Some(Patch::Unavailable) => None,
+        None => declared_cooking_fuel(&stack.item).map(Cow::Owned),
     }
+}
+
+fn declared_cooking_fuel(item: &str) -> Option<CookingFuel> {
+    let burn_ticks = mod_vocab::__private::declared_fuel_burn_ticks(item)?;
+    Some(CookingFuel {
+        burn_time: Resolvable::Constant(burn_ticks),
+        speed_multiplier: Resolvable::Constant(1.0),
+    })
 }
 
 /// Decode the two required fields, ignoring unknown fields; neither has a default or range.

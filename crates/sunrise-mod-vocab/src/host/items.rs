@@ -57,7 +57,9 @@ pub trait ItemsHost {
     fn jukebox_song(&self, stack: &ItemStack) -> Option<JukeboxSongInfo>;
     /// Side: both.
     /// Item `item`'s cooking-fuel burn time in ticks (`FuelValues.burnDuration` of its `cooking_fuel`
-    /// component, the data pack's context int provider resolved), None where it is no fuel. Every
+    /// component, the data pack's context int provider resolved), None where it is no fuel. A
+    /// prototype `cooking_fuel` component wins; otherwise a
+    /// [`declare_fuel`](crate::FuelsRegistrar::declare_fuel) default is used. Every
     /// condition in the provider reads false here, while the furnace evaluates `block/fast_cooking`
     /// against the real block, so an item with a fast-cooking condition reads its non-fast time. API
     /// @API:item_components@.

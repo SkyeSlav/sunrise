@@ -1276,6 +1276,31 @@ modifier lines read on item tooltips, as NeoForge's `IAttributeExtension` does:
 The display is fixed per attribute type: NeoForge's `toValueComponent` and `toComponent` callbacks, and its
 merged attribute tooltips (`getMergedStyle`), have no counterpart.
 
+#### Furnace fuel
+
+A code mod can declare an item as furnace fuel with `Registrar::declare_fuel(item, burn_ticks)` during
+`Hooks::register`. The item is named the same way as `item_key`: a bare path uses the mod's namespace
+(`peat` of `mymod` is `mymod:peat`), and an explicit `namespace:path` keeps its namespace.
+
+```rust,ignore
+{{#include ../../examples/src/item_behaviors.rs:declare_fuel}}
+```
+
+Precedence when a furnace, smoker or blast furnace reads fuel: an explicit `minecraft:cooking_fuel`
+component on the stack wins, including a removal; then the item prototype's component from vanilla or a
+data pack; then the declaration; otherwise the item is not fuel. Declared fuel burns with speed
+multiplier `1.0`. `Host::item_burn_time` follows the same prototype-then-declaration order.
+
+A malformed id (`InvalidId`), a duplicate declaration (`Duplicate`), a `minecraft:` item id
+(`VanillaItem`), a non-positive `burn_ticks` (`NonPositive`), or a call after startup registration
+closes (`Frozen`) refuses, naming the mod. There is no override that rewrites vanilla fuel.
+
+Both sides load the same mods at startup, so both see the same declarations. There is no separate
+fuel sync packet. Campfires have no fuel slot and do not read cooking fuel; lighting a campfire is
+unchanged. Recipe-book `AnyFuel` ghosts and furnace minecarts still list or accept only items whose
+prototype already carries `minecraft:cooking_fuel`, or coal and charcoal for the cart; those paths
+do not read a declaration.
+
 A code mod can widen the bounds of an attribute that already exists, vanilla's or another mod's, with
 `Registrar::widen_attribute_bounds(id, min, max)` (Java mods use a mixin or an access transformer on
 `RangedAttribute.minValue` / `maxValue`): an RPG mod lets `minecraft:max_health` go past 1024 with

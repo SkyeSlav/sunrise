@@ -1,4 +1,20 @@
-//! Item storage queries, client item-use parts, consume effects and recipe panels.
+//! Item storage queries, client item-use parts, consume effects, furnace fuel and recipe panels.
+
+pub mod declare_fuel {
+    // ANCHOR: declare_fuel
+    use mod_api::{Hooks, Registrar, RegistrationContext};
+
+    #[derive(Default)]
+    struct PeatMod;
+
+    #[mod_api::sunrise_mod]
+    impl Hooks for PeatMod {
+        fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+            registrar.declare_fuel("peat", 1600).unwrap();
+        }
+    }
+    // ANCHOR_END: declare_fuel
+}
 
 pub mod items_by_kind {
     // ANCHOR: items_by_kind

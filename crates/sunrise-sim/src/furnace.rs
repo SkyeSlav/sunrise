@@ -109,7 +109,7 @@ impl FurnaceCooking for Furnace {
                             let ignition = (!lit).then(|| {
                                 fuel.as_ref()
                                     .and_then(|stack| cooking_fuel::for_stack(items, stack))
-                                    .map_or((0, 1.0), resolve)
+                                    .map_or((0, 1.0), |fuel| resolve(fuel.as_ref()))
                             });
                             CookAction::Cook(recipe, ignition)
                         } else {
@@ -911,6 +911,117 @@ mod tests {
             speed_multiplier: Resolvable::Constant(0.5),
         };
         assert_eq!(resolve(&constants), (1600, 0.5));
+    }
+
+    /// A declared fuel lights the furnace for the declared ticks. A prototype
+    /// `cooking_fuel` component still wins over a declaration of the same item.
+    #[test]
+    fn declared_fuel_lights_the_furnace_unless_the_item_component_wins() {
+        struct FuelMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for FuelMod {
+            fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+                r.declare_fuel("twig", 80).unwrap();
+                r.declare_fuel("coal", 50).unwrap();
+            }
+        }
+        mod_platform::__private::part_tests::install_parts_fixture(&[mod_api::ModEntry::new(
+            "test",
+            Box::new(FuelMod),
+        )])
+        .unwrap();
+
+        let root = std::env::temp_dir().join(format!(
+            "sunrise-furnace-declared-fuel-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        fs::write(
+            root.join("data/minecraft/recipe/test_ingot.json"),
+            br#"{"type":"minecraft:smelting","ingredient":"test:ore","result":{"id":"test:ingot"}}"#,
+        )
+        .unwrap();
+        let stackable = json!({"minecraft:max_stack_size": 64});
+        let table = json!({
+            "test:ore": stackable,
+            "test:ingot": stackable,
+            "test:twig": stackable,
+            "test:coal": {
+                "minecraft:max_stack_size": 64,
+                "minecraft:cooking_fuel": {"burn_time": 200, "speed_multiplier": 1.0}
+            },
+        });
+        fs::write(root.join("items.json"), table.to_string()).unwrap();
+        let defaults = sunrise_world::item_defaults::read(&root).unwrap();
+        let items = Items::catalog(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let recipes = Recipes::load(
+            &root,
+            &items,
+            &PackOverlay::NONE,
+            &crate::test_resources::server_load(),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let loot = LootFixture::new(&[]);
+        let context = crate::test_resources::server_loop_context();
+
+        let mut declared = Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [
+                Some(ItemStack::new("test:ore", 1)),
+                Some(ItemStack::new("test:twig", 1)),
+                None,
+            ],
+            lit_remaining: 0,
+            lit_total: 0,
+            cooking_timer: 0,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        let mut drops = Vec::new();
+        assert_eq!(
+            tick(
+                &mut declared,
+                context,
+                &recipes,
+                &items,
+                &loot,
+                &mut drops,
+                &|s| { crate::crafting::CraftingRemainder::crafting_remainder(&items, s) }
+            ),
+            Some(true)
+        );
+        assert_eq!((declared.lit_remaining, declared.lit_total), (80, 80));
+
+        let mut component = Furnace {
+            kind: FurnaceKind::Furnace,
+            items: [
+                Some(ItemStack::new("test:ore", 1)),
+                Some(ItemStack::new("test:coal", 1)),
+                None,
+            ],
+            lit_remaining: 0,
+            lit_total: 0,
+            cooking_timer: 0,
+            cooking_total: 200,
+            speed: 1.0,
+            recipes_used: HashMap::new(),
+        };
+        assert_eq!(
+            tick(
+                &mut component,
+                context,
+                &recipes,
+                &items,
+                &loot,
+                &mut drops,
+                &|s| { crate::crafting::CraftingRemainder::crafting_remainder(&items, s) }
+            ),
+            Some(true)
+        );
+        assert_eq!((component.lit_remaining, component.lit_total), (200, 200));
     }
 }
 

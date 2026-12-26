@@ -1,0 +1,3 @@
+ids = ["method:FuelsRegistrar::declare_fuel", "type:FuelRegistrationError", "trait:FuelsRegistrar"]
+why = "A code mod declares a namespaced item as furnace fuel during Hooks::register. Furnace, smoker and blast furnace ignition, the furnace menu fuel slot, machine-container fuel checks and item_burn_time read the declaration when the stack and the item prototype have no cooking_fuel component."
+migrate = "New: call registrar.declare_fuel(\"peat\", 1600) from Hooks::register. A stack or data-pack cooking_fuel component still wins. Vanilla minecraft: item ids refuse."
