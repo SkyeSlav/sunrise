@@ -313,7 +313,10 @@ impl Loader<'_> {
             "minecraft:not" => MaterialCondition::Not(Box::new(
                 self.node(required(&object, "invert")?, depth + 1)?,
             )),
-            _ => return Err(DecodeError::Field("unsupported material condition type")),
+            other => {
+                let value: serde_json::Value = serde_json::from_str(raw.get())?;
+                return super::mod_types::decode_mod_condition(other, &value, None);
+            }
         })
     }
 }
@@ -432,6 +435,7 @@ impl MaterialCondition {
                 return Err(DecodeError::Field("condition requires direct encoding"));
             }
             Self::Reference(reference) => Value::String(reference.name.clone()),
+            Self::Mod { id, .. } => serde_json::json!({"type": id.as_ref()}),
         })
     }
 }

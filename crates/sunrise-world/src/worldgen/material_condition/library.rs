@@ -32,6 +32,10 @@ enum Definition {
         chance: f32,
         roots: [usize; 3],
     },
+    Mod {
+        id: Box<str>,
+        inner: Arc<dyn super::mod_types::ModMaterialRule>,
+    },
 }
 
 /// Definitions are decoded atomically. Density samplers are compiled lazily for
@@ -166,6 +170,10 @@ impl MaterialRuleLibrary {
                     .positive_y_bounds(self.roots[roots[0]])?
                     .unwrap_or([i32::MIN, i32::MAX]),
             },
+            Definition::Mod { id, inner } => MaterialRule::Mod {
+                id: id.clone(),
+                inner: inner.clone(),
+            },
         });
         self.compiled.insert(key, value.clone());
         Ok(value)
@@ -266,7 +274,18 @@ impl Loader<'_, '_> {
                     roots: [base, base + 1, base + 2],
                 }
             }
-            _ => return Err(DecodeError::Field("material rule type")),
+            other => {
+                let value: serde_json::Value = serde_json::from_str(raw.get())?;
+                match super::mod_types::decode_mod_rule(
+                    other,
+                    &value,
+                    self.blocks,
+                    self.conditions,
+                )? {
+                    MaterialRule::Mod { id, inner } => Definition::Mod { id, inner },
+                    _ => return Err(DecodeError::Field("material rule type")),
+                }
+            }
         };
         Ok(Arc::new(value))
     }

@@ -38,11 +38,20 @@ pub enum MaterialRule {
     },
     /// Vanilla calls this rule "bandlands"; it queries terracotta bands.
     Bandlands,
+    /// A rule of a type a mod registered. `None` falls through.
+    Mod {
+        /// Registered type id, `modid:ash_crust`.
+        id: Box<str>,
+        /// Decoded rule.
+        inner: Arc<dyn super::mod_types::ModMaterialRule>,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaterialRuleError {
     UnknownRule,
     UnknownCondition,
+    /// A mod material condition or rule failed.
+    Mod,
     MissingBiomeProvider,
     BiomeQueryFailed,
     MissingBiome,
@@ -62,6 +71,7 @@ impl std::fmt::Display for MaterialRuleError {
             Self::MissingDensityProvider => "missing material density provider",
             Self::UnknownRule => "unknown material rule",
             Self::UnknownCondition => "unknown material condition",
+            Self::Mod => "mod material condition or rule failed",
             Self::MissingBiomeProvider => "missing material biome provider",
             Self::BiomeQueryFailed => "material biome lookup failed",
             Self::MissingBiome => "material position has no biome",
@@ -94,6 +104,7 @@ pub(super) enum CompiledRule<R: RandomSource> {
         rule: Box<Self>,
     },
     Bandlands,
+    Mod(Arc<dyn super::mod_types::ModMaterialRule>),
 }
 impl<R: RandomSource> CompiledRule<R> {
     fn compile<S: MaterialSurfaceQueries>(
@@ -136,6 +147,7 @@ impl<R: RandomSource> CompiledRule<R> {
                 }
             }
             MaterialRule::Bandlands => Self::Bandlands,
+            MaterialRule::Mod { inner, .. } => Self::Mod(inner),
             MaterialRule::Condition { if_true, then_run } => {
                 // Compile the predicate before the nested rule, regardless of
                 // whether the predicate will match any subsequent position.
@@ -209,6 +221,7 @@ impl<R: RandomSource> CompiledRule<R> {
                 }
             }
             Self::Bandlands => context.surface.band(position).map(Some),
+            Self::Mod(inner) => super::mod_types::apply_mod_rule(inner.as_ref(), context),
             Self::Condition { condition, rule } => {
                 if condition.test(context)? {
                     rule.apply(position, context)
@@ -245,7 +258,11 @@ impl<R: RandomSource> CompiledRule<R> {
                 rule.reset_for_chunk();
             }
             Self::Sequence(children) => children.iter_mut().for_each(Self::reset_for_chunk),
-            Self::Empty | Self::Block(_) | Self::OreVein { .. } | Self::Bandlands => {}
+            Self::Empty
+            | Self::Block(_)
+            | Self::OreVein { .. }
+            | Self::Bandlands
+            | Self::Mod(_) => {}
         }
     }
 }
@@ -262,6 +279,7 @@ where
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
             Self::Bandlands => Self::Bandlands,
+            Self::Mod(inner) => Self::Mod(inner.clone()),
             Self::OreVein {
                 blocks,
                 raw_ore_chance,
@@ -322,6 +340,7 @@ where
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
             Self::Bandlands => Self::Bandlands,
+            Self::Mod(inner) => Self::Mod(inner.clone()),
             Self::OreVein {
                 blocks,
                 raw_ore_chance,
@@ -403,7 +422,7 @@ where
         match self {
             Self::Block(_) | Self::Bandlands => true,
             Self::Sequence(children) => children.iter().any(Self::always_produces),
-            Self::Empty | Self::OreVein { .. } | Self::Condition { .. } => false,
+            Self::Empty | Self::OreVein { .. } | Self::Condition { .. } | Self::Mod(_) => false,
         }
     }
     /// The first y of each band in which this rule specialises differently
@@ -449,7 +468,7 @@ impl MaterialRule {
             return i32::MAX;
         }
         match self {
-            Self::Block(_) | Self::Bandlands => i32::MIN,
+            Self::Block(_) | Self::Bandlands | Self::Mod { .. } => i32::MIN,
             Self::Reference(rule) => rule.ore_vein_top_within(depth + 1, nodes),
             Self::OreVein {
                 positive_y: [low, high],
@@ -508,7 +527,7 @@ impl MaterialRule {
             return false;
         }
         match self {
-            Self::Block(_) | Self::Bandlands | Self::OreVein { .. } => true,
+            Self::Block(_) | Self::Bandlands | Self::OreVein { .. } | Self::Mod { .. } => true,
             Self::Reference(rule) => {
                 rule.collect_ceiling_bound(depth + 1, nodes, has_ceiling, max_fixed, max_with_depth)
             }
@@ -832,7 +851,7 @@ fn density_bindings(rule: &MaterialRule, out: &mut Vec<DensityBinding>) {
                 density_bindings(child, out);
             }
         }
-        MaterialRule::Block(_) | MaterialRule::Bandlands => {}
+        MaterialRule::Block(_) | MaterialRule::Bandlands | MaterialRule::Mod { .. } => {}
     }
 }
 impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S>

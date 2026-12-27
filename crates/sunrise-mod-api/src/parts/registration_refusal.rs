@@ -139,6 +139,8 @@ impl PartRegistrar {
             structure_types,
             pool_element_types,
             structure_processor_types,
+            material_condition_types,
+            material_rule_types,
             rule_test_types,
             pos_rule_test_types,
             feature_types,

@@ -5,6 +5,7 @@
 mod codec;
 mod density;
 mod library;
+pub mod mod_types;
 mod noise;
 mod rule;
 use super::{
@@ -212,6 +213,13 @@ pub enum MaterialCondition {
     },
     Not(Box<MaterialCondition>),
     Reference(MaterialConditionReference),
+    /// A condition of a type a mod registered.
+    Mod {
+        /// Registered type id, `modid:slope_condition`.
+        id: Box<str>,
+        /// Decoded condition.
+        inner: Arc<dyn mod_types::ModMaterialCondition>,
+    },
 }
 
 /// A fresh worker's revisions; conditions compiled before its first update hold the one before, which no update reaches.
@@ -716,6 +724,9 @@ impl<R: RandomSource> Compiled<R> {
                         .wrapping_add(*offset)
                         .wrapping_add(surface)
                         .wrapping_add(secondary)
+            }
+            Kind::Simple(MaterialCondition::Mod { inner, .. }) => {
+                mod_types::test_mod_condition(inner.as_ref(), context)?
             }
             Kind::Gradient { low, high, random } => {
                 let y = context.position.y;
