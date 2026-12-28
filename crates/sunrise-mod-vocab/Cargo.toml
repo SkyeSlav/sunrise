@@ -33,6 +33,8 @@ sunrise-threads = { path = "../sunrise-threads" }
 [features]
 # Scoped mod installation for other crates' tests (`mod_api::testing`).
 testing = []
+# Client UDP sockets (`open_udp_socket`); a vanilla build without this has no socket implementation.
+sunrise-extras = []
 # Test-only generated mixed-output contract, not a shipped gameplay hook.
 
 [lints]
