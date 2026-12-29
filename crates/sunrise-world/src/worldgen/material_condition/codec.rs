@@ -24,6 +24,14 @@ pub(super) fn identifier(name: &str) -> Result<String, DecodeError> {
     }
     Ok(format!("{namespace}:{path}"))
 }
+/// JSON `true`/`false`, or NBT-round-tripped `1`/`0`. Other numbers refuse.
+fn json_boolean(raw: &RawValue) -> Result<bool, DecodeError> {
+    match raw.get() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(DecodeError::Field("boolean")),
+    }
+}
 #[derive(Clone, Debug)]
 pub struct MaterialConditionReference {
     name: String,
@@ -145,6 +153,17 @@ impl MaterialConditionRegistry {
         })
     }
     pub fn decode(&self, json: &str) -> Result<MaterialCondition, DecodeError> {
+        self.decode_at_depth(json, 0)
+    }
+    /// Decode an inline condition whose node sits at `depth` in a surrounding tree.
+    pub(crate) fn decode_at_depth(
+        &self,
+        json: &str,
+        depth: usize,
+    ) -> Result<MaterialCondition, DecodeError> {
+        if depth >= 256 {
+            return Err(DecodeError::Field("material condition depth"));
+        }
         let raw: Box<RawValue> = serde_json::from_str(json)?;
         // Borrowed: an inline condition only reads the accepted registry, and a decode has no
         // definitions of its own to resolve into it.
@@ -155,7 +174,7 @@ impl MaterialConditionRegistry {
                 ..Loader::default()
             }),
         }
-        .node(&raw, 0)
+        .node(&raw, depth)
     }
     pub fn get(&self, name: &str) -> Option<MaterialConditionReference> {
         let name = identifier(name).ok()?;
@@ -183,7 +202,6 @@ struct Loader<'a> {
     active: BTreeSet<String>,                     // LOOKUP
     biomes: Option<Arc<BiomeCatalog>>,
     nodes: usize,
-    nested_depth: usize,
 }
 pub(super) struct ConditionSession<'a> {
     loader: RefCell<Loader<'a>>,
@@ -243,9 +261,7 @@ impl ConditionSession<'_> {
             required(&object, "type")?.get(),
         )?)?;
         let number = |name| integer(required(&object, name)?);
-        let boolean = |name| {
-            serde_json::from_str::<bool>(required(&object, name)?.get()).map_err(DecodeError::from)
-        };
+        let boolean = |name| json_boolean(required(&object, name)?);
         let anchor = |name| VerticalAnchor::from_json(required(&object, name)?.get());
         let multiplier = || {
             int_range(
@@ -263,7 +279,7 @@ impl ConditionSession<'_> {
                 min: double(required(&object, "min_threshold")?)?,
                 max: double(required(&object, "max_threshold")?)?,
                 is_3d: optional(&object, "is_3d")
-                    .map(|raw| serde_json::from_str(raw.get()))
+                    .map(json_boolean)
                     .transpose()?
                     .unwrap_or(false),
             },
@@ -348,34 +364,33 @@ impl ConditionSession<'_> {
             )),
             other => {
                 let value: serde_json::Value = serde_json::from_str(raw.get())?;
-                let scope = super::mod_types::MaterialDecodeScope::new(None, Some(self), None);
+                let scope = super::mod_types::MaterialDecodeScope::new(None, Some(self), None)
+                    .with_depth(depth + 1);
                 return super::mod_types::decode_mod_condition(other, &value, &scope);
             }
         })
     }
 }
 impl super::mod_types::NestedConditionDecode for ConditionSession<'_> {
-    fn decode_nested_condition(&self, json: &str) -> Result<MaterialCondition, DecodeError> {
-        // Nested decode resets the node depth, so count entries here: a chain
-        // of definitions wrapping each other through a mod type must refuse
-        // at the same bound a vanilla chain does, not overflow the stack.
-        {
-            let mut loader = self.loader.borrow_mut();
-            if loader.nested_depth >= 256 {
-                return Err(DecodeError::Field("material condition depth"));
-            }
-            loader.nested_depth += 1;
+    fn decode_nested_condition(
+        &self,
+        json: &str,
+        depth: usize,
+    ) -> Result<MaterialCondition, DecodeError> {
+        if depth >= 256 {
+            return Err(DecodeError::Field("material condition depth"));
         }
-        let raw: Result<Box<RawValue>, DecodeError> =
-            serde_json::from_str(json).map_err(DecodeError::from);
-        let decoded = raw.and_then(|raw| self.node(&raw, 0));
-        self.loader.borrow_mut().nested_depth -= 1;
-        decoded
+        let raw: Box<RawValue> = serde_json::from_str(json)?;
+        self.node(&raw, depth)
     }
 }
 impl MaterialCondition {
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
-        MaterialConditionRegistry::default().decode(json)
+        Self::from_json_at_depth(json, 0)
+    }
+    /// Decode a standalone condition whose node sits at `depth`.
+    pub(crate) fn from_json_at_depth(json: &str, depth: usize) -> Result<Self, DecodeError> {
+        MaterialConditionRegistry::default().decode_at_depth(json, depth)
     }
     /// Encode the vanilla codec value. Nonfinite double thresholds use the
     /// same NaN/Infinity tokens as Gson; strict JSON decoding rejects those tokens.
@@ -531,6 +546,98 @@ mod tests {
         duplicate.insert("minecraft:z".to_owned(), r#"{"type":"steep"}"#.to_owned());
         assert!(MaterialConditionRegistry::from_json(&duplicate).is_err());
         assert_eq!(reference.to_json().unwrap(), r#""minecraft:a""#);
+    }
+
+    #[test]
+    fn nbt_booleans_zero_and_one_decode_on_vanilla_conditions() {
+        let stone = MaterialCondition::from_json(
+            r#"{"type":"minecraft:stone_depth","offset":0,"add_surface_depth":1,"secondary_depth_range":0,"surface_type":"floor"}"#,
+        )
+        .unwrap();
+        match stone {
+            MaterialCondition::StoneDepth {
+                add_surface_depth,
+                ceiling,
+                ..
+            } => {
+                assert!(add_surface_depth);
+                assert!(!ceiling);
+            }
+            other => panic!("{other:?}"),
+        }
+        let stone_false = MaterialCondition::from_json(
+            r#"{"type":"minecraft:stone_depth","offset":0,"add_surface_depth":0,"secondary_depth_range":0,"surface_type":"ceiling"}"#,
+        )
+        .unwrap();
+        match stone_false {
+            MaterialCondition::StoneDepth {
+                add_surface_depth,
+                ceiling,
+                ..
+            } => {
+                assert!(!add_surface_depth);
+                assert!(ceiling);
+            }
+            other => panic!("{other:?}"),
+        }
+        let y_above = MaterialCondition::from_json(
+            r#"{"type":"minecraft:y_above","anchor":{"absolute":0},"surface_depth_multiplier":0,"add_stone_depth":1}"#,
+        )
+        .unwrap();
+        match y_above {
+            MaterialCondition::YAbove {
+                add_stone_depth, ..
+            } => assert!(add_stone_depth),
+            other => panic!("{other:?}"),
+        }
+        let y_above_json = MaterialCondition::from_json(
+            r#"{"type":"minecraft:y_above","anchor":{"absolute":0},"surface_depth_multiplier":0,"add_stone_depth":false}"#,
+        )
+        .unwrap();
+        match y_above_json {
+            MaterialCondition::YAbove {
+                add_stone_depth, ..
+            } => assert!(!add_stone_depth),
+            other => panic!("{other:?}"),
+        }
+        let water = MaterialCondition::from_json(
+            r#"{"type":"minecraft:water","offset":0,"surface_depth_multiplier":0,"add_stone_depth":0}"#,
+        )
+        .unwrap();
+        match water {
+            MaterialCondition::Water {
+                add_stone_depth, ..
+            } => assert!(!add_stone_depth),
+            other => panic!("{other:?}"),
+        }
+        let noise = MaterialCondition::from_json(
+            r#"{"type":"minecraft:noise_threshold","noise":"minecraft:surface","min_threshold":0.0,"max_threshold":1.0,"is_3d":1}"#,
+        )
+        .unwrap();
+        match noise {
+            MaterialCondition::NoiseThreshold { is_3d, .. } => assert!(is_3d),
+            other => panic!("{other:?}"),
+        }
+        let noise_json = MaterialCondition::from_json(
+            r#"{"type":"minecraft:noise_threshold","noise":"minecraft:surface","min_threshold":0.0,"max_threshold":1.0,"is_3d":true}"#,
+        )
+        .unwrap();
+        match noise_json {
+            MaterialCondition::NoiseThreshold { is_3d, .. } => assert!(is_3d),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            MaterialCondition::from_json(
+                r#"{"type":"minecraft:stone_depth","offset":0,"add_surface_depth":2,"secondary_depth_range":0,"surface_type":"floor"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            MaterialCondition::from_json(
+                r#"{"type":"minecraft:noise_threshold","noise":"minecraft:surface","min_threshold":0.0,"max_threshold":1.0,"is_3d":2}"#,
+            )
+            .is_err()
+        );
     }
 }
 

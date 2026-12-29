@@ -21,12 +21,16 @@ fn boxed(error: impl std::error::Error + Send + Sync + 'static) -> ModMaterialEr
 
 /// Nested condition decode against the loader currently resolving definitions.
 pub(super) trait NestedConditionDecode {
-    fn decode_nested_condition(&self, json: &str) -> Result<MaterialCondition, DecodeError>;
+    fn decode_nested_condition(
+        &self,
+        json: &str,
+        depth: usize,
+    ) -> Result<MaterialCondition, DecodeError>;
 }
 
 /// Nested rule decode against the library currently resolving definitions.
 pub(super) trait NestedRuleDecode {
-    fn decode_nested_rule(&self, json: &str) -> Result<MaterialRule, DecodeError>;
+    fn decode_nested_rule(&self, json: &str, depth: usize) -> Result<MaterialRule, DecodeError>;
 }
 
 /// Surface inputs a mod condition or rule reads at one position: the same
@@ -245,16 +249,18 @@ impl ModMaterialDecode for MaterialDecodeScope<'_> {
     }
     fn condition(&self, json: &str) -> Result<MaterialCondition, ModMaterialError> {
         if let Some(conditions) = self.conditions {
-            return conditions.decode_nested_condition(json).map_err(boxed);
+            return conditions
+                .decode_nested_condition(json, self.depth)
+                .map_err(boxed);
         }
         match self.registry {
-            Some(registry) => registry.decode(json).map_err(boxed),
-            None => MaterialCondition::from_json(json).map_err(boxed),
+            Some(registry) => registry.decode_at_depth(json, self.depth).map_err(boxed),
+            None => MaterialCondition::from_json_at_depth(json, self.depth).map_err(boxed),
         }
     }
     fn rule(&self, json: &str) -> Result<MaterialRule, ModMaterialError> {
         if let Some(rules) = self.rules {
-            return rules.decode_nested_rule(json).map_err(boxed);
+            return rules.decode_nested_rule(json, self.depth).map_err(boxed);
         }
         super::library::decode_rule_without_library(
             json,
@@ -379,10 +385,18 @@ pub(super) fn test_mod_condition<R: RandomSource, S: MaterialSurfaceQueries>(
     context: &mut Context<R, S>,
     root: &R::Positional,
 ) -> Result<bool, super::MaterialRuleError> {
-    let mut view = EvalView::new(context, root);
-    inner
-        .test(&mut view)
-        .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
+    let eval = |context: &mut Context<R, S>| {
+        let mut view = EvalView::new(context, root);
+        inner
+            .test(&mut view)
+            .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
+    };
+    // Nested test_condition/apply_rule already counted this crossing.
+    if context.nested_depth == 0 {
+        context.with_nested(eval)
+    } else {
+        eval(context)
+    }
 }
 
 /// Evaluate a mod rule against the worker context.
@@ -391,10 +405,18 @@ pub(super) fn apply_mod_rule<R: RandomSource, S: MaterialSurfaceQueries>(
     context: &mut Context<R, S>,
     root: &R::Positional,
 ) -> Result<Option<BlockStateId>, super::MaterialRuleError> {
-    let mut view = EvalView::new(context, root);
-    inner
-        .apply(&mut view)
-        .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
+    let eval = |context: &mut Context<R, S>| {
+        let mut view = EvalView::new(context, root);
+        inner
+            .apply(&mut view)
+            .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
+    };
+    // Nested test_condition/apply_rule already counted this crossing.
+    if context.nested_depth == 0 {
+        context.with_nested(eval)
+    } else {
+        eval(context)
+    }
 }
 
 #[cfg(test)]
@@ -1146,6 +1168,255 @@ mod tests {
             worker.update_y(0, 0, 0, 64);
             let err = worker.test(index).unwrap_err();
             assert!(source_chain_has_inner(&err), "{err}");
+        });
+    }
+
+    #[test]
+    fn nested_vanilla_conditions_decode_nbt_booleans_through_a_mod_wrap() {
+        let (conditions, rules) = nested_install();
+        with_test_material_types(&conditions, &rules, || {
+            MaterialConditionRegistry::default()
+                .decode(
+                    r#"{"type":"example:wrap","condition":{"type":"minecraft:stone_depth","offset":0,"add_surface_depth":1,"secondary_depth_range":0,"surface_type":"floor"}}"#,
+                )
+                .unwrap();
+            MaterialConditionRegistry::default()
+                .decode(
+                    r#"{"type":"example:wrap","condition":{"type":"minecraft:y_above","anchor":{"absolute":0},"surface_depth_multiplier":0,"add_stone_depth":0}}"#,
+                )
+                .unwrap();
+        });
+    }
+
+    /// Each level decodes fifteen vanilla `not` wrappers around the next mod
+    /// level from a shallow generated entry, so only a running depth counter
+    /// (not a per-segment reset, and not serde's container limit) can refuse
+    /// a chain whose segments are each far under the limit.
+    struct RecurseType;
+    impl ModMaterialConditionType for RecurseType {
+        fn decode(
+            &self,
+            config: &serde_json::Value,
+            context: &dyn ModMaterialDecode,
+        ) -> Result<Arc<dyn ModMaterialCondition>, ModMaterialError> {
+            let levels = config
+                .get("levels")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| boxed(std::io::Error::other("missing levels")))?;
+            if levels == 0 {
+                return Ok(Arc::new(Keep));
+            }
+            let mut json = format!(r#"{{"type":"example:recurse","levels":{}}}"#, levels - 1);
+            for _ in 0..15 {
+                json = format!(r#"{{"type":"minecraft:not","invert":{json}}}"#);
+            }
+            let inner = context.condition(&json)?;
+            Ok(Arc::new(HoleWrap {
+                inner: Arc::new(inner),
+            }))
+        }
+    }
+
+    #[test]
+    fn alternating_vanilla_and_mod_wrappers_share_one_decode_depth() {
+        // Decode recursion near the limit needs a game-thread-sized stack;
+        // the default test thread stack is a quarter of that.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut conditions = ModMaterialConditionTypes::new();
+                conditions.insert("example:recurse".into(), Arc::new(RecurseType));
+                let rules = ModMaterialRuleTypes::new();
+                with_test_material_types(&conditions, &rules, || {
+                    MaterialConditionRegistry::default()
+                        .decode(r#"{"type":"example:recurse","levels":15}"#)
+                        .expect("total depth stays under the limit");
+                    let err = MaterialConditionRegistry::default()
+                        .decode(r#"{"type":"example:recurse","levels":17}"#)
+                        .unwrap_err();
+                    let text = format!("{err:?}");
+                    assert!(text.contains("depth") || text.contains("size"), "{err}");
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[derive(Debug)]
+    struct Cycle {
+        slot: Arc<std::sync::OnceLock<Arc<MaterialCondition>>>,
+    }
+    impl ModMaterialCondition for Cycle {
+        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+            let inner = self
+                .slot
+                .get()
+                .ok_or_else(|| boxed(std::io::Error::other("cycle slot empty")))?;
+            context.test_condition(inner)
+        }
+    }
+
+    #[test]
+    fn evaluation_crossing_mod_boundaries_refuses_past_the_depth_limit() {
+        let slot = Arc::new(std::sync::OnceLock::new());
+        let cycle = MaterialCondition::Mod {
+            id: "example:cycle".into(),
+            inner: Arc::new(Cycle { slot: slot.clone() }),
+            config: Arc::new(serde_json::json!({"type": "example:cycle"})),
+        };
+        let wrapped = MaterialCondition::Not(Box::new(cycle.clone()));
+        slot.set(Arc::new(wrapped)).unwrap();
+
+        let mut random = LegacyRandom::new(0);
+        let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+            WorldGenerationContext::new(-64, 384, 63),
+            random.fork_positional(),
+            Surface {
+                depth: 0,
+                densities: 0,
+            },
+        );
+        let index = worker.add(cycle).unwrap();
+        worker.update_xz(0, 0, 0, 0);
+        worker.update_y(0, 0, 0, 64);
+        let err = worker.test(index).unwrap_err();
+        assert!(
+            err.to_string().contains("nested material evaluation depth")
+                || err.to_string().contains("depth"),
+            "{err}"
+        );
+
+        let mut deep = MaterialCondition::Hole;
+        for _ in 0..256 {
+            deep = MaterialCondition::Not(Box::new(deep));
+        }
+        let wrap_slot = Arc::new(std::sync::OnceLock::new());
+        wrap_slot.set(Arc::new(deep)).unwrap();
+        let stored = MaterialCondition::Mod {
+            id: "example:cycle".into(),
+            inner: Arc::new(Cycle { slot: wrap_slot }),
+            config: Arc::new(serde_json::json!({"type": "example:cycle"})),
+        };
+        let stored_index = worker.add(stored).unwrap();
+        worker.update_xz(0, 0, 0, 0);
+        worker.update_y(0, 0, 0, 64);
+        let compile_err = worker.test(stored_index).unwrap_err();
+        assert!(
+            compile_err.to_string().contains("depth") || compile_err.to_string().contains("size"),
+            "{compile_err}"
+        );
+    }
+
+    struct FailSurface;
+    impl MaterialSurfaceQueries for FailSurface {
+        fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+            0
+        }
+        fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+            0.0
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReadInputs;
+    impl ModMaterialCondition for ReadInputs {
+        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+            let _ = context.density()?;
+            let _ = context.density_at(1, 0)?;
+            let _ = context.biome()?;
+            let _ = context.noise("minecraft:surface", false)?;
+            Ok(true)
+        }
+    }
+    struct ReadInputsType;
+    impl ModMaterialConditionType for ReadInputsType {
+        fn decode(
+            &self,
+            _: &serde_json::Value,
+            _: &dyn ModMaterialDecode,
+        ) -> Result<Arc<dyn ModMaterialCondition>, ModMaterialError> {
+            Ok(Arc::new(ReadInputs))
+        }
+    }
+    #[derive(Debug)]
+    struct ReadInputsRule;
+    impl ModMaterialRule for ReadInputsRule {
+        fn apply(
+            &self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<Option<BlockStateId>, ModMaterialError> {
+            let _ = context.density()?;
+            let _ = context.biome()?;
+            let _ = context.noise("minecraft:surface", false)?;
+            Ok(None)
+        }
+    }
+    struct ReadInputsRuleType;
+    impl ModMaterialRuleType for ReadInputsRuleType {
+        fn decode(
+            &self,
+            _: &serde_json::Value,
+            _: &dyn ModMaterialDecode,
+        ) -> Result<Arc<dyn ModMaterialRule>, ModMaterialError> {
+            Ok(Arc::new(ReadInputsRule))
+        }
+    }
+
+    #[test]
+    fn failing_surface_reads_fail_mod_evaluation() {
+        let mut conditions = ModMaterialConditionTypes::new();
+        conditions.insert("example:read_inputs".into(), Arc::new(ReadInputsType));
+        let mut rules = ModMaterialRuleTypes::new();
+        rules.insert(
+            "example:read_inputs_rule".into(),
+            Arc::new(ReadInputsRuleType),
+        );
+        with_test_material_types(&conditions, &rules, || {
+            let decoded = MaterialConditionRegistry::default()
+                .decode(r#"{"type":"example:read_inputs"}"#)
+                .unwrap();
+            let mut random = LegacyRandom::new(0);
+            let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                random.fork_positional(),
+                FailSurface,
+            );
+            let index = worker.add(decoded).unwrap();
+            worker.update_xz(0, 0, 0, 0);
+            worker.update_y(0, 0, 0, 64);
+            assert!(worker.test(index).is_err());
+
+            let blocks = blocks();
+            let definitions = BTreeMap::from([(
+                "example:surface".to_owned(),
+                r#"{"type":"example:read_inputs_rule"}"#.to_owned(),
+            )]);
+            let mut library = MaterialRuleLibrary::from_json(
+                &definitions,
+                &MaterialConditionRegistry::default(),
+                &blocks,
+                DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap(),
+                0,
+                false,
+            )
+            .unwrap();
+            let mut random = LegacyRandom::new(0);
+            let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                random.fork_positional(),
+                FailSurface,
+            );
+            let rule_index = worker
+                .add_rule(library.rule("example:surface").unwrap())
+                .unwrap();
+            worker.update_xz(0, 0, 0, 0);
+            worker.update_y(0, 0, 0, 64);
+            assert!(
+                worker
+                    .try_apply(rule_index, BlockPos::new(0, 64, 0))
+                    .is_err()
+            );
         });
     }
 }

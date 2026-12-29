@@ -547,7 +547,9 @@ impl MaterialRule {
             return i32::MAX;
         }
         match self {
-            Self::Block(_) | Self::Bandlands | Self::Mod { .. } => i32::MIN,
+            Self::Block(_) | Self::Bandlands => i32::MIN,
+            // A mod rule may wrap a nested ore vein the optimiser cannot see.
+            Self::Mod { .. } => i32::MAX,
             Self::Deferred(cell) => match cell.filled() {
                 Some(rule) => rule.ore_vein_top_within(depth + 1, nodes),
                 None => i32::MAX,
@@ -610,7 +612,9 @@ impl MaterialRule {
             return false;
         }
         match self {
-            Self::Block(_) | Self::Bandlands | Self::OreVein { .. } | Self::Mod { .. } => true,
+            Self::Block(_) | Self::Bandlands | Self::OreVein { .. } => true,
+            // A mod rule may wrap a nested ceiling stone_depth the optimiser cannot see.
+            Self::Mod { .. } => false,
             Self::Deferred(cell) => match cell.filled() {
                 Some(rule) => rule.collect_ceiling_bound(
                     depth + 1,
@@ -696,6 +700,7 @@ fn collect_condition_ceiling_bound(
             }
             true
         }
+        MaterialCondition::Mod { .. } => false,
         _ => true,
     }
 }
@@ -1434,6 +1439,63 @@ mod tests {
         assert_ne!(
             expected,
             [Err(MaterialRuleError::CachedConditionUnavailable)]
+        );
+    }
+
+    #[derive(Debug)]
+    struct BoundStub;
+    impl crate::worldgen::material_condition::mod_types::ModMaterialRule for BoundStub {
+        fn apply(
+            &self,
+            _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialEvalContext,
+        ) -> Result<
+            Option<BlockStateId>,
+            crate::worldgen::material_condition::mod_types::ModMaterialError,
+        > {
+            Ok(None)
+        }
+    }
+    impl crate::worldgen::material_condition::mod_types::ModMaterialCondition for BoundStub {
+        fn test(
+            &self,
+            _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialEvalContext,
+        ) -> Result<bool, crate::worldgen::material_condition::mod_types::ModMaterialError>
+        {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn mod_rules_and_conditions_leave_optimisation_bounds_unbounded() {
+        let plain = MaterialRule::Block(BlockStateId(0));
+        assert_eq!(plain.ore_vein_top(), i32::MIN);
+        assert_eq!(plain.ceiling_depth_bound(), CeilingDepthBound::None);
+
+        let mod_rule = MaterialRule::Mod {
+            id: "example:bound".into(),
+            inner: Arc::new(BoundStub),
+        };
+        assert_eq!(mod_rule.ore_vein_top(), i32::MAX);
+        assert_eq!(mod_rule.ceiling_depth_bound(), CeilingDepthBound::Unbounded);
+
+        let contained = MaterialRule::Sequence(vec![mod_rule]);
+        assert_eq!(contained.ore_vein_top(), i32::MAX);
+        assert_eq!(
+            contained.ceiling_depth_bound(),
+            CeilingDepthBound::Unbounded
+        );
+
+        let condition_rule = MaterialRule::Condition {
+            if_true: MaterialCondition::Mod {
+                id: "example:bound".into(),
+                inner: Arc::new(BoundStub),
+                config: Arc::new(serde_json::json!({"type": "example:bound"})),
+            },
+            then_run: Box::new(MaterialRule::Block(BlockStateId(0))),
+        };
+        assert_eq!(
+            condition_rule.ceiling_depth_bound(),
+            CeilingDepthBound::Unbounded
         );
     }
 }

@@ -81,7 +81,6 @@ impl MaterialRuleLibrary {
                 blocks,
                 roots: Vec::new(),
                 nodes: 0,
-                nested_depth: 0,
             }),
             pending: RefCell::new(Vec::new()),
         };
@@ -206,7 +205,6 @@ struct Loader<'a, 'b> {
     blocks: &'a BlockStateJsonCodec<'b>,
     roots: Vec<String>,
     nodes: usize,
-    nested_depth: usize,
 }
 struct RuleSession<'a, 'b> {
     loader: RefCell<Loader<'a, 'b>>,
@@ -286,7 +284,7 @@ impl RuleSession<'_, '_> {
             "minecraft:condition" => {
                 let conditions = self.loader.borrow().conditions;
                 Definition::Condition(
-                    conditions.decode(required(&object, "if_true")?.get())?,
+                    conditions.decode_at_depth(required(&object, "if_true")?.get(), depth + 1)?,
                     self.node(required(&object, "then_run")?, depth + 1)?,
                 )
             }
@@ -320,9 +318,9 @@ impl RuleSession<'_, '_> {
                     (loader.blocks, loader.conditions)
                 };
                 let scope =
-                    super::mod_types::MaterialDecodeScope::new(Some(blocks), None, Some(self));
-                // Condition decode during rule load uses the accepted registry.
-                let scope = scope.with_registry(conditions);
+                    super::mod_types::MaterialDecodeScope::new(Some(blocks), None, Some(self))
+                        .with_registry(conditions)
+                        .with_depth(depth + 1);
                 match super::mod_types::decode_mod_rule(other, &value, &scope)? {
                     MaterialRule::Mod { id, inner } => Definition::Mod { id, inner },
                     _ => return Err(DecodeError::Field("material rule type")),
@@ -331,9 +329,16 @@ impl RuleSession<'_, '_> {
         };
         Ok(Arc::new(value))
     }
-    fn decode_nested_rule_inner(&self, json: &str) -> Result<MaterialRule, DecodeError> {
+    fn decode_nested_rule_inner(
+        &self,
+        json: &str,
+        depth: usize,
+    ) -> Result<MaterialRule, DecodeError> {
+        if depth >= 256 {
+            return Err(DecodeError::Field("material rule depth"));
+        }
         let raw: Box<RawValue> = serde_json::from_str(json)?;
-        let definition = self.node(&raw, 0)?;
+        let definition = self.node(&raw, depth)?;
         // A mod rule is already decoded; deferring it would hide the inner
         // type from MaterialRuleRef::downcast_ref until the library fills.
         if let Definition::Mod { id, inner } = definition.as_ref() {
@@ -351,20 +356,8 @@ impl RuleSession<'_, '_> {
     }
 }
 impl super::mod_types::NestedRuleDecode for RuleSession<'_, '_> {
-    fn decode_nested_rule(&self, json: &str) -> Result<MaterialRule, DecodeError> {
-        // Nested decode resets the node depth, so count entries here: a chain
-        // of definitions wrapping each other through a mod type must refuse
-        // at the same bound a vanilla chain does, not overflow the stack.
-        {
-            let mut loader = self.loader.borrow_mut();
-            if loader.nested_depth >= 256 {
-                return Err(DecodeError::Field("material rule depth"));
-            }
-            loader.nested_depth += 1;
-        }
-        let decoded = self.decode_nested_rule_inner(json);
-        self.loader.borrow_mut().nested_depth -= 1;
-        decoded
+    fn decode_nested_rule(&self, json: &str, depth: usize) -> Result<MaterialRule, DecodeError> {
+        self.decode_nested_rule_inner(json, depth)
     }
 }
 
@@ -433,11 +426,11 @@ fn decode_standalone_rule(
         "minecraft:condition" => {
             let if_true = required(&object, "if_true")?.get();
             let condition = if let Some(conditions) = conditions {
-                conditions.decode_nested_condition(if_true)?
+                conditions.decode_nested_condition(if_true, depth + 1)?
             } else if let Some(registry) = registry {
-                registry.decode(if_true)?
+                registry.decode_at_depth(if_true, depth + 1)?
             } else {
-                MaterialCondition::from_json(if_true)?
+                MaterialCondition::from_json_at_depth(if_true, depth + 1)?
             };
             MaterialRule::Condition {
                 if_true: condition,

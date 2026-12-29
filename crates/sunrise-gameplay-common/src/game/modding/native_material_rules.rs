@@ -48,19 +48,21 @@ impl MaterialDecodeContext for Decoding<'_> {
             .map(|worker| worker.metadata as &dyn BlockMetadata)
             .unwrap_or(&EmptyMetadata)
     }
-    fn state(&self, block: BlockKey) -> BlockState {
-        self.worker
-            .map(|worker| worker.state(block))
-            .unwrap_or_else(|| {
-                let _ = block;
-                panic!("material decode has no default state without worker resources")
-            })
+    fn state(&self, block: BlockKey) -> Result<BlockState, MaterialRuleError> {
+        Ok(self.worker()?.state(block))
     }
-    fn state_with(&self, block: BlockKey, properties: &[(&str, &str)]) -> BlockState {
-        match (self.worker, self.engine.registry()) {
-            (Some(worker), Some(registry)) => worker.state_with(registry, block, properties),
-            _ => self.state(block),
-        }
+    fn state_with(
+        &self,
+        block: BlockKey,
+        properties: &[(&str, &str)],
+    ) -> Result<BlockState, MaterialRuleError> {
+        let worker = self.worker()?;
+        let Some(registry) = self.engine.registry() else {
+            return Err(message_error(
+                "material block lookup needs prepared worker resources",
+            ));
+        };
+        Ok(worker.state_with(registry, block, properties))
     }
     fn decode_block_state(&self, config: &Tag) -> Result<BlockState, MaterialRuleError> {
         let value = sunrise_core::json_nbt::tag_to_json(config).map_err(material_error)?;
@@ -287,21 +289,20 @@ impl MaterialEvalContext for EvalView<'_> {
         let p = self.inner.position();
         [p.x, p.y, p.z]
     }
-    fn density(&mut self) -> Option<f32> {
-        self.inner.density().ok()
+    fn density(&mut self) -> Result<f32, MaterialRuleError> {
+        self.inner.density().map_err(material_error)
     }
-    fn density_at(&mut self, x: i32, z: i32) -> Option<f32> {
-        self.inner.density_at(x, z).ok()
+    fn density_at(&mut self, x: i32, z: i32) -> Result<f32, MaterialRuleError> {
+        self.inner.density_at(x, z).map_err(material_error)
     }
-    fn biome(&mut self) -> Option<BiomeKey> {
-        self.inner
-            .biome()
-            .ok()
-            .flatten()
-            .and_then(|name| BiomeKey::parse(&name).ok())
+    fn biome(&mut self) -> Result<Option<BiomeKey>, MaterialRuleError> {
+        match self.inner.biome().map_err(material_error)? {
+            None => Ok(None),
+            Some(name) => Ok(Some(BiomeKey::parse(&name).map_err(material_error)?)),
+        }
     }
-    fn noise(&mut self, name: &str, is_3d: bool) -> Option<f64> {
-        self.inner.noise(name, is_3d).ok()
+    fn noise(&mut self, name: &str, is_3d: bool) -> Result<f64, MaterialRuleError> {
+        self.inner.noise(name, is_3d).map_err(material_error)
     }
     fn surface_depth(&mut self) -> i32 {
         self.inner.surface_depth()
@@ -361,4 +362,135 @@ pub fn installed_material_rule_types() -> ModMaterialRuleTypes {
             (id, ty)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_world::registry::BlockStateId;
+    use sunrise_world::worldgen::material_condition::MaterialCondition as EngineCondition;
+    use sunrise_world::worldgen::material_condition::MaterialRule as EngineRule;
+
+    struct StubDecode;
+    impl ModMaterialDecode for StubDecode {
+        fn decode_block_state(&self, _: &str) -> Result<BlockStateId, ModMaterialError> {
+            Err(boxed(std::io::Error::other("no blocks")))
+        }
+        fn condition(&self, _: &str) -> Result<EngineCondition, ModMaterialError> {
+            Err(boxed(std::io::Error::other("no conditions")))
+        }
+        fn rule(&self, _: &str) -> Result<EngineRule, ModMaterialError> {
+            Err(boxed(std::io::Error::other("no rules")))
+        }
+    }
+
+    struct FailEval {
+        biome_name: Option<&'static str>,
+    }
+    impl ModMaterialEvalContext for FailEval {
+        fn position(&self) -> sunrise_core::position::BlockPos {
+            sunrise_core::position::BlockPos::new(0, 0, 0)
+        }
+        fn density(&mut self) -> Result<f32, ModMaterialError> {
+            Err(boxed(std::io::Error::other("density failed")))
+        }
+        fn density_at(&mut self, _: i32, _: i32) -> Result<f32, ModMaterialError> {
+            Err(boxed(std::io::Error::other("density_at failed")))
+        }
+        fn biome(&mut self) -> Result<Option<Arc<str>>, ModMaterialError> {
+            match self.biome_name {
+                Some(name) => Ok(Some(Arc::from(name))),
+                None => Err(boxed(std::io::Error::other("biome failed"))),
+            }
+        }
+        fn noise(&mut self, _: &str, _: bool) -> Result<f64, ModMaterialError> {
+            Err(boxed(std::io::Error::other("noise failed")))
+        }
+        fn surface_depth(&mut self) -> i32 {
+            0
+        }
+        fn test_condition(&mut self, _: &Arc<EngineCondition>) -> Result<bool, ModMaterialError> {
+            Err(boxed(std::io::Error::other("no nested condition")))
+        }
+        fn apply_rule(
+            &mut self,
+            _: &Arc<EngineRule>,
+        ) -> Result<Option<BlockStateId>, ModMaterialError> {
+            Err(boxed(std::io::Error::other("no nested rule")))
+        }
+    }
+
+    #[derive(Debug)]
+    struct StateOnDecode;
+    impl MaterialConditionType for StateOnDecode {
+        fn decode(
+            &self,
+            context: &dyn MaterialDecodeContext,
+            _: &Tag,
+        ) -> Result<Arc<dyn MaterialCondition>, MaterialRuleError> {
+            let _ = context.state(mod_api::__private::parts_installation::block_key(0))?;
+            let _ =
+                context.state_with(mod_api::__private::parts_installation::block_key(0), &[])?;
+            Err(MaterialRuleError::new(std::io::Error::other(
+                "state should have refused",
+            )))
+        }
+    }
+
+    #[test]
+    fn decode_state_without_worker_resources_returns_err() {
+        let adapter = ConditionType {
+            inner: Arc::new(StateOnDecode),
+        };
+        let err = adapter
+            .decode(&serde_json::json!({"type": "example:state"}), &StubDecode)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("worker resources") || text.contains("prepared worker"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn eval_reads_propagate_inner_errors() {
+        let mut fail = FailEval { biome_name: None };
+        let mut view = EvalView {
+            inner: &mut fail,
+            index: None,
+        };
+        assert!(
+            view.density()
+                .unwrap_err()
+                .to_string()
+                .contains("density failed")
+        );
+        assert!(
+            view.density_at(1, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("density_at failed")
+        );
+        assert!(
+            view.biome()
+                .unwrap_err()
+                .to_string()
+                .contains("biome failed")
+        );
+        assert!(
+            view.noise("minecraft:surface", false)
+                .unwrap_err()
+                .to_string()
+                .contains("noise failed")
+        );
+
+        let mut bad_name = FailEval {
+            biome_name: Some("NOT A BIOME"),
+        };
+        let mut view = EvalView {
+            inner: &mut bad_name,
+            index: None,
+        };
+        assert!(view.biome().is_err());
+    }
 }

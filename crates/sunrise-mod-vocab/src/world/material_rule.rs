@@ -102,9 +102,20 @@ pub trait MaterialDecodeContext {
     fn metadata(&self) -> &dyn BlockMetadata;
     /// The block's default state; resolve once at decode rather than per
     /// position.
-    fn state(&self, block: BlockKey) -> BlockState;
+    ///
+    /// Returning `Err` fails the decode, naming the type. A condition type's
+    /// decode has no worker resources, so this lookup refuses there.
+    fn state(&self, block: BlockKey) -> Result<BlockState, MaterialRuleError>;
     /// A block state with partial properties; missing properties keep defaults.
-    fn state_with(&self, block: BlockKey, properties: &[(&str, &str)]) -> BlockState;
+    ///
+    /// Returning `Err` fails the decode, naming the type. Missing worker
+    /// resources or a missing block registry refuse; this does not fall back
+    /// to [`Self::state`].
+    fn state_with(
+        &self,
+        block: BlockKey,
+        properties: &[(&str, &str)],
+    ) -> Result<BlockState, MaterialRuleError>;
     /// Decode a vanilla block state (`"minecraft:stone"` or
     /// `{"id": "...", "properties": {...}}`), binding its block ID at load.
     /// Returns `Err` for a missing or unknown block ID.
@@ -131,16 +142,24 @@ pub trait MaterialEvalContext {
     /// The surface position being decided, as `[x, y, z]`.
     fn position(&self) -> [i32; 3];
     /// The column's preliminary surface density (`WORLD_SURFACE_WG` estimate
-    /// vanilla's `above_preliminary_surface` reads), or `None` when the
-    /// density provider is missing.
-    fn density(&mut self) -> Option<f32>;
+    /// vanilla's `above_preliminary_surface` reads).
+    ///
+    /// Returning `Err` fails this evaluation, naming the type.
+    fn density(&mut self) -> Result<f32, MaterialRuleError>;
     /// Preliminary surface density of column `(x, z)`, for a slope read.
-    fn density_at(&mut self, x: i32, z: i32) -> Option<f32>;
-    /// The biome at the current position, or `None` where unreadable.
-    fn biome(&mut self) -> Option<BiomeKey>;
+    ///
+    /// Returning `Err` fails this evaluation, naming the type.
+    fn density_at(&mut self, x: i32, z: i32) -> Result<f32, MaterialRuleError>;
+    /// The biome at the current position. `Ok(None)` only where the biome is
+    /// genuinely absent.
+    ///
+    /// Returning `Err` fails this evaluation, naming the type.
+    fn biome(&mut self) -> Result<Option<BiomeKey>, MaterialRuleError>;
     /// Sample noise `name` at the current position. `is_3d` matches vanilla's
-    /// `noise_threshold`. `None` when the noise is missing.
-    fn noise(&mut self, name: &str, is_3d: bool) -> Option<f64>;
+    /// `noise_threshold`.
+    ///
+    /// Returning `Err` fails this evaluation, naming the type.
+    fn noise(&mut self, name: &str, is_3d: bool) -> Result<f64, MaterialRuleError>;
     /// Vanilla's `surface_depth` of the current column.
     fn surface_depth(&mut self) -> i32;
     /// Evaluate a decoded nested condition at the current position. The

@@ -368,8 +368,9 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> Context<R, S> {
                 .get(&key)
                 .is_some_and(|(held, _)| Arc::ptr_eq(held, condition));
             if !hit {
-                let compiled = Compiled::compile((**condition).clone(), root, context, 0)
-                    .map_err(MaterialRuleError::from_mod)?;
+                let compiled =
+                    Compiled::compile((**condition).clone(), root, context, context.nested_depth)
+                        .map_err(MaterialRuleError::from_mod)?;
                 context
                     .nested_conditions
                     .insert(key, (condition.clone(), compiled));
@@ -395,8 +396,14 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> Context<R, S> {
                 .get(&key)
                 .is_some_and(|(held, _)| Arc::ptr_eq(held, rule));
             if !hit {
-                let compiled = CompiledRule::compile((**rule).clone(), root, context, 0, &mut 0)
-                    .map_err(MaterialRuleError::from_mod)?;
+                let compiled = CompiledRule::compile(
+                    (**rule).clone(),
+                    root,
+                    context,
+                    context.nested_depth,
+                    &mut 0,
+                )
+                .map_err(MaterialRuleError::from_mod)?;
                 context.nested_rules.insert(key, (rule.clone(), compiled));
             }
             let position = context.position;
