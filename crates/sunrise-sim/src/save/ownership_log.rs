@@ -1591,23 +1591,22 @@ impl DeferredSettlement {
                     Canonical::File { .. } => None,
                 }
                 .or_else(|| folders.get(&parent_folder(path)).and_then(Option::as_ref));
-                let outcome = if let Some(error) = forced {
+                if let Some(error) = forced {
                     Err(copied(error))
                 } else {
                     match &entry.wanted {
                         Some(wanted) => match canonical.matches(wanted) {
                             Ok(true) => Ok(()),
-                            Ok(false) => Err(io::Error::other(
-                                "the prepared generation did not verify",
-                            )),
+                            Ok(false) => {
+                                Err(io::Error::other("the prepared generation did not verify"))
+                            }
                             Err(error) => Err(error),
                         },
                         None => Err(io::Error::other(
                             "a settlement entry has no wanted generation",
                         )),
                     }
-                };
-                outcome
+                }
             };
             match outcome {
                 Ok(()) => self.entries[i].stage = SettlementStage::Ready,
@@ -2916,7 +2915,9 @@ impl<'a> Publisher<'a> {
         settlement: DeferredSettlement,
     ) -> Vec<(CommitId, io::Result<Reconciled>)> {
         let DeferredSettlement {
-            mut entries, marked, ..
+            mut entries,
+            marked,
+            ..
         } = settlement;
         let ready = self
             .resolve_pending_update()
