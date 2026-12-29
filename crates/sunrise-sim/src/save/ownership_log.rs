@@ -3110,7 +3110,7 @@ impl<'a> Publisher<'a> {
         }
     }
 
-    /// Group steps 6 and 7: every verified record's `Decided` in one log append and force, a failed one reconciled alone; then the group's readers wake and its outcomes post in order.
+    /// Group steps 6 and 7: every verified syncing record's `Decided` in one log append and force, a failed one reconciled alone, a verified sync-off one left undecided and unretired until a later region force settles it; then the group's readers wake and its outcomes post in order.
     pub fn decide_group(
         &mut self,
         group: &mut [GroupPublication],
@@ -3134,10 +3134,11 @@ impl<'a> Publisher<'a> {
             Ok(()) => {
                 let mut core = self.core_mut();
                 for (at, entry) in group.iter_mut().enumerate() {
+                    let sync_region = entry.sync_region;
                     let Some(open) = entry.open_mut() else {
                         continue;
                     };
-                    if !open.submitted || open.failure.is_some() {
+                    if !open.submitted || open.failure.is_some() || !sync_region {
                         continue;
                     }
                     match core
@@ -3182,6 +3183,7 @@ impl<'a> Publisher<'a> {
         let mut touched = BTreeMap::<usize, PhysicalSaveFile>::new(); // LOOKUP
         for entry in group.iter_mut() {
             let file = entry.file.clone();
+            let sync_region = entry.sync_region;
             let published = match &mut entry.state {
                 GroupState::Done(_) => continue,
                 GroupState::Open(open) => match open.effects.take() {
@@ -3193,6 +3195,14 @@ impl<'a> Publisher<'a> {
                         effects,
                         refused: Vec::new(),
                     },
+                    None if !sync_region && open.submitted && open.failure.is_none() => {
+                        self.core_mut().authority.defer_decision(open.id);
+                        Published::plain(WriteOutcome::Deferred {
+                            file: file.clone(),
+                            r#gen: open.target.clone(),
+                            commit: open.id,
+                        })
+                    }
                     None => {
                         let kind = open
                             .failure
@@ -3413,7 +3423,7 @@ impl<'a> Publisher<'a> {
                 }
             };
         }
-        let attempt = (|| -> io::Result<Reconciled> {
+        let attempt = (|| -> io::Result<Option<Reconciled>> {
             self.flush_pending()?;
             request
                 .canonical
@@ -3426,16 +3436,32 @@ impl<'a> Publisher<'a> {
             if !request.canonical.matches(&request.prepared)? {
                 return Err(io::Error::other("the prepared generation did not verify"));
             }
-            self.decide(id, Decision::Durable(request.target.clone()))
+            if force {
+                self.decide(id, Decision::Durable(request.target.clone()))
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
         })();
         let (outcome, effects) = match attempt {
-            Ok(done) => (
+            Ok(Some(done)) => (
                 WriteOutcome::Durable {
                     file: file.clone(),
                     r#gen: request.target.clone(),
                 },
                 done.effects,
             ),
+            Ok(None) => {
+                self.core_mut().authority.defer_decision(id);
+                (
+                    WriteOutcome::Deferred {
+                        file: file.clone(),
+                        r#gen: request.target.clone(),
+                        commit: id,
+                    },
+                    DecidedEffects::default(),
+                )
+            }
             Err(e) => {
                 {
                     let mut core = self.core_mut();
@@ -3837,6 +3863,26 @@ impl<'a> Publisher<'a> {
             log::warn!("Sunrise: the ownership log is not compacted: {e}");
         }
         self.state().unretired.iter().copied().collect() // ORDER-FREE: sorted keys
+    }
+
+    /// After a region force: every undecided publication is reconciled to a decision, then cleanup and retirement drain.
+    pub fn settle_deferred(&mut self) -> io::Result<()> {
+        let mut failure = None;
+        for (id, result) in self.reconcile_open() {
+            if let Err(error) = result {
+                failure.get_or_insert_with(|| {
+                    io::Error::other(format!(
+                        "ownership commit {} stays undecided: {error}",
+                        id.0
+                    ))
+                });
+            }
+        }
+        self.drain();
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Close: every open publication is driven to a decision; the commits that could not be are returned.
