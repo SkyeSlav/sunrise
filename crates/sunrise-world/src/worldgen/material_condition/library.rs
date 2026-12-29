@@ -81,6 +81,7 @@ impl MaterialRuleLibrary {
                 blocks,
                 roots: Vec::new(),
                 nodes: 0,
+                nested_depth: 0,
             }),
             pending: RefCell::new(Vec::new()),
         };
@@ -205,6 +206,7 @@ struct Loader<'a, 'b> {
     blocks: &'a BlockStateJsonCodec<'b>,
     roots: Vec<String>,
     nodes: usize,
+    nested_depth: usize,
 }
 struct RuleSession<'a, 'b> {
     loader: RefCell<Loader<'a, 'b>>,
@@ -329,14 +331,7 @@ impl RuleSession<'_, '_> {
         };
         Ok(Arc::new(value))
     }
-    fn defer(&self, definition: Arc<Definition>) -> MaterialRule {
-        let cell = DeferredMaterialRule::new();
-        self.pending.borrow_mut().push((cell.clone(), definition));
-        MaterialRule::Deferred(cell)
-    }
-}
-impl super::mod_types::NestedRuleDecode for RuleSession<'_, '_> {
-    fn decode_nested_rule(&self, json: &str) -> Result<MaterialRule, DecodeError> {
+    fn decode_nested_rule_inner(&self, json: &str) -> Result<MaterialRule, DecodeError> {
         let raw: Box<RawValue> = serde_json::from_str(json)?;
         let definition = self.node(&raw, 0)?;
         // A mod rule is already decoded; deferring it would hide the inner
@@ -349,6 +344,28 @@ impl super::mod_types::NestedRuleDecode for RuleSession<'_, '_> {
         }
         Ok(self.defer(definition))
     }
+    fn defer(&self, definition: Arc<Definition>) -> MaterialRule {
+        let cell = DeferredMaterialRule::new();
+        self.pending.borrow_mut().push((cell.clone(), definition));
+        MaterialRule::Deferred(cell)
+    }
+}
+impl super::mod_types::NestedRuleDecode for RuleSession<'_, '_> {
+    fn decode_nested_rule(&self, json: &str) -> Result<MaterialRule, DecodeError> {
+        // Nested decode resets the node depth, so count entries here: a chain
+        // of definitions wrapping each other through a mod type must refuse
+        // at the same bound a vanilla chain does, not overflow the stack.
+        {
+            let mut loader = self.loader.borrow_mut();
+            if loader.nested_depth >= 256 {
+                return Err(DecodeError::Field("material rule depth"));
+            }
+            loader.nested_depth += 1;
+        }
+        let decoded = self.decode_nested_rule_inner(json);
+        self.loader.borrow_mut().nested_depth -= 1;
+        decoded
+    }
 }
 
 /// Decode a nested rule when no library is loading: kinds that need neither
@@ -358,9 +375,10 @@ pub(super) fn decode_rule_without_library(
     blocks: Option<&BlockStateJsonCodec<'_>>,
     conditions: Option<&dyn super::mod_types::NestedConditionDecode>,
     registry: Option<&MaterialConditionRegistry>,
+    depth: usize,
 ) -> Result<MaterialRule, DecodeError> {
     let raw: Box<RawValue> = serde_json::from_str(json)?;
-    decode_standalone_rule(&raw, 0, &mut 0, blocks, conditions, registry)
+    decode_standalone_rule(&raw, depth, &mut 0, blocks, conditions, registry)
 }
 
 fn decode_standalone_rule(
@@ -439,7 +457,8 @@ fn decode_standalone_rule(
         other => {
             let value: serde_json::Value = serde_json::from_str(raw.get())?;
             let scope =
-                super::mod_types::MaterialDecodeScope::standalone(blocks, conditions, registry);
+                super::mod_types::MaterialDecodeScope::standalone(blocks, conditions, registry)
+                    .with_depth(depth + 1);
             super::mod_types::decode_mod_rule(other, &value, &scope)?
         }
     })

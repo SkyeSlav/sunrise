@@ -183,6 +183,7 @@ struct Loader<'a> {
     active: BTreeSet<String>,                     // LOOKUP
     biomes: Option<Arc<BiomeCatalog>>,
     nodes: usize,
+    nested_depth: usize,
 }
 pub(super) struct ConditionSession<'a> {
     loader: RefCell<Loader<'a>>,
@@ -355,8 +356,21 @@ impl ConditionSession<'_> {
 }
 impl super::mod_types::NestedConditionDecode for ConditionSession<'_> {
     fn decode_nested_condition(&self, json: &str) -> Result<MaterialCondition, DecodeError> {
-        let raw: Box<RawValue> = serde_json::from_str(json)?;
-        self.node(&raw, 0)
+        // Nested decode resets the node depth, so count entries here: a chain
+        // of definitions wrapping each other through a mod type must refuse
+        // at the same bound a vanilla chain does, not overflow the stack.
+        {
+            let mut loader = self.loader.borrow_mut();
+            if loader.nested_depth >= 256 {
+                return Err(DecodeError::Field("material condition depth"));
+            }
+            loader.nested_depth += 1;
+        }
+        let raw: Result<Box<RawValue>, DecodeError> =
+            serde_json::from_str(json).map_err(DecodeError::from);
+        let decoded = raw.and_then(|raw| self.node(&raw, 0));
+        self.loader.borrow_mut().nested_depth -= 1;
+        decoded
     }
 }
 impl MaterialCondition {

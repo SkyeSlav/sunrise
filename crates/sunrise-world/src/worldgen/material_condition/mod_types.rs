@@ -192,6 +192,7 @@ pub struct MaterialDecodeScope<'a> {
     conditions: Option<&'a dyn NestedConditionDecode>,
     registry: Option<&'a MaterialConditionRegistry>,
     rules: Option<&'a dyn NestedRuleDecode>,
+    depth: usize,
 }
 impl<'a> MaterialDecodeScope<'a> {
     /// Scope with optional block lookup, nested condition decode and nested rule decode.
@@ -205,6 +206,7 @@ impl<'a> MaterialDecodeScope<'a> {
             conditions,
             registry: None,
             rules,
+            depth: 0,
         }
     }
     /// Bind the accepted condition registry used while rules load.
@@ -223,7 +225,13 @@ impl<'a> MaterialDecodeScope<'a> {
             conditions,
             registry,
             rules: None,
+            depth: 0,
         }
+    }
+    /// The nested decode depth this scope's standalone rule decode starts at.
+    pub(super) fn with_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
     }
 }
 impl ModMaterialDecode for MaterialDecodeScope<'_> {
@@ -253,6 +261,7 @@ impl ModMaterialDecode for MaterialDecodeScope<'_> {
             self.blocks,
             self.conditions,
             self.registry,
+            self.depth,
         )
         .map_err(boxed)
     }
