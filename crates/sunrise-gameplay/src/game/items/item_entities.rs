@@ -2,7 +2,6 @@
 use super::*;
 use crate::game::deflect::with_flag;
 use crate::game::server_side::lan_entities::advance_entity_id_counter;
-use sunrise_gameplay_common::game::collision_source::Mover;
 use sunrise_gameplay_common::game::creatures;
 use sunrise_sim::store::{
     base::{BaseFlags, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
@@ -24,6 +23,8 @@ struct BodyState {
     fire: i32,
     ticks: u32,
     on_ground: bool,
+    /// `Entity.noPhysics`.
+    no_physics: bool,
 }
 
 impl BodyState {
@@ -35,6 +36,7 @@ impl BodyState {
             fire: base.fire_ticks,
             ticks: base.tick_count,
             on_ground: false,
+            no_physics: base.flags.contains(BaseFlags::NO_PHYSICS),
         }
     }
 }
@@ -139,9 +141,7 @@ impl crate::game::ServerGame<'_> {
             .expand_towards(state.vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         let mut nearby = Vec::new();
-        let mut obstacles =
-            sunrise_sim::entities::ObstacleGrid::new(self.entity_collisions(lp, Mover::Passive));
-        obstacles.near(reach, &mut nearby);
+        self.passive_entity_collisions_in(lp, reach, &mut nearby);
         let no_physics = merging
             && item.inside_block(
                 id,
@@ -178,6 +178,7 @@ impl crate::game::ServerGame<'_> {
             &mut |splash| entered.push(splash),
         );
         state.on_ground = item.ground.on_ground;
+        state.no_physics = no_physics;
         let (previous, health, age, bounds) = (
             item.previous,
             item.health,
@@ -216,10 +217,22 @@ impl crate::game::ServerGame<'_> {
             return Ok(());
         }
         if merging && !no_physics {
+            // ItemEntity.tick: the effects of this tick's move, or of the last one while it rests.
+            let cells = lp
+                .common
+                .lv
+                .bodies
+                .items
+                .get(key)
+                .map_or_else(Vec::new, |item| {
+                    self.awaiting_blocks_along(lp, item.last_move.as_slice(), |at| {
+                        item.bounds_at(at)
+                    })
+                });
+            self.press_blocks_inside(lp, cells)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
             self.item_landing_event(lp, id, previous, state.pos, state.on_ground);
             self.entity_powder_snow_particles(lp, previous, state.pos, bounds, state.vel, false);
-        }
-        if merging {
             let tops: Vec<_> = sunrise_sim::motion::bubble_column_surfaces(
                 &lp.common.lv.world,
                 self.common.pack.assets.registry,
@@ -355,7 +368,7 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// Writes a turn's position, velocity, fall, fire, tick count and ground flag back through the store.
+    /// Writes a turn's position, velocity, fall, fire, tick count, ground flag and `noPhysics` back through the store.
     fn commit_body_state(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -370,6 +383,9 @@ impl crate::game::ServerGame<'_> {
             actor.set_fall_distance(state.fall);
             actor.set_fire_ticks(state.fire);
             actor.set_on_ground(state.on_ground);
+            actor
+                .flags_mut()
+                .set(BaseFlags::NO_PHYSICS, state.no_physics);
         }
     }
 
@@ -599,9 +615,7 @@ impl crate::game::ServerGame<'_> {
             .expand_towards(state.vel)
             .inflate(Vec3::new(1.0, 1.0, 1.0));
         let mut nearby = Vec::new();
-        let mut obstacles =
-            sunrise_sim::entities::ObstacleGrid::new(self.entity_collisions(lp, Mover::Passive));
-        obstacles.near(reach, &mut nearby);
+        self.passive_entity_collisions_in(lp, reach, &mut nearby);
         let vanilla = self.saved_refuses_damage(lp, id, "minecraft:lava", false);
         // Asked only on a burn tick: `hurtServer` refuses an invulnerable orb.
         let burn_tick = server && state.fire > 0 && state.fire % 20 == 0;
@@ -853,6 +867,21 @@ impl crate::game::ServerGame<'_> {
         self.commit_body_state(lp, key, &state);
         if server {
             self.sync_orb_fire(lp, key);
+            if !tick.burnt_out {
+                let movement = sunrise_sim::entities::Movement {
+                    from: previous,
+                    to: state.pos,
+                    wanted: Some(tick.movement.wanted),
+                };
+                let cells = match lp.common.lv.bodies.orbs.get(key) {
+                    Some(orb) => {
+                        self.awaiting_blocks_along(lp, &[movement], |at| orb.bounds_at(at))
+                    }
+                    None => Vec::new(),
+                };
+                self.press_blocks_inside(lp, cells)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
         }
         for top in bubble_tops {
             self.bubble_column_particles(lp, top);
@@ -1850,8 +1879,6 @@ impl crate::game::ServerGame<'_> {
         recipes
     }
 }
-
-use sunrise_gameplay_common::game::collision_source::CollisionSourceGameExt1 as _;
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 

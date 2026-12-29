@@ -8,12 +8,13 @@ use mod_api::__private::entity_types as vt;
 #[cfg(feature = "client")]
 use sunrise_items::equipment::{BODY, MAINHAND, OFFHAND, SADDLE};
 #[cfg(feature = "client")]
+use sunrise_sim::minecart_types::behavior_spec;
+#[cfg(feature = "client")]
 use sunrise_sim::mobs::mob_synced_ref;
 #[cfg(feature = "client")]
 use sunrise_sim::store::{
     classes_generated::{
         ClassId, CreeperC, EntityC, ExperienceOrbC, LivingEntityC, PlayerC, SlotSpec, StriderC,
-        kind_spec,
     },
     entity_store::EntityStore,
     key::EntityKey,
@@ -406,6 +407,9 @@ impl ClientEffectBodies<ClientOccupant> for ClientEntityEffects<'_, '_> {
     }
 
     fn local_player_sync_use_item(&mut self, _at: ClientOccupant) {
+        if !self.is_local() {
+            return;
+        }
         let Value::Byte(flags) = self.entry.2 else {
             return;
         };
@@ -423,6 +427,8 @@ impl ClientEffectBodies<ClientOccupant> for ClientEntityEffects<'_, '_> {
             lp.common.pl.use_start =
                 sunrise_gameplay_common::game::item_use_common::UseStart::of(stack);
             game.side_reset_client_item_use(lp);
+        } else if using.is_some() && lp.common.pl.using.is_none() {
+            lp.common.pl.use_start = Default::default();
         }
     }
 
@@ -595,7 +601,7 @@ impl crate::game::ClientGame<'_> {
         {
             return Ok(());
         }
-        let event_chain: &'static [ClassId] = if let Some(spec) = kind_spec(kind) {
+        let event_chain: &'static [ClassId] = if let Some(spec) = behavior_spec(kind) {
             spec.traits.event_chain
         } else if key.is_some_and(|k| lp.common.lv.bodies.mobs.contains(k)) {
             &[ClassId::Entity, ClassId::LivingEntity, ClassId::Mob]

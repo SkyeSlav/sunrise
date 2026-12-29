@@ -36,14 +36,12 @@ pub use social::{
     movement_sounds, requires_custom_persistence, set_age_locked_data, sound_volume, swim_sound,
     walk_target_value,
 };
-#[cfg(test)]
-use social::{
-    check_despawn_at, feline_removed_when_far, never_removed_when_far, turtle_ambient_silent,
-};
 pub(super) use social::{
     chicken_sound, cow_sound, farm_sound, inherited_voice_sounds, pig_sound, play_ambient,
     wolf_sound,
 };
+#[cfg(test)]
+use social::{feline_removed_when_far, never_removed_when_far, turtle_ambient_silent};
 #[cfg(test)]
 pub(super) use social::{play_cat_ambient, play_farm_ambient, play_wolf_ambient};
 use std::ops::ControlFlow;
@@ -1149,7 +1147,14 @@ fn tick_until_pause(
         return TickProgress::Complete(false);
     }
     // ServerLevel.tick checks despawning before ticking the entity.
-    if !check_despawn(m, base, synced.read(), w) {
+    if !check_despawn(
+        m,
+        base,
+        synced.read(),
+        w.rides,
+        w.difficulty.effective == 0.0,
+        w.nearest_player,
+    ) {
         synced.mark_removed(RemovalReason::Discarded);
         return TickProgress::Complete(false);
     }
@@ -2036,6 +2041,9 @@ fn continue_ai_tail(
                         aquatic::no_ai_step(m, base, synced, w, events);
                     }
                     super::cube::no_ai_tick(m, base, synced.read(), w, events);
+                    if m.species() == Species::IronGolem {
+                        super::golem::iron_ai_step(m, base, synced.read(), w);
+                    }
                     if m.species() == Species::Shulker {
                         super::shulker::shell_tick(m, base, synced, w, events);
                     }
@@ -4002,6 +4010,9 @@ mod in_wall_tests;
 #[cfg(test)]
 #[path = "ai/tests/inside_walk_tests.rs"]
 mod inside_walk_tests;
+#[cfg(test)]
+#[path = "ai/tests/invulnerable_target_tests.rs"]
+mod invulnerable_target_tests;
 #[cfg(test)]
 #[path = "ai/tests/iron_golem_push_tests.rs"]
 mod iron_golem_push_tests;

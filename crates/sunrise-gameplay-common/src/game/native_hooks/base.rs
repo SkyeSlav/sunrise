@@ -24,10 +24,12 @@ impl GameLevel<'_> {
     ) {
         self.fire_block_entity(block, state, entity);
     }
-    /// The text a new content sign of `state` starts with (`SignBlockEntity`
+    /// The text a content sign of `state` starts with (`SignBlockEntity`
     /// construction): a mod's answer replaces the block's declared colour and
-    /// glow. Asked as the sign's block entity is created, never for a loaded or
-    /// saved one. The level is read-only.
+    /// glow. Asked when the sign's block entity is created in a live level and
+    /// for missing or unreadable sides when a content sign is loaded in a live
+    /// level; never for vanilla signs, readable loaded sides, chunk loads or
+    /// worldgen promotion. The level is read-only.
     #[inline(always)]
     pub(in crate::game) fn native_sign_default_text(
         &self,
@@ -1136,12 +1138,14 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             _ => return Ok(None),
         };
         let items = self.items();
-        let Some(mut ingredient) = sunrise_sim::crafting::Ingredient::parse(&json, items) else {
+        let Some(ingredient) = sunrise_sim::crafting::Ingredient::parse(&json, items) else {
             return Ok(None);
         };
-        let known: Vec<String> = std::mem::take(&mut ingredient.order)
-            .into_iter()
+        let known: Vec<String> = ingredient
+            .order
+            .iter()
             .filter(|item| items.get(item).is_some())
+            .cloned()
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }
@@ -1175,7 +1179,7 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         } else if let Some(id) = json["id"].as_str() {
             json["id"] = qualified(id).into();
         }
-        Ok(recipe_result(&json).filter(|s| self.items().get(&s.item).is_some()))
+        Ok(recipe_result(&json, self.items()).filter(|s| self.items().get(&s.item).is_some()))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> BaseGameExt1<'__sg> for G {}

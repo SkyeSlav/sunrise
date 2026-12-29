@@ -988,6 +988,12 @@ pub struct GameLevel<'w> {
     pub cake_probe: bool,
     pub cake_requested: std::cell::Cell<bool>,
     pub cake_answer: Option<bool>,
+    /// Tick writes queued through a shared `&GameLevel` (`update_shape`) while a transaction is
+    /// open, flushed immediately into the innermost transaction frame when the hook returns.
+    pub pending_tick_writes: std::cell::RefCell<Vec<journal_level_effects::PendingWrite>>,
+    /// Chunks dirtied by an immediate tick cancellation through a shared `&GameLevel`
+    /// (`update_shape`), flushed immediately into `world.modified` when the hook returns.
+    pub dirty_tick_chunks: std::cell::RefCell<Vec<(i32, i32)>>,
     pub api_level: Option<mod_api::LevelRef>,
     pub level_key: transactions::LevelKey,
     pub part_state_index: Option<
@@ -1475,7 +1481,19 @@ pub use condition_reload_state::PreparedWorldReload;
 
 impl WorldTables {
     /// The registries [`WorldTables::pack_tags`] holds.
-    pub const PACK_TAG_REGISTRIES: [&'static str; 2] = ["worldgen/biome", "worldgen/structure"];
+    pub const PACK_TAG_REGISTRIES: [&'static str; 9] = [
+        "worldgen/biome",
+        "worldgen/structure",
+        // The registries whose tags an item predicate names.
+        "attribute",
+        "jukebox_song",
+        // The effects a consumed item takes away.
+        "mob_effect",
+        "potion",
+        "trim_material",
+        "trim_pattern",
+        "villager_type",
+    ];
 
     /// The level's tag generation (vanilla's `RegistryAccess` tags as `DamageSources` and `MobWorld` read them).
     pub fn tag_generation(&self) -> &Arc<sunrise_game_data::tags::TagGeneration> {

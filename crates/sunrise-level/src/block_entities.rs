@@ -559,7 +559,7 @@ impl BlockEntities {
         self.mod_energy = Some(energy);
     }
     /// Whether the energy buffer table is built (`set_mod_energy`), even an empty one: until
-    /// then (always on a client, and on a server before its first block entity pass),
+    /// then (always on a client, and on a server level that has not opened),
     /// [`Self::mod_energy`] cannot tell a block with no buffer.
     pub fn has_mod_energy_table(&self) -> bool {
         self.mod_energy.is_some()
@@ -2512,7 +2512,7 @@ mod tests {
 
     #[test]
     fn container_candidates_summary_matches_full_scan_across_all_mutations_and_loans() {
-        let sign = || BlockEntity::Sign(crate::signs_data::SignData::default());
+        let sign = || BlockEntity::Sign(Box::default());
         let mod_be = || {
             BlockEntity::Mod(Box::new(crate::chunk::block_entity::ModBlockEntity::new(
                 "test:container".into(),

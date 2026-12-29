@@ -309,7 +309,8 @@ pub struct Remote {
     /// The use this client is predicting now, if one is open.
     pub(in crate::game) use_prediction: Option<UsePrediction>,
     /// Whether a client item-use slot prediction scope is open
-    /// (`Item.use` in the air, `Item.releaseUsing`, `Item.finishUsingItem`, `on_stop_using`).
+    /// (`Item.use` in the air, `Item.onUseTick`, `Item.releaseUsing`, `Item.finishUsingItem`,
+    /// `on_stop_using`).
     pub(in crate::game) item_slot_prediction: bool,
     /// The uses whose held request a mod dropped; the next input turn settles them.
     pub(in crate::game) abandoned_uses: Vec<i32>,
@@ -698,7 +699,7 @@ impl crate::game::ClientGame<'_> {
             return Some((b.entity_type(), false));
         }
         if let Some(c) = bodies.carts.get(key) {
-            return Some((c.kind.id().to_owned(), false));
+            return Some((c.id().to_owned(), false));
         }
         if bodies.armor_stands.contains(key) {
             return Some(("minecraft:armor_stand".to_owned(), true));

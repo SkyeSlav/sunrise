@@ -98,8 +98,9 @@ fn text(nbt: &Compound, key: &str) -> Option<String> {
 /// The client block entity for one of a chunk's generated block entities,
 /// before a container's loot is unpacked: `StructureTemplate.placeInWorld`
 /// hands the template's block entity NBT to `loadWithComponents`, which is
-/// what a chunk load does with a saved one.
+/// what a chunk load does with a saved one. As there, the level settles the stacks.
 fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
+    let unsettled = crate::items::Items::default();
     let declared = crate::block_entity_types::type_for(block);
     // A mod sign has no vanilla block name; its saved entity id is still vanilla's.
     let fallback = BlockEntity::for_block(block).or_else(|| {
@@ -125,7 +126,7 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
         for axis in ["x", "y", "z"] {
             tag.insert(axis.into(), Tag::Int(0));
         }
-        return crate::save::decode_block_entity_for_block(&Tag::Compound(tag), block)
+        return crate::save::decode_block_entity_for_block(&Tag::Compound(tag), block, &unsettled)
             .map(|(_, entity)| entity)
             .or(fallback);
     }
@@ -145,11 +146,14 @@ fn generated_block_entity(block: &str, nbt: &Compound) -> Option<BlockEntity> {
         tag.insert(axis.into(), Tag::Int(0));
     }
     let tag = Tag::Compound(tag);
-    // Declared types load with the same storage shape as placed and saved mod entities.
-    let decoded = if declared.is_some() {
-        crate::save::decode_block_entity_for_block(&tag, block)
+    // Declared types and content signs with declared default text load with the block name so live and generated structures agree.
+    let decoded = if declared.is_some()
+        || (!block.starts_with("minecraft:")
+            && crate::block_entity_types::sign_text(block).is_some())
+    {
+        crate::save::decode_block_entity_for_block(&tag, block, &unsettled)
     } else {
-        crate::save::decode_block_entity(&tag)
+        crate::save::decode_block_entity(&tag, &unsettled)
     };
     // A saved kind the client cannot decode keeps the block's own entity.
     decoded.map(|(_, entity)| entity).or(fallback)
@@ -332,7 +336,8 @@ mod tests {
                     &Default::default(),
                 );
                 let (pos, BlockEntity::Mod(reloaded)) =
-                    crate::save::decode_block_entity_for_block(&saved, block).unwrap()
+                    crate::save::decode_block_entity_for_block(&saved, block, &Default::default())
+                        .unwrap()
                 else {
                     panic!("generated press did not reload as a mod block entity");
                 };
@@ -367,7 +372,7 @@ mod tests {
             else {
                 panic!("saved sign missing");
             };
-            assert_eq!(loaded, sign);
+            assert_eq!(*loaded, sign);
             assert!(generated_block_entity("minecraft:stone", &nbt).is_none());
         }
         assert!(generated_block_entity("test:road_sign", &Compound::new()).is_none());

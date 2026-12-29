@@ -1870,6 +1870,7 @@ impl crate::game::ServerGame<'_> {
                 break;
             }
             let end = step_end.unwrap();
+            let step_from = pos;
             let mob_shot = !matches!(arrow.owner, Some(Who::Player));
             let pvp = !mob_shot && super::lan_pvp::meets_players(&arrow.kind);
             let shooter = arrow.guest.filter(|_| !mob_shot).and_then(|c| {
@@ -1913,6 +1914,15 @@ impl crate::game::ServerGame<'_> {
                 arrow.owner = Some(Who::Player);
             }
             self.commit_projectile_flight(lp, arrow_key, pos, vel, &random, &arrow);
+            let reached = match next_hit {
+                Hit::Entity { at, .. } | Hit::Block { at, .. } => at,
+                Hit::None => pos,
+            };
+            let way = (step_from, reached);
+            let Some(pressed) = self.press_projectile_blocks(lp, arrow_key, arrow, way)? else {
+                return Ok(());
+            };
+            arrow = pressed;
             self.flush_arrow_events(lp, arrow_key, &mut arrow);
             if hears && next_hit != Hit::None {
                 let saved = ProjectileSnapshot {
@@ -3133,9 +3143,9 @@ impl crate::game::ServerGame<'_> {
                 MobEvent::DropInventory { mob, at } => {
                     let stacks = self
                         .mob_object_mut(lp, mob)
-                        .map(|m| std::mem::take(&mut m.extra.inventory))
+                        .map(|m| m.extra.inventory.take_all())
                         .unwrap_or_default();
-                    for stack in stacks.into_iter().filter(|stack| stack.count > 0) {
+                    for stack in stacks {
                         self.native_entity_drop_item(lp, mob, &stack.item, stack.count as i32, at);
                         self.spawn_item_own(lp, stack, at, 10);
                     }
@@ -3176,6 +3186,8 @@ impl crate::game::ServerGame<'_> {
                         "minecraft:instrument",
                         Some(sunrise_core::nbt::Tag::String(instrument.into())),
                     );
+                    // The horn's own instrument is no patch.
+                    horn.settle(self.common.res.items());
                     // Goat.dropHorn's ItemEntity constructor leaves pickupDelay at
                     // 0 (no setDefaultPickUpDelay).
                     self.spawn_item(lp, horn, at, motion, 0);
@@ -3969,17 +3981,19 @@ impl crate::game::ServerGame<'_> {
             let at = [p.position.x, p.position.y, p.position.z];
             self.server_play_sound("minecraft:enchant.thorns.hit", at, 1.0, 1.0);
         }
-        lp.pl.combat.0.forget_noted(outcome.canceled);
-        if mod_api::__private::listened(mod_api::HookId::LivingKnockback)
-            && lp.common.pl.player.as_ref().is_some_and(|player| {
-                player.events[events_before..].iter().any(|event| {
+        // A hit the damage cooldown or an immunity refused adds no criterion event.
+        let hit_taken = lp.common.pl.player.as_ref().is_some_and(|player| {
+            player.events.get(events_before..).is_some_and(|new| {
+                new.iter().any(|event| {
                     matches!(
                         event,
                         sunrise_sim::motion::MotionEvent::Health(HealthEvent::Criterion { .. })
                     )
                 })
             })
-        {
+        });
+        lp.pl.combat.0.forget_noted(outcome.canceled || !hit_taken);
+        if mod_api::__private::listened(mod_api::HookId::LivingKnockback) && hit_taken {
             self.commit_pending_hurt_memories(lp, damage_type, Some(&attack));
         }
         if outcome.hurt || outcome.sound {
@@ -5275,7 +5289,8 @@ impl crate::game::ServerGame<'_> {
         let slain_by_player = by_player && !killed_by_mob(m);
         self.raider_died(lp, m, base, synced, slain_by_player, killer.flatten());
         self.villager_murdered(lp, m, base, slain_by_player, killer.flatten());
-        let pos = [position.x, position.y + 0.5, position.z];
+        // Loot, equipment and experience all start at the feet (`spawnAtLocation`, `position()`).
+        let pos = position.components();
         let killer_target = killer.map(|conn| match conn {
             Some(conn) if self.server.players.actor_conn() != Some(conn) => {
                 super::commands::Target::Guest(conn)
@@ -6011,7 +6026,13 @@ impl crate::game::ServerGame<'_> {
         if wind {
             return self.wind_charge_hit(lp, key, p, hit);
         }
-        let atp = [at.x, at.y, at.z];
+        // ShulkerBullet.tick has already moved the entity through its full
+        // delta before its hit effects; other projectiles land at the ray point.
+        let atp = if matches!(p.kind, ProjectileKind::ShulkerBullet { .. }) {
+            [pos.x, pos.y, pos.z]
+        } else {
+            [at.x, at.y, at.z]
+        };
         // A wither skull's hit on a part or crystal goes through `wither_skull_hit` below.
         if let Hit::Entity {
             who: Who::Mob(id), ..
@@ -7069,7 +7090,14 @@ impl crate::game::ServerGame<'_> {
             }
             m.despawn = result;
             let kept = mob_synced_ref(&lp.common.lv.store, key).is_none_or(|synced| {
-                sunrise_sim::mobs::ai::despawn_check(&mut m, &base, synced, &world)
+                sunrise_sim::mobs::ai::despawn_check(
+                    &mut m,
+                    &base,
+                    synced,
+                    world.rides,
+                    world.difficulty.effective == 0.0,
+                    nearest_player,
+                )
             });
             m.despawn = mod_api::Despawn::default();
             kept
@@ -7093,110 +7121,20 @@ impl crate::game::ServerGame<'_> {
             .world_inputs
             .as_ref()
             .expect("walk mob world inputs");
-        let dimension_type = self.dimension_type(lp);
-        let environment = self.dim_environment(lp);
-        let side = DespawnSide(&self.common.health_resources.damage);
+        let peaceful = inputs.default_difficulty.effective == 0.0;
         let rides = crate::game::server_side::mob_rides::ServerMobRides::from_parts(
             lp.common.lv.store.view(),
             self.server.levels.0.directory(),
             &self.server.players,
         )
         .with_known_key(base.id.get(), lp.common.lv.store.instance(), key);
-        let world = MobWorld {
-            mob_maps: self.mob_maps(),
-            professions: self.stations().professions.as_ref(),
-            trading_players: None,
-            loop_context: &self.common.loop_context,
-            side: &side,
-            variant_tables: Some(self.world_variants()),
-            world: &lp.common.lv.world,
-            registry: self.common.pack.assets.registry,
-            facts: self.common.res.facts(),
-            fluid_tables: &self.common.motion.fluids,
-            attributes: self.common.motion.attributes(),
-            movement: &self.common.motion.blocks,
-            collision: self.common.collision,
-            suffocation: self.level_suffocation(),
-            data: self.common.res.mob_data(),
-            player: None,
-            player_selection: None,
-            player_identity: None,
-            controlling_player_movement: None,
-            nearest_player,
-            others: &[],
-            passenger_objects: &[],
-            rides: &rides,
-            live_mobs: None,
-            dragon: inputs.dragon,
-            armor_stands: None,
-            leash_boats: &[],
-            others_grid: None,
-            others_index: None,
-            others_villagers: None,
-            others_solid: None,
-            daylight: inputs.daylight,
-            monsters_burn: inputs.monsters_burn,
-            env: sunrise_sim::mobs::world::MobEnv {
-                sky_darken: inputs.sky_darken,
-                bees_stay_in_hive: inputs.bees_stay_in_hive,
-                inputs: Some(sunrise_sim::mobs::world::EnvInputs {
-                    environment,
-                    rain: inputs.rain,
-                    thunder: inputs.thunder,
-                    clocks: inputs.clocks.clone(),
-                    dim: dimension_type,
-                    biome_zoom: Some(inputs.biome_zoom),
-                }),
-            },
-            game_time: inputs.game_time,
-            day_time: inputs.day_time,
-            raining: inputs.raining,
-            thundering: inputs.thundering,
-            level: inputs.level,
-            block_tags: &self.items().block_tags,
-            block_tag_flags: self.items().block_tag_flags.bits(),
-            landing: &self.common.motion.landing,
-            biomes: world_biomes!(self.common),
-            mob_griefing: inputs.mob_griefing,
-            universal_anger: inputs.universal_anger,
-            pvp: inputs.pvp,
-            mob_drops: inputs.mob_drops,
-            max_entity_cramming: inputs.max_entity_cramming,
-            difficulty: inputs.default_difficulty,
-            dimension_type,
-            world_seed: inputs.world_seed,
-            sea_level: inputs.sea_level,
-            teams: sunrise_sim::mobs::teams::TeamsView {
-                board: &self.common.score.board,
-                actors: &sunrise_sim::mobs::teams::NoActors,
-            },
-            items: Some(self.items()),
-            tags: self
-                .server
-                .world_tables
-                .0
-                .as_ref()
-                .map(|t| &**t.tag_generation()),
-            lid_openers: &lp.lv.lid_openers,
-            mod_effects: None,
-            mob_hooks: None,
-            goal_host: None,
-            asks_animal_tame: inputs.asks_animal_tame,
-            asks_living_destroy_block: inputs.asks_living_destroy_block,
-            asks_baby_spawn: inputs.asks_baby_spawn,
-            who_lookup: None,
-            border: Some(lp.common.lv.border.geometry()),
-            section_writer: None,
-            chunk_cursor: None,
-        };
         let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) else {
             return true;
         };
         m.despawn = mod_api::Despawn::default();
-        let kept = mob_synced_ref(&lp.common.lv.store, key)
-            .is_none_or(|synced| sunrise_sim::mobs::ai::despawn_check(m, base, synced, &world));
-        m.despawn = mod_api::Despawn::default();
-        kept
+        mob_synced_ref(&lp.common.lv.store, key).is_none_or(|synced| {
+            sunrise_sim::mobs::ai::despawn_check(m, base, synced, &rides, peaceful, nearest_player)
+        })
     }
     /// Builds the walk's shared `MobWorld` inputs once per creature pass and again after each invalidation.
     pub(in crate::game) fn ensure_walk_mob_world_inputs(
@@ -7262,7 +7200,6 @@ impl crate::game::ServerGame<'_> {
             goal_host: authoritative && hooks.goal_host(),
             asks_animal_tame: hooks.animal_tame(),
             asks_living_destroy_block: hooks.living_destroy_block(),
-            asks_baby_spawn: hooks.baby_spawn(),
             host_player: self.player_view(lp),
             host_identity: self.player_identity(lp),
             default_difficulty,
@@ -9154,9 +9091,26 @@ impl crate::game::ServerGame<'_> {
             p.owner = Some(Who::Player);
         }
         self.commit_projectile_flight(lp, key, pos, vel, &random, &p);
+        // AbstractArrow.stepMoveAndHit applies block effects up to the hit, then hits.
+        let reached = match hit {
+            Hit::Entity { at, .. } | Hit::Block { at, .. } => at,
+            Hit::None => pos,
+        };
+        if p.arrow.is_some() {
+            let way = (p.previous, reached);
+            let Some(pressed) = self.press_projectile_blocks(lp, key, p, way)? else {
+                return Ok(());
+            };
+            p = pressed;
+        }
         let mut swept = false;
         // ShulkerBullet.tick applies block effects before hitTargetOrDeflectSelf.
         if hit != Hit::None && before.is_some() && p.arrow.is_none() {
+            let way = (p.previous, pos);
+            let Some(pressed) = self.press_projectile_blocks(lp, key, p, way)? else {
+                return Ok(());
+            };
+            p = pressed;
             self.sweep_projectile_inside(
                 lp,
                 &mut p,
@@ -9217,6 +9171,16 @@ impl crate::game::ServerGame<'_> {
                 if lp.common.lv.bodies.projectiles.contains(key) {
                     if flies {
                         self.store_back_projectile(lp, &flown);
+                        // The rest of an arrow's way, beyond what it pressed up to the canceled hit.
+                        if flown.body.arrow.is_some()
+                            && let Some(p) = lp.common.lv.bodies.projectiles.remove(key)
+                        {
+                            let way = (reached, to);
+                            let Some(p) = self.press_projectile_blocks(lp, key, p, way)? else {
+                                return Ok(());
+                            };
+                            lp.common.lv.bodies.projectiles.insert(key, p);
+                        }
                     } else {
                         self.remove_projectile_row(lp, key);
                     }
@@ -9308,6 +9272,13 @@ impl crate::game::ServerGame<'_> {
             return self.apply_projectile_hit(lp, key, &p, ceiling);
         }
         if (keep || hit != Hit::None && p.arrow.is_none()) && !swept {
+            if p.arrow.is_none() {
+                let way = (p.previous, pos);
+                let Some(pressed) = self.press_projectile_blocks(lp, key, p, way)? else {
+                    return Ok(());
+                };
+                p = pressed;
+            }
             self.sweep_projectile_inside(
                 lp,
                 &mut p,
@@ -9386,6 +9357,39 @@ impl crate::game::ServerGame<'_> {
             self.projectile_shoot_event(lp, p.owner, p.guest, pos.components());
         }
         result
+    }
+
+    /// The plates, tripwires and rails in the way between two places, pressed before the projectile's block effects and its hit. The body is in its column and at the end of the way meanwhile, where the blocks count it; None when a hook took it out or moved it, and what the hook left stands.
+    fn press_projectile_blocks(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: EntityKey,
+        p: Projectile,
+        (from, to): (Vec3, Vec3),
+    ) -> Result<Option<Projectile>> {
+        let affected = match p.arrow.as_deref() {
+            // An arrow that despawns in the ground is gone before its block effects.
+            Some(arrow) => !arrow.no_physics && !(arrow.removed && p.stuck),
+            None => p.applies_block_effects(),
+        };
+        if !affected {
+            return Ok(Some(p));
+        }
+        let movement = sunrise_sim::entities::Movement {
+            from,
+            to,
+            wanted: None,
+        };
+        let cells = self.awaiting_blocks_along(lp, &[movement], |at| p.bounds_at(at));
+        if cells.is_empty() {
+            return Ok(Some(p));
+        }
+        lp.common.lv.bodies.projectiles.insert(key, p);
+        // `AbstractArrow.onHitBlock` backs off the face only after the blocks were pressed.
+        if !self.press_blocks_from(lp, key, to, cells)? {
+            return Ok(None);
+        }
+        Ok(lp.common.lv.bodies.projectiles.remove(key))
     }
 
     /// Writes a projectile turn's flight back to the store: position, motion and the body's `(yaw, pitch)`.
@@ -10441,6 +10445,10 @@ pub(in crate::game) mod death_loot_context_tests;
 #[path = "vehicle_loot_tests.rs"]
 pub(in crate::game) mod vehicle_loot_tests;
 
+#[cfg(test)]
+#[path = "death_drop_position_tests.rs"]
+mod death_drop_position_tests;
+
 #[cfg(any(test, feature = "test-support"))]
 #[path = "projectile_targets_tests_server.rs"]
 pub mod projectile_targets_tests;
@@ -10482,41 +10490,6 @@ use sunrise_gameplay_common::game::creatures::world_view::WorldViewExt as _;
 use sunrise_gameplay_common::game::end_common::EndGameExt as _;
 
 use sunrise_gameplay_common::game::weather::WeatherGameExt as _;
-
-/// The side data `despawn_check` never reads, so the unheard-hook despawn path lends a world without building the game's side.
-struct DespawnSide<'a>(&'a sunrise_world::damage_source::Catalog);
-
-impl sunrise_sim::motion::SideLevel for DespawnSide<'_> {
-    fn is_raining_at(&self, _: &sunrise_level::world::World, _: BlockPos) -> bool {
-        false
-    }
-    fn enabled_features(&self) -> &Arc<[String]> {
-        static FEATURES: std::sync::LazyLock<Arc<[String]>> =
-            std::sync::LazyLock::new(Arc::default);
-        &FEATURES
-    }
-    fn tag_items(&self) -> Option<&sunrise_items::items::Items> {
-        None
-    }
-    fn damage_types(&self) -> &sunrise_world::damage_source::Catalog {
-        self.0
-    }
-    fn block_entity(
-        &self,
-        _: &sunrise_level::world::World,
-        _: BlockPos,
-    ) -> Option<mod_api::BlockEntityRef> {
-        None
-    }
-    fn block_entity_data(
-        &self,
-        _: &sunrise_level::world::World,
-        _: &sunrise_world::registry::BlockRegistry,
-        _: mod_api::BlockEntityRef,
-    ) -> Option<mod_api::Compound> {
-        None
-    }
-}
 
 #[cfg(test)]
 mod projectile_block_effects_tests;

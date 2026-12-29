@@ -131,6 +131,7 @@ impl Pending {
         self.record_source(
             pos,
             source_snapshot(saved, name, world.block_lock(key), state),
+            &world.item_catalog,
         );
     }
     pub fn record_saved(
@@ -138,10 +139,16 @@ impl Pending {
         pos: [i32; 3],
         tag: &sunrise_core::nbt::Tag,
         state: BlockStateId,
+        items: &sunrise_items::items::Items,
     ) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None, state));
+        self.record_source(pos, source_snapshot(tag.clone(), None, None, state), items);
     }
-    pub fn record_source(&mut self, pos: [i32; 3], source: sunrise_world::loot::copy::BlockSource) {
+    pub fn record_source(
+        &mut self,
+        pos: [i32; 3],
+        source: sunrise_world::loot::copy::BlockSource,
+        items: &sunrise_items::items::Items,
+    ) {
         let source = std::sync::Arc::new(source);
         self.sources.insert(pos, source.clone());
         let tag = &source.nbt;
@@ -156,7 +163,7 @@ impl Pending {
                 damage: 0,
                 extra: None,
             }),
-            Some(t) => sunrise_sim::save::item_from_nbt(t),
+            Some(t) => sunrise_sim::save::item_from_nbt(t, items),
             None => None,
         };
         self.pot.insert(
@@ -1029,7 +1036,8 @@ impl GameLevel<'_> {
             self.pending.record_from(self.world, at, saved, state);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
-            self.pending.record_saved(at, &tag, state);
+            self.pending
+                .record_saved(at, &tag, state, &self.world.item_catalog);
             if self.native_authoritative
                 && mod_api::__private::listened(mod_api::HookId::BlockDrops)
             {
@@ -1271,7 +1279,11 @@ impl GameLevel<'_> {
         mut from: RemovalRow<'_>,
     ) -> RemovingBlockEntity {
         let key = (pos.x, pos.y, pos.z);
+        let container = self.world.block_entities.mod_container(old.0).cloned();
+        // Slots that are only an item handler are no `Container`: they have no loot table to roll.
+        let handler_only = container.as_ref().is_some_and(|c| c.handler_only);
         match &mut from {
+            _ if handler_only => {}
             RemovalRow::Placed => {
                 self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
             }
@@ -1358,14 +1370,19 @@ impl GameLevel<'_> {
         }
         let entity = from.row(&self.world.block_entities, key);
         let name = self.facts.get(old).name.clone();
-        // BaseContainerBlockEntity.preRemoveSideEffects: Containers.dropContents
-        // visits every declared slot, even if its empty storage hasn't been materialized.
+        // BlockEntity.preRemoveSideEffects: Containers.dropContents of a `Container` visits every
+        // declared slot, even if its empty storage hasn't been materialized. Slots that are only
+        // an item handler are the mod's to drop.
         let kind = if let Some(BlockEntity::Mod(m)) = entity
-            && let Some(container) = self.world.block_entities.mod_container(old.0)
+            && let Some(container) = &container
         {
-            PreRemove::Contents {
-                slots: container.slots.max(m.items.len()),
-                furnace: false,
+            if handler_only {
+                PreRemove::Nothing
+            } else {
+                PreRemove::Contents {
+                    slots: container.slots.max(m.items.len()),
+                    furnace: false,
+                }
             }
         } else {
             removal::pre_remove(&name)
@@ -1625,22 +1642,25 @@ impl GameLevel<'_> {
         tag: sunrise_core::nbt::Tag,
     ) {
         let name = self.facts.get(old).name.clone();
+        let catalog = self.world.item_catalog.clone();
         let items = match removal::pre_remove(&name) {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
                 self.unpack_saved_pot_loot(&mut tag);
                 let mut items = vec![None; slots];
-                items[0] = tag.get("item").and_then(sunrise_sim::save::item_from_nbt);
+                items[0] = tag
+                    .get("item")
+                    .and_then(|tag| sunrise_sim::save::item_from_nbt(tag, &catalog));
                 items
             }
             PreRemove::Contents { slots, .. } => {
-                sunrise_sim::save::decode_items(tag.get("Items"), slots)
+                sunrise_sim::save::decode_items(tag.get("Items"), slots, &catalog)
             }
-            PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4),
+            PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4, &catalog),
             PreRemove::CreakingHeart => {
                 if let Some((_, BlockEntity::CreakingHeart(h))) =
-                    sunrise_sim::save::decode_block_entity(&tag)
+                    sunrise_sim::save::decode_block_entity(&tag, &catalog)
                     && let Some(creaking) = h.creaking
                 {
                     self.events
@@ -1651,7 +1671,7 @@ impl GameLevel<'_> {
             PreRemove::SculkShrieker => {
                 if self.is_shrieking_shrieker(old)
                     && let Some((_, BlockEntity::Sculk(e))) =
-                        sunrise_sim::save::decode_block_entity(&tag)
+                        sunrise_sim::save::decode_block_entity(&tag, &catalog)
                     && e.kind == sunrise_level::sculk::SculkKind::Shrieker
                 {
                     self.events.push(LevelEvent::SculkShriekerRemoved {
@@ -1827,7 +1847,8 @@ mod tests {
         let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
         world.chunks.insert((0, 0), Arc::new(chunk));
         let view = |key: (i32, i32, i32), tag: &Tag, block: &str| {
-            let (_, entity) = sunrise_sim::save::decode_block_entity(tag).unwrap();
+            let (_, entity) =
+                sunrise_sim::save::decode_block_entity(tag, &Default::default()).unwrap();
             let current =
                 sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
             live_full_metadata(&world, key, &entity, block, &items, current)

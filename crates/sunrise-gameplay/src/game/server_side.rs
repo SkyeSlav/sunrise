@@ -10,6 +10,9 @@ mod server_macros;
 #[path = "world/creation_packs.rs"]
 pub mod creation_packs;
 #[cfg(test)]
+#[path = "administration/commands/damage_level_tests.rs"]
+mod damage_level_tests;
+#[cfg(test)]
 #[path = "interface/fluid_passage_tests.rs"]
 mod fluid_passage_tests;
 #[cfg(test)]
@@ -214,6 +217,9 @@ pub(in crate::game) mod infiniburn;
 pub(in crate::game) mod initial_spawn;
 #[path = "world/integrated.rs"]
 pub mod integrated;
+#[cfg(test)]
+#[path = "items/item_block_effects_tests.rs"]
+mod item_block_effects_tests;
 #[path = "items/item_durability.rs"]
 pub(in crate::game) mod item_durability;
 #[path = "items/item_entities.rs"]
@@ -397,6 +403,9 @@ pub mod native_goal_ticks;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "modding/native_guest_turn_tests.rs"]
 pub mod native_guest_turn_tests;
+#[cfg(test)]
+#[path = "modding/native_place_item_back_tests.rs"]
+mod native_place_item_back_tests;
 #[cfg(test)]
 #[path = "modding/native_player_inventory_tests.rs"]
 mod native_player_inventory_tests;
@@ -1247,6 +1256,11 @@ pub struct ServerState {
     pub(in crate::game) cart_index: minecarts_server::CartIndex,
     #[allow(dead_code)]
     pub(in crate::game) cart_push_scratch: minecarts_server::CartPushScratch,
+    /// Reused per-tick event timing buckets for `lan_events` slow-step burst notes.
+    pub(in crate::game) event_timings: crate::lan::event_timings::EventTimings<
+        (Option<u32>, Option<String>),
+        crate::lan::event_timings::UseDetail,
+    >,
     /// Negative staged-open identity counter, separate from live protocol IDs.
     pub(in crate::game) staged_menu_open: i32,
     /// Linked containers from a mod menu’s `menu_links`, deduplicated in first-seen order each tick.
@@ -1824,6 +1838,9 @@ impl ServerState {
             mob_boxes_near: std::cell::Cell::default(),
             cart_index: minecarts_server::CartIndex::default(),
             cart_push_scratch: minecarts_server::CartPushScratch::default(),
+            event_timings: crate::lan::event_timings::EventTimings::new(
+                sunrise_level::spans::NOTE_MS,
+            ),
             staged_menu_open: 0,
             link_scratch,
             inside_visited_scratch,
