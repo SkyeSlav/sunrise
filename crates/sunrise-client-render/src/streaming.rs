@@ -568,6 +568,7 @@ impl MeshStreamer {
                 }
             }
         }
+        data.sort_unstable_by_key(|(pos, _)| *pos);
         (!data.is_empty()).then(|| data.into())
     }
     fn region(world: &World, x: i32, z: i32, allow_missing: bool) -> Option<Arc<Region>> {
@@ -775,6 +776,9 @@ impl MeshStreamer {
         world: &mut World,
         commit: StreamingCommit,
     ) -> (Vec<MeshUpload>, Vec<Arc<Chunk>>) {
+        world.block_entities.set_publish_model_data(
+            crate::mesher::has_section_geometry() || crate::mesher::has_custom_block_tint_sources(),
+        );
         let StreamingCommit { mut uploads, chunk } = commit;
         if chunk.is_paused() {
             return (uploads, chunk.into_removed());
@@ -1105,6 +1109,7 @@ mod tests {
     #[test]
     fn model_data_snapshot_is_none_unsubscribed_and_bounded_to_the_expanded_section() {
         let mut world = World::new(sunrise_world::registry::BlockStateId(0), 0);
+        world.block_entities.set_publish_model_data(true);
         let min_y = world.layout().min_y();
         let tag =
             sunrise_core::nbt::Compound::from([("arms".into(), sunrise_core::nbt::Tag::Int(3))]);

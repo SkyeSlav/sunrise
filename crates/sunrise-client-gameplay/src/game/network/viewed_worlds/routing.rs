@@ -395,16 +395,20 @@ impl crate::game::ClientGame<'_> {
                             .is_some_and(|types| types.declares(name))
                 })
         };
+        let publish_model_data = sunrise_client_render::mesher::has_section_geometry()
+            || sunrise_client_render::mesher::has_custom_block_tint_sources();
         let mut model_data: Vec<([i32; 3], sunrise_core::nbt::Tag)> = Vec::new();
         let mut model_forget: Option<[i32; 3]> = None;
         match &packet {
             C::BlockEntityData(p) if is_mod_kind(p.kind) => {
-                model_data.push((p.pos, p.tag.clone()));
+                if publish_model_data {
+                    model_data.push((p.pos, p.tag.clone()));
+                }
             }
             C::BlockEntityData(p) => model_forget = Some(p.pos),
             C::LevelChunkWithLight(p) => {
                 for info in &p.chunk.block_entities {
-                    if is_mod_kind(info.kind) {
+                    if is_mod_kind(info.kind) && publish_model_data {
                         let pos = [
                             p.x * 16 + i32::from(info.packed_xz as u8 >> 4),
                             i32::from(info.y),
