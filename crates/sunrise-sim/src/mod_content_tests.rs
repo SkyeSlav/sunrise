@@ -788,6 +788,7 @@ fn creative_tabs_keep_vanilla_items_missing_from_search() {
     let plan = Plan {
         blocks: Vec::new(),
         items: Vec::new(),
+        item_registration_order: Vec::new(),
         vanilla_items: tab.items.iter().cloned().collect(),
         effects: Vec::new(),
         fluids: Vec::new(),
@@ -1079,10 +1080,12 @@ fn allocated_ids_follow_mod_and_entry_order_after_vanilla() {
     mods[0].content.block_entity_types.push(BlockEntityType {
         id: "ruby:machine".into(),
         blocks: vec!["alpha:zblock".into()],
+        lockable: true,
     });
     mods[1].content.block_entity_types.push(BlockEntityType {
         id: "alpha:machine".into(),
         blocks: vec!["ruby:zblock".into()],
+        lockable: true,
     });
     for index in 0..2 {
         let plan = Plan::new(&base, &mods).unwrap();
@@ -2103,16 +2106,11 @@ fn a_superflat_structure_override_naming_no_set_lets_every_set_generate() {
     );
 }
 
-#[test]
-fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
-    use crate::crafting::Recipes;
-    use crate::items::ItemStack;
+/// Vanilla items, two stew flowers and a Food & Drinks tab with two vanilla stew rows.
+fn stew_base(name: &str) -> PathBuf {
     use serde_json::json;
-    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
-    use sunrise_world::loot::PackOverlay;
 
-    let (base, _) = block_base("stew-effects", &[]);
-    let scratch = base.parent().unwrap();
+    let (base, _) = block_base(name, &[]);
     fs::create_dir_all(base.join("assets/minecraft/blockstates")).unwrap();
     fs::write(base.join("assets/minecraft/blockstates/test.json"), "{}").unwrap();
     let write = |name, value: serde_json::Value| {
@@ -2185,6 +2183,18 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             ]
         }),
     );
+    base
+}
+
+#[test]
+fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes() {
+    use crate::crafting::Recipes;
+    use crate::items::ItemStack;
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let base = stew_base("stew-effects");
+    let scratch = base.parent().unwrap();
     let recipe = r##"{"type":"minecraft:crafting_shapeless",
         "ingredients":["testmod:amber", "minecraft:bowl", "#minecraft:mushrooms", "#minecraft:mushrooms"],
         "result":{"id":"minecraft:suspicious_stew", "components":{"minecraft:suspicious_stew_effects":[
@@ -2296,6 +2306,126 @@ fn declared_stew_effects_generate_food_and_search_variants_and_work_in_recipes()
             check_stew(&stack, &expected_a);
         }
     }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+/// A block whose stew is luck for `duration`, which tells the flowers apart.
+fn stew_flower(id: &str, duration: i32) -> sunrise_mod_package::content::Block {
+    sunrise_mod_package::content::Block {
+        id: id.into(),
+        template: "minecraft:test".into(),
+        item: true,
+        suspicious_stew_effects: Some(vec![sunrise_mod_package::content::StewEffect {
+            id: "minecraft:luck".into(),
+            duration,
+        }]),
+        ..Default::default()
+    }
+}
+
+/// Each Food & Drinks stew's first effect with `mods` loaded in this order.
+fn food_stews(base: &Path, mods: &[ContentMod]) -> Vec<(String, i32)> {
+    use sunrise_items::creative_catalog::{Catalog, Holders, Parameters};
+    use sunrise_world::loot::PackOverlay;
+
+    let scratch = base.parent().unwrap();
+    let root = scratch.join("out");
+    build_fixture(base, Path::new(""), mods, &root).unwrap();
+    let resources = resolved_server_resources(
+        base,
+        root.clone(),
+        Path::new(""),
+        mods,
+        scratch.join("cache"),
+    )
+    .unwrap();
+    let files = content_files(&resources);
+    let overlay = PackOverlay::new(&files);
+    let defaults = sunrise_world::item_defaults::read(&root).unwrap();
+    let items = Items::catalog(&root, &overlay, &defaults).unwrap();
+    let catalog = Catalog::parse(
+        &serde_json::from_slice(&fs::read(root.join("creative-inventory.json")).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let params = Parameters {
+        features: &[],
+        operator: false,
+        holders: &Holders::default(),
+        items: &items,
+    };
+    let lists = catalog.build(params, None, |_, _, _| {});
+    lists[0]
+        .display
+        .iter()
+        .filter(|stack| &*stack.item == "minecraft:suspicious_stew")
+        .map(|stack| {
+            let (id, ticks) = &stack.data().unwrap().stew_effects[0];
+            (id.to_string(), *ticks)
+        })
+        .collect()
+}
+
+/// The two vanilla stews, then luck stews of these durations.
+fn stews_after_vanilla(durations: [i32; 2]) -> Vec<(String, i32)> {
+    [("night_vision", 100), ("blindness", 220)]
+        .into_iter()
+        .chain(durations.map(|duration| ("luck", duration)))
+        .map(|(id, ticks)| (format!("minecraft:{id}"), ticks))
+        .collect()
+}
+
+#[test]
+fn mod_flower_stews_follow_the_mods_registration_order() {
+    let base = stew_base("stew-order");
+    let scratch = base.parent().unwrap();
+    let mut m = folder_mod(
+        &scratch.join("good"),
+        &[("sunrise-mod.toml", &manifest("testmod", ""))],
+    );
+    m.content
+        .declare(
+            &[
+                stew_flower("testmod:z_flower", 11),
+                stew_flower("testmod:a_flower", 22),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(food_stews(&base, &[m]), stews_after_vanilla([11, 22]));
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn mod_flower_stews_follow_mod_load_order() {
+    use sunrise_mod_package::dependencies::{Overrides, resolve_manifests};
+    use sunrise_mod_package::manifest::Side;
+
+    let base = stew_base("stew-load-order");
+    let scratch = base.parent().unwrap();
+    let mut mods = Vec::new();
+    let mut manifests = Vec::new();
+    for (id, dependencies, duration) in [
+        ("aaddon", "[dependencies]\nzbase = \"*\"\n", 22),
+        ("zbase", "", 11),
+    ] {
+        let dir = scratch.join(id);
+        let text = manifest(id, "") + dependencies;
+        let mut m = folder_mod(&dir, &[("sunrise-mod.toml", &text)]);
+        m.content
+            .declare(&[stew_flower(&format!("{id}:flower"), duration)], &[])
+            .unwrap();
+        mods.push(Some(m));
+        manifests.push(sunrise_mod_package::Package::read(&dir).unwrap().manifest);
+    }
+    let order = resolve_manifests(
+        &manifests.iter().collect::<Vec<_>>(),
+        Side::Both,
+        &Overrides::default(),
+    )
+    .unwrap()
+    .order;
+    let mods: Vec<ContentMod> = order.into_iter().filter_map(|i| mods[i].take()).collect();
+    assert_eq!(food_stews(&base, &mods), stews_after_vanilla([11, 22]));
     fs::remove_dir_all(scratch).unwrap();
 }
 
@@ -8188,9 +8318,9 @@ fn spawn_rule_sets_the_valid_spawn_flags_of_every_declared_state() {
     }
 }
 
-/// Mod items leave creative search `lines` empty so the active asset stack names them.
+/// Search takes mod items from the creative tabs, so the plan writes them no search rows.
 #[test]
-fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
+fn creative_search_gets_no_rows_of_its_own_for_mod_items() {
     let (base, _) = block_base("plan-search-lines", &[]);
     let m = folder_mod(
         &base.parent().unwrap().join("example"),
@@ -8214,14 +8344,7 @@ fn creative_search_leaves_mod_item_names_to_the_language_consumer() {
     .unwrap();
     plan.creative_tabs(&mut doc).unwrap();
     let doc = serde_json::to_value(doc).unwrap();
-    assert_eq!(
-        doc["tabs"][0]["search_metadata"],
-        serde_json::json!([{
-            "stack": r#"{count:1,id:"example:ruby"}"#,
-            "lines": [],
-            "ungrouped": true,
-        }])
-    );
+    assert_eq!(doc["tabs"][0]["search_metadata"], serde_json::json!([]));
     fs::remove_dir_all(base.parent().unwrap()).unwrap();
 }
 
@@ -8316,4 +8439,366 @@ fn redstone_conductor_reaches_the_bits_of_every_declared_state() {
         }
         fs::remove_dir_all(base.parent().unwrap()).unwrap();
     }
+}
+
+/// Content blocks declaring `weathering_stage` count as `WeatheringCopper` in both
+/// directions (content <-> vanilla) with identical random draws to Java's
+/// `ChangeOverTimeBlock.changeOverTime`, and lightning strikes clean every unwaxed
+/// stage. A waxed `WeatheringCopper` content block (in `neoforge:waxables`, not in
+/// `neoforge:oxidizables`, `random_ticks: false`) counts as a neighbor, never ages,
+/// and starts the cleaning walks when struck while staying as it is.
+#[test]
+#[ignore = "daily"]
+fn content_weathering_copper_matches_vanilla_random_draws_and_lightning_walks() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use sunrise_core::position::BlockPos;
+    use sunrise_core::random::{LegacyRandom, LevelRandom, RandomSource};
+    use sunrise_world::level::{
+        Behaviours, BlockEntityNeighbors, BlockMapValue, BlockMaps, LevelAccess, Ticks,
+    };
+
+    let base = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
+        &["gameplay-facts.json"],
+    ]);
+    let scratch = std::env::temp_dir().join(format!(
+        "sunrise-mod-weathering-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&scratch);
+    let dir = scratch.join("patina");
+    let files: &[(&str, &str)] = &[
+        (
+            "sunrise-mod.toml",
+            "id = \"patina\"\nname = \"Patina\"\nversion = \"0.1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n",
+        ),
+        (
+            "data/patina/sunrise/block/box_0.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"unaffected"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_1.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"exposed"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_2.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"weathered"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/box_3.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"oxidized"}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/waxed_box_1.json",
+            r#"{"template":"minecraft:hopper","properties":{"weathering_stage":"exposed","random_ticks":false}}"#,
+        ),
+        (
+            "data/patina/sunrise/block/plain.json",
+            r#"{"template":"minecraft:hopper"}"#,
+        ),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let package = sunrise_mod_package::Package::read(&dir).unwrap();
+    let mods = [ContentMod {
+        id: "patina".into(),
+        content: sunrise_mod_package::content::Content::read(&dir, &package.manifest).unwrap(),
+        jars: Vec::new(),
+    }];
+    let out = scratch.join("out");
+    let root = test_fixtures::resource_root_fixture(&base, &scratch, &mods, &out).unwrap();
+    let (registry, _) = sunrise_world::registry::BlockRegistry::from_facts_json_with_flags(
+        fs::File::open(root.join("facts.json")).unwrap(),
+    )
+    .unwrap();
+    let b = Behaviours::load(&registry, &root).unwrap();
+
+    let state = |name: &str| registry.default_state(name).unwrap();
+    let box_stages = [
+        state("patina:box_0"),
+        state("patina:box_1"),
+        state("patina:box_2"),
+        state("patina:box_3"),
+    ];
+    let waxed_box = state("patina:waxed_box_1");
+    let plain = state("patina:plain");
+    let air = state("minecraft:air");
+    let vanilla = [
+        state("minecraft:copper_block"),
+        state("minecraft:exposed_copper"),
+        state("minecraft:weathered_copper"),
+        state("minecraft:oxidized_copper"),
+    ];
+
+    // Weathering ages and default random_ticks match WeatheringCopperFullBlock.
+    for (stage, &s) in box_stages.iter().enumerate() {
+        assert_eq!(b.weathering_age(s), Some(stage as u8));
+        assert_eq!(
+            b.is_randomly_ticking(s),
+            stage < 3,
+            "stage {stage} random_ticks"
+        );
+    }
+    // The waxed block is exposed weathering copper that does not tick.
+    assert_eq!(b.weathering_age(waxed_box), Some(1));
+    assert!(!b.is_randomly_ticking(waxed_box));
+    assert_eq!(b.weathering_age(plain), None);
+
+    let rank = |name: &str| {
+        b.table
+            .block_by_name(name)
+            .map_or(u32::MAX, |id| u32::from(id.0))
+    };
+    b.set_block_maps(Some(Arc::new(BlockMaps::from_values(
+        [
+            (
+                "patina:box_0",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_1".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_1",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_2".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_2",
+                BlockMapValue::Oxidizable {
+                    next_oxidation_stage: "patina:box_3".into(),
+                    generate_block_transform: true,
+                },
+            ),
+            (
+                "patina:box_1",
+                BlockMapValue::Waxable {
+                    waxed: "patina:waxed_box_1".into(),
+                    generate_block_transform: true,
+                },
+            ),
+        ],
+        rank,
+    ))));
+
+    struct MiniLevel {
+        air: BlockStateId,
+        blocks: HashMap<BlockPos, BlockStateId>,
+        rng: LevelRandom,
+    }
+    impl BlockEntityNeighbors for MiniLevel {}
+    impl LevelAccess for MiniLevel {
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.blocks.get(&pos).copied().unwrap_or(self.air)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            Some(self.blocks.insert(pos, state).unwrap_or(self.air))
+        }
+        fn is_loaded(&self, _: BlockPos) -> bool {
+            true
+        }
+        fn random(&mut self) -> &mut LevelRandom {
+            &mut self.rng
+        }
+        fn game_time(&self) -> i64 {
+            0
+        }
+    }
+
+    let center = BlockPos::new(8, 64, 8);
+    let neighbor = BlockPos::new(9, 64, 8);
+
+    // Identical random draws and ageing outcomes with vanilla and content copper mixed in
+    // both directions (content next to vanilla, and vanilla next to content).
+    let other_neighbor = BlockPos::new(7, 64, 8);
+    let run_tick_between =
+        |target: BlockStateId, beside: BlockStateId, other: BlockStateId, seed: i64| {
+            let mut level = MiniLevel {
+                air,
+                blocks: HashMap::from([
+                    (center, target),
+                    (neighbor, beside),
+                    (other_neighbor, other),
+                ]),
+                rng: LevelRandom::for_level(LegacyRandom::new(seed)),
+            };
+            let mut ticks = Ticks::new(0);
+            b.random_tick_state(&mut level, &mut ticks, center, target);
+            let aged = level.block_state(center) != target;
+            let next_draw = level.rng.next_long();
+            (aged, level.block_state(center), next_draw)
+        };
+    let run_tick = |target: BlockStateId, beside: BlockStateId, seed: i64| {
+        run_tick_between(target, beside, air, seed)
+    };
+
+    let mut content_aged_count = 0usize;
+    let mut vanilla_aged_count = 0usize;
+    for i in 1..=200u64 {
+        let seed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64;
+        // Older neighbor accelerates both directions with identical RNG draws.
+        let (v_aged, _, v_rng) = run_tick(vanilla[1], vanilla[3], seed);
+        let (c_aged, c_after, c_rng) = run_tick(box_stages[1], vanilla[3], seed);
+        let (vc_aged, vc_after, vc_rng) = run_tick(vanilla[1], box_stages[3], seed);
+        assert_eq!(
+            (c_aged, c_rng),
+            (v_aged, v_rng),
+            "content->vanilla seed {seed}"
+        );
+        assert_eq!(
+            (vc_aged, vc_rng),
+            (v_aged, v_rng),
+            "vanilla->content seed {seed}"
+        );
+        if c_aged {
+            assert_eq!(c_after, box_stages[2]);
+            content_aged_count += 1;
+        }
+        if vc_aged {
+            assert_eq!(vc_after, vanilla[2]);
+            vanilla_aged_count += 1;
+        }
+
+        // Younger neighbor aborts ageing in both directions after the first RNG draw.
+        let (v_y_aged, _, v_y_rng) = run_tick(vanilla[1], vanilla[0], seed);
+        let (c_y_aged, _, c_y_rng) = run_tick(box_stages[1], vanilla[0], seed);
+        let (vc_y_aged, _, vc_y_rng) = run_tick(vanilla[1], box_stages[0], seed);
+        assert!(!v_y_aged && !c_y_aged && !vc_y_aged);
+        assert_eq!(
+            c_y_rng, v_y_rng,
+            "younger abort content->vanilla seed {seed}"
+        );
+        assert_eq!(
+            vc_y_rng, v_y_rng,
+            "younger abort vanilla->content seed {seed}"
+        );
+    }
+    assert!(content_aged_count > 0 && vanilla_aged_count > 0);
+
+    // The waxed block counts as an exposed neighbor, as vanilla's exposed copper does: it
+    // blocks an older block, and beside a same-stage block it speeds up a younger one.
+    // It never ages itself.
+    let (mut alone_old, mut beside_waxed_young, mut without_waxed_young) = (0, 0, 0);
+    for i in 1..=4000u64 {
+        let seed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64;
+        let (blocked, _, blocked_rng) = run_tick(vanilla[2], waxed_box, seed);
+        let (v_blocked, _, v_blocked_rng) = run_tick(vanilla[2], vanilla[1], seed);
+        assert!(!blocked && !v_blocked, "younger waxed neighbor seed {seed}");
+        assert_eq!(blocked_rng, v_blocked_rng, "blocked draws seed {seed}");
+        alone_old += usize::from(run_tick(vanilla[2], air, seed).0);
+
+        let (fast, _, fast_rng) = run_tick_between(vanilla[0], vanilla[0], waxed_box, seed);
+        let (v_fast, _, v_fast_rng) = run_tick_between(vanilla[0], vanilla[0], vanilla[1], seed);
+        assert_eq!(
+            (fast, fast_rng),
+            (v_fast, v_fast_rng),
+            "older waxed neighbor seed {seed}"
+        );
+        beside_waxed_young += usize::from(fast);
+        without_waxed_young += usize::from(run_tick(vanilla[0], vanilla[0], seed).0);
+
+        let (waxed_aged, _, _) = run_tick(waxed_box, vanilla[3], seed);
+        assert!(!waxed_aged, "waxed block ages seed {seed}");
+    }
+    assert!(alone_old > 0, "the blocked block ages on its own");
+    assert!(beside_waxed_young > without_waxed_young);
+
+    // Lightning strike on every unwaxed stage resets struck block to box_0 and walks neighbors.
+    for (stage, &struck_state) in box_stages.iter().enumerate() {
+        let mut level = MiniLevel {
+            air,
+            blocks: HashMap::new(),
+            rng: LevelRandom::for_level(LegacyRandom::new(42 + stage as i64)),
+        };
+        level.blocks.insert(center, struck_state);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let pos = center.offset(dx, dy, dz);
+                    level.blocks.insert(
+                        pos,
+                        if (dx + dy + dz) % 2 == 0 {
+                            box_stages[3]
+                        } else {
+                            vanilla[3]
+                        },
+                    );
+                }
+            }
+        }
+        let mut ticks = Ticks::new(0);
+        b.lightning_clear_copper(&mut level, &mut ticks, center);
+        assert_eq!(
+            level.block_state(center),
+            box_stages[0],
+            "unwaxed stage {stage} struck block goes to stage 0"
+        );
+        let cleaned = level
+            .blocks
+            .iter()
+            .filter(|&(&pos, &s)| pos != center && s != box_stages[3] && s != vanilla[3])
+            .count();
+        assert!(cleaned > 0, "unwaxed stage {stage} starts cleaning walks");
+    }
+
+    // Lightning strike on the waxed block leaves it as it is and starts the walks.
+    let mut level = MiniLevel {
+        air,
+        blocks: HashMap::new(),
+        rng: LevelRandom::for_level(LegacyRandom::new(99)),
+    };
+    level.blocks.insert(center, waxed_box);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let pos = center.offset(dx, dy, dz);
+                level.blocks.insert(
+                    pos,
+                    if (dx + dy + dz) % 2 == 0 {
+                        box_stages[3]
+                    } else {
+                        vanilla[3]
+                    },
+                );
+            }
+        }
+    }
+    let mut ticks = Ticks::new(0);
+    b.lightning_clear_copper(&mut level, &mut ticks, center);
+    assert_eq!(level.block_state(center), waxed_box);
+    let cleaned = level
+        .blocks
+        .iter()
+        .filter(|&(&pos, &s)| pos != center && s != box_stages[3] && s != vanilla[3])
+        .count();
+    assert!(cleaned > 0, "the waxed block starts cleaning walks");
+
+    // Striking a non-weathering, non-waxed content block cleans nothing and draws no RNG.
+    let mut level = MiniLevel {
+        air,
+        blocks: HashMap::from([(center, plain), (neighbor, box_stages[3])]),
+        rng: LevelRandom::for_level(LegacyRandom::new(7)),
+    };
+    let expected_rng = LevelRandom::for_level(LegacyRandom::new(7)).next_long();
+    let mut ticks = Ticks::new(0);
+    b.lightning_clear_copper(&mut level, &mut ticks, center);
+    assert_eq!(level.block_state(center), plain);
+    assert_eq!(level.block_state(neighbor), box_stages[3]);
+    assert_eq!(level.rng.next_long(), expected_rng);
+
+    let _ = fs::remove_dir_all(&scratch);
 }

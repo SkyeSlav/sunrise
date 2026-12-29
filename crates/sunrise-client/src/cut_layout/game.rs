@@ -247,6 +247,9 @@ mod mob_hurt_cooldown_tests;
 #[path = "game/mobs/mob_landing_support_tests.rs"]
 mod mob_landing_support_tests;
 #[cfg(test)]
+#[path = "game/modding/native_anger_piglins_tests.rs"]
+mod native_anger_piglins_tests;
+#[cfg(test)]
 #[path = "game/modding/native_biome_tag_tests.rs"]
 mod native_biome_tag_tests;
 #[cfg(test)]
@@ -330,6 +333,9 @@ mod native_live_holder_tests;
 #[cfg(test)]
 #[path = "game/modding/native_living_renderers_tests.rs"]
 mod native_living_renderers_tests;
+#[cfg(test)]
+#[path = "game/modding/native_push_entities_up_tests.rs"]
+mod native_push_entities_up_tests;
 
 #[cfg(test)]
 #[path = "game/modding/native_living_travel_sweep_tests.rs"]

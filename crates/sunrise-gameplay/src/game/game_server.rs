@@ -265,14 +265,16 @@ impl crate::game::ServerGame<'_> {
                 );
                 self.common
                     .pending
-                    .record_from(&lp.common.lv.world, pos, saved);
+                    .record_from(&lp.common.lv.world, pos, saved, state);
                 None
             }
             None => {
                 if !lp.common.pl.creative
                     && let Some(tag) = spill_common::saved_entity(&lp.common.lv.world, pos)
                 {
-                    self.common.pending.record_saved(pos, &tag);
+                    self.common
+                        .pending
+                        .record_saved(pos, &tag, state, self.common.res.items());
                     // Pots and other saved-only entities have no resident object, but
                     // this is still the original entity the break is about to remove.
                     if self.native_authoritative()
@@ -332,7 +334,8 @@ impl crate::game::ServerGame<'_> {
                     );
                     self.common.pending.record_source(
                         pos,
-                        spill_common::source_snapshot(saved, name, lock.as_ref()),
+                        spill_common::source_snapshot(saved, name, lock.as_ref(), broken),
+                        self.common.res.items(),
                     );
                 }
                 let silk = held
@@ -600,7 +603,9 @@ impl crate::game::ServerGame<'_> {
                     }
                     self.retire_worldgen_parts_if_closed();
                 }
-                return Err(error.diagnostic().into());
+                return Err(Box::new(function_pack_stack::PacksRefused(
+                    error.diagnostic().to_string(),
+                )));
             }
         };
         let world_loading::PreparedTerrain {
@@ -735,7 +740,8 @@ impl crate::game::ServerGame<'_> {
             .map(|w| w.preset);
         lp.common.lv.world_flat = preset == Some(sunrise_sim::save::WorldPreset::Flat);
         self.server.world_debug = preset == Some(sunrise_sim::save::WorldPreset::Debug);
-        lp.common.lv.block_ticks = Ticks::new(self.common.level.seed as i32);
+        lp.common.lv.block_ticks =
+            Ticks::new(sunrise_level::random_source::create_thread_local_instance().next_int());
         lp.lv.tick_chunks.clear();
         self.clear_entities(lp);
         lp.common.pl.player.clear();
@@ -897,7 +903,7 @@ impl crate::game::ServerGame<'_> {
         lp.common.pl.mining = None;
         self.server_set_acting_attack(lp, false);
         self.server_set_acting_use(lp, false);
-        lp.common.pl.using = None;
+        self.clear_using_item(lp);
         lp.common.pl.sleeping = Some(head);
         lp.common.pl.sleep_timer = 0;
         lp.pl.woke_from = None;
@@ -909,8 +915,7 @@ impl crate::game::ServerGame<'_> {
             p.velocity = Vec3::ZERO;
             let _ = p.set_sleeping(true);
             p.pitch = 0.0;
-            p.teleported = true;
-            p.teleported_delta = [false; 3];
+            p.queue_teleport([false; 3]);
         }
         lp.common.pl.pitch = 0.0;
         if self.server.players.actor_conn().is_none() {
@@ -936,13 +941,18 @@ impl crate::game::ServerGame<'_> {
         } else {
             vec![None; 27]
         };
+        let items = self.common.res.items();
+        for stack in lp.pl.ender_items.iter_mut().flatten() {
+            stack.settle(items);
+        }
         for (slot, id, count, damage) in &level.inventory {
-            let stack = ItemStack {
+            let mut stack = ItemStack {
                 item: Arc::from(id.as_str()),
                 count: *count,
                 damage: *damage,
                 extra: level.inventory_components.get(slot).cloned(),
             };
+            stack.settle(items);
             if (100..104).contains(slot) {
                 lp.common.pl.armor[usize::from(103 - slot)] = Some(stack);
             } else if *slot == 150 {
@@ -1272,7 +1282,17 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Result<()> {
-        let mut events = std::mem::take(&mut lp.common.lv.level_events);
+        let events = std::mem::take(&mut lp.common.lv.level_events);
+        self.server_process_events(lp, events, None)
+    }
+
+    /// Handles `events` in order; a contextual event of `cause`'s source is delivered with that cause as captured.
+    pub(in crate::game) fn server_process_events(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        mut events: Vec<LevelEvent>,
+        cause: Option<crate::game::server_side::native_game_event_context::GameEventCause>,
+    ) -> Result<()> {
         if mod_api::__private::listened(mod_api::HookId::ServerLevelEvent)
             && !crate::game::native_hooks::server_level_event::LevelEventsAsked::marked()
         {
@@ -1288,11 +1308,20 @@ impl crate::game::ServerGame<'_> {
         for event in events {
             match event {
                 LevelEvent::LevelEvent { .. } => {}
-                LevelEvent::ContainerLootTable { pos, tag } => {
+                LevelEvent::ContainerLoaded { pos, tag } => {
                     let key = (pos.x, pos.y, pos.z);
-                    if let Some(mut entity) = lp.common.lv.world.block_entities.remove(&key) {
+                    if self
+                        .common
+                        .data_block_name(&lp.common, [pos.x, pos.y, pos.z])
+                        == "minecraft:hopper"
+                    {
+                        let hopper = sunrise_gameplay_common::hoppers::HopperState::load(&tag);
+                        lp.lv.hoppers.insert(key, hopper);
+                    }
+                    // The block entity stays where it is, so its turn among the tickers does too.
+                    let entity = lp.common.lv.world.block_entities.get(&key).cloned();
+                    if let Some(mut entity) = entity {
                         self.take_loot_table(lp, key, &tag, &mut entity);
-                        lp.common.lv.world.block_entities.insert(key, entity);
                         lp.common.lv.world.modified.insert((pos.x >> 4, pos.z >> 4));
                     }
                 }
@@ -1409,6 +1438,9 @@ impl crate::game::ServerGame<'_> {
                     PlayerEffect::RespawnAnchor => {
                         self.respawn_anchor_used(lp, [pos.x, pos.y, pos.z])?
                     }
+                    PlayerEffect::BuildLimitTooHigh(max_y) => {
+                        self.server_send_build_limit_message(lp, true, max_y);
+                    }
                     PlayerEffect::InteractLoot(_) => {}
                 },
                 LevelEvent::PrimeTnt { pos, rot } => self.prime_tnt_event(lp, pos, rot),
@@ -1508,7 +1540,12 @@ impl crate::game::ServerGame<'_> {
                     self.sculk_level_event(lp, pos, event, state)
                 }
                 LevelEvent::ContextualGameEvent { at, event, context } => {
-                    self.post_contextual_game_event(lp, event, at, context);
+                    match cause.filter(|cause| context.source_entity == Some(cause.entity)) {
+                        Some(cause) => self.post_captured_game_event(lp, event, at, cause),
+                        None => {
+                            self.post_contextual_game_event(lp, event, at, context);
+                        }
+                    }
                 }
                 LevelEvent::BlockEvent {
                     pos,
@@ -1554,6 +1591,9 @@ impl crate::game::ServerGame<'_> {
                         lp.common.lv.world.block(pos.x, pos.y, pos.z),
                         |_, _lp| true,
                     );
+                }
+                LevelEvent::PushEntitiesUp { pos, old, new } => {
+                    self.push_entities_up(lp, pos, old, new, |_, _lp| true);
                 }
                 LevelEvent::GrowTree { .. }
                 | LevelEvent::PlaceFeature { .. }
@@ -1852,13 +1892,25 @@ impl crate::game::ServerGame<'_> {
                 } else {
                     map.remove_str("invulnerable_time");
                 }
+                // Entity.saveWithoutId writes TicksFrozen only above 0.
+                if p.ticks_frozen > 0 {
+                    map.insert(
+                        "TicksFrozen".into(),
+                        sunrise_core::nbt::Tag::Int(p.ticks_frozen),
+                    );
+                } else {
+                    map.remove_str("TicksFrozen");
+                }
                 // LivingEntity.addAdditionalSaveData: AttributeMap.pack.
                 map.insert("attributes".into(), p.saved_attributes());
             }
             level.fall_distance = p.fall_distance;
 
+            // FoodData.addAdditionalSaveData
             level.food = view.food();
             level.saturation = view.saturation();
+            level.food_exhaustion = p.health.food.exhaustion;
+            level.food_tick_timer = p.health.food.timer;
             level.flying = p.flying;
         }
         level.inventory = lp
@@ -2677,8 +2729,7 @@ impl crate::game::ServerGame<'_> {
                 p.velocity = Vec3::ZERO;
                 p.yaw = yaw;
                 p.pitch = 0.0;
-                p.teleported = true;
-                p.teleported_delta = [false; 3];
+                p.queue_teleport([false; 3]);
             }
             let _ = p.set_sleeping(false);
         }

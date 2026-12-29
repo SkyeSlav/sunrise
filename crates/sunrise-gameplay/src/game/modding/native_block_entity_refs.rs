@@ -9,11 +9,11 @@ use mod_api::{
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_core::position::BlockPos;
 use sunrise_game_data::block_entity_nbt;
+use sunrise_gameplay_common::game::api_values::slot_write;
 use sunrise_gameplay_common::game::container_loot_level::LootTarget;
 use sunrise_gameplay_common::game::native_block_entity_read::{
     loaded_block_entity, mod_item_slots, mod_payload, save_with_metadata, save_without_metadata,
 };
-use sunrise_items::items::ItemStack;
 use sunrise_level::block_entities::TakenType;
 use sunrise_level::containers::{BlockEntity, ModBlockEntity};
 use sunrise_sim::save;
@@ -225,6 +225,7 @@ impl ServerGame<'_> {
     }
 
     /// Change the lock through the same storage used by container opening and saving.
+    /// Ok(false) when it stays as it is, or for a type that has none.
     pub(in crate::game) fn block_entity_set_lock(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -234,9 +235,7 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        if matches!((lp.common.lv.world.block_lock(key), &lock), (None, None))
-            || matches!((lp.common.lv.world.block_lock(key), &lock), (Some(Tag::Compound(old)), Some(new)) if old == new)
-        {
+        if !lockable(&lp.common.lv.world, key) {
             return Ok(false);
         }
         let Some(mut tag) = lp
@@ -265,8 +264,12 @@ impl ServerGame<'_> {
                 tag.remove_str("lock");
             }
         }
+        let tag = Tag::Compound(tag);
+        if lp.common.lv.world.block_lock(key) == block_entity_nbt::lock(&tag) {
+            return Ok(false);
+        }
         self.journal_block_entity(lp, key);
-        lp.common.lv.world.set_block_lock(key, &Tag::Compound(tag));
+        lp.common.lv.world.set_block_lock(key, &tag);
         self.block_entity_updated(lp, key);
         self.container_changed(lp, key);
         Ok(true)
@@ -407,7 +410,7 @@ impl ServerGame<'_> {
         entity: BlockEntityRef,
         tx: &TransactionContext,
         slot: u32,
-        stack: Option<ItemStack>,
+        stack: Option<mod_api::ItemStack>,
     ) -> Result<bool, BlockEntityItemError> {
         if !self.transaction_context_is_current(tx) {
             return Err(BlockEntityItemError::InvalidContext);
@@ -419,25 +422,16 @@ impl ServerGame<'_> {
             .mod_block_entity_write_target(lp, key)
             .ok_or(BlockEntityItemError::Unavailable)?;
         mod_item_slots(&lp.common.lv.world, key, slot)?;
-        if let Some(stack) = &stack {
-            if stack.count == 0
-                || stack.item.as_ref() == "minecraft:air"
-                || self.items().get(&stack.item).is_none()
-            {
-                return Err(BlockEntityItemError::InvalidStack);
-            }
-            let limit = self.stack_max_size(stack);
-            if stack.count > limit {
-                return Err(BlockEntityItemError::StackTooLarge {
-                    count: stack.count,
-                    limit,
-                });
-            }
-        }
         let index = slot as usize;
-        if block_entity.items.get(index).and_then(Option::as_ref) == stack.as_ref()
-            && !block_entity.has_opaque_item_slot(index)
+        let held = block_entity.items.get(index).and_then(Option::as_ref);
+        let stack = slot_write(stack.as_ref(), held, self.items())?;
+        if stack
+            .as_ref()
+            .is_some_and(|stack| stack.item.as_ref() == "minecraft:air")
         {
+            return Err(BlockEntityItemError::InvalidStack);
+        }
+        if held == stack.as_ref() && !block_entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         // A slot of a list already its full length: the journal keeps that slot, not the
@@ -515,7 +509,11 @@ impl ServerGame<'_> {
         let (key, block) = self
             .native_block_entity_write_target(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
-        let nbt = Tag::Compound(mod_payload(data));
+        let mut data = mod_payload(data);
+        if !lockable(&lp.common.lv.world, key) {
+            data.remove_str("lock");
+        }
+        let nbt = Tag::Compound(data);
         if sunrise_game_data::nbt_path::too_deep(&nbt, 0) {
             return Ok(false);
         }
@@ -538,7 +536,9 @@ impl ServerGame<'_> {
         else {
             return Ok(false);
         };
-        let merged = loaded_payload(&old, &nbt, replace);
+        let slotted = (save::block_mod_item_slots(&block) > 0)
+            .then(|| save::block_entity_encode::mod_items_path(&block));
+        let merged = loaded_payload(&old, &nbt, replace, slotted);
         if merged == old {
             return Ok(false);
         }
@@ -1028,10 +1028,16 @@ impl ServerGame<'_> {
     }
 }
 
+/// Whether the block entity at `key` keeps a container `lock`.
+fn lockable(world: &sunrise_level::world::World, key: (i32, i32, i32)) -> bool {
+    !matches!(world.block_entities.get(&key), Some(BlockEntity::Mod(entity)) if !entity.lockable())
+}
+
 /// The compound a merge (or, with `replace`, a replace) of `payload` loads over the block entity
 /// saved as `old`. A replace keeps the identity, position and published shapes, which are not
 /// the payload's to replace.
-fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
+/// `slotted` is the items path of a block with declared container slots.
+fn loaded_payload(old: &Tag, payload: &Tag, replace: bool, slotted: Option<&[String]>) -> Tag {
     let base = if replace {
         let mut metadata = Compound::new();
         if let Tag::Compound(fields) = old {
@@ -1040,6 +1046,12 @@ fn loaded_payload(old: &Tag, payload: &Tag, replace: bool) -> Tag {
                     metadata.insert(key.into(), value.clone());
                 }
             }
+        }
+        // A saved block entity always has a component patch, empty when it has none.
+        metadata.insert("components".into(), Tag::Compound(Compound::new()));
+        // Likewise an empty container always has its empty list.
+        if let (Some(path), Tag::Compound(fields)) = (slotted, old) {
+            block_entity_nbt::carry_empty_items(fields, &mut metadata, path);
         }
         Tag::Compound(metadata)
     } else {
@@ -1075,13 +1087,76 @@ mod payload_tests {
             ]))
         };
         for replace in [false, true] {
-            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace);
+            let loaded = loaded_payload(&old, &Tag::Compound(colliding()), replace, None);
             assert_eq!(loaded.get(SHAPES_KEY), Some(&shapes), "replace: {replace}");
             // The ordinary field applies, and the identity stays.
             assert_eq!(loaded.get("progress"), Some(&Tag::Int(8)));
             assert_eq!(loaded.get("id"), Some(&Tag::String("test:bus".into())));
             // A merge keeps the fields the payload omits; a replace drops them.
             assert_eq!(loaded.get("kept").is_some(), !replace);
+        }
+    }
+
+    #[test]
+    fn replacing_with_the_data_an_entity_already_holds_loads_nothing() {
+        let old = Tag::Compound(Compound::from([
+            ("id".into(), Tag::String("test:bus".into())),
+            ("x".into(), Tag::Int(1)),
+            ("y".into(), Tag::Int(2)),
+            ("z".into(), Tag::Int(3)),
+            ("components".into(), Tag::Compound(Compound::new())),
+            ("fuel".into(), Tag::Int(1)),
+        ]));
+        let same = Tag::Compound(Compound::from([("fuel".into(), Tag::Int(1))]));
+        assert_eq!(loaded_payload(&old, &same, true, None), old);
+        assert_eq!(loaded_payload(&old, &same, false, None), old);
+        // A replace without a patch still clears one the entity holds.
+        let Tag::Compound(mut patched) = old.clone() else {
+            unreachable!()
+        };
+        let patch = Compound::from([("minecraft:custom_name".into(), Tag::String("Box".into()))]);
+        patched.insert("components".into(), Tag::Compound(patch));
+        assert_eq!(
+            loaded_payload(&Tag::Compound(patched), &same, true, None),
+            old
+        );
+    }
+
+    #[test]
+    fn replacing_an_empty_container_with_its_other_data_loads_nothing() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        for (path, old) in [
+            (&[][..], "{components:{},fuel:4,Items:[]}"),
+            (&path[..], "{components:{},fuel:4,Inventory:{Items:[]}}"),
+        ] {
+            let old = parse(old);
+            let same = parse("{fuel:4}");
+            assert_eq!(loaded_payload(&old, &same, true, Some(path)), old);
+            // A slotless block's `Items` is the mod's own, and a replace removes it.
+            assert_ne!(loaded_payload(&old, &same, true, None), old);
+        }
+    }
+
+    #[test]
+    fn replacing_or_merging_an_empty_nested_container_with_legacy_items_keeps_them() {
+        let parse = |s: &str| sunrise_core::nbt::parse_snbt(s).unwrap().0;
+        let path = ["Inventory".to_string(), "Items".to_string()];
+        let old = parse(r#"{id:"test:vault",x:1,y:2,z:3,components:{},Inventory:{Items:[]}}"#);
+        let legacy = parse(r#"{Items:[{Slot:0b,id:"minecraft:stone",count:2}]}"#);
+        let expected_items = parse(r#"[{Slot:0b,id:"minecraft:stone",count:2}]"#);
+        for replace in [true, false] {
+            let Tag::Compound(mut merged) = loaded_payload(&old, &legacy, replace, Some(&path))
+            else {
+                unreachable!()
+            };
+            block_entity_nbt::lift_items(&mut merged, &path);
+            assert_eq!(
+                merged.get_str("Items"),
+                Some(&expected_items),
+                "replace={replace}"
+            );
+            assert!(merged.get_str("Inventory").is_none(), "replace={replace}");
         }
     }
 }
@@ -1111,6 +1186,7 @@ mod tests {
     use mod_api::TransactionError;
     use std::sync::Arc;
     use sunrise_gameplay_common::game::SideGame as _;
+    use sunrise_items::items::ItemStack;
     use sunrise_level::world::World;
     use sunrise_level::{chunk::Chunk, containers::ModBlockEntityFields};
     #[cfg(test)]
@@ -1856,7 +1932,12 @@ mod tests {
                                     .world
                                     .block_entities
                                     .insert((x, y, z), BlockEntity::EndGateway(Default::default()));
-                                assert!(game.gateway_enter(lp, [x, y, z]));
+                                let gateway = BlockPos::new(x, y, z);
+                                let contact = sunrise_sim::end_gateway::GatewayContact {
+                                    gateway,
+                                    event: gateway,
+                                };
+                                assert!(game.gateway_enter(lp, contact));
                                 assert!(!game.gateway_available(lp, [x, y, z]));
                             }
                         }
@@ -3085,8 +3166,6 @@ use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_gameplay_common::game::transactions::TransactionsGameExt as _;
 
 use sunrise_gameplay_common::game::GameGameExt1 as _;
-
-use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_block_entity_read::NativeBlockEntityReadGameExt1 as _;
 

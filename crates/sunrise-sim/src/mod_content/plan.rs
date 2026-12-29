@@ -724,6 +724,14 @@ impl<'a> Plan<'a> {
                 });
             }
         }
+        // Java's item registry order (`mods` is in load order): creative rows follow it, ids don't.
+        let item_registration_order = mods
+            .iter()
+            .flat_map(|m| {
+                let blocks = m.content.blocks.iter().filter(|b| b.item).map(|b| &b.id);
+                blocks.chain(m.content.items.iter().map(|i| &i.id)).cloned()
+            })
+            .collect();
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
@@ -734,6 +742,7 @@ impl<'a> Plan<'a> {
         Ok(Plan {
             blocks,
             items,
+            item_registration_order,
             vanilla_items,
             effects,
             fluids: fluids(mods),
@@ -1027,6 +1036,10 @@ impl<'a> Plan<'a> {
         }
         if let Some(ticks) = &p.random_ticks {
             row.set("random_ticks", J::Bool(ticks.applies(combo)));
+        } else if let Some(stage) = p.weathering_stage {
+            // `WeatheringCopperFullBlock.isRandomlyTicking`: stages with a next oxidation
+            // step tick randomly; `Oxidized` does not unless `random_ticks` says so.
+            row.set("random_ticks", J::Bool(stage != WeatheringAge::Oxidized));
         }
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
@@ -1287,6 +1300,24 @@ impl<'a> Plan<'a> {
                                 fields.set("declaredWaterlogged", J::Bool(true));
                             }
                         }
+                        if let Some(stage) = b.decl.properties.weathering_stage {
+                            let mut interfaces = match v.get("interfaces") {
+                                Some(J::Arr(list)) => list.clone(),
+                                _ => Vec::new(),
+                            };
+                            if !interfaces.iter().any(
+                                |item| matches!(item, J::Str(name) if name == "WeatheringCopper"),
+                            ) {
+                                interfaces.push(J::Str("WeatheringCopper".into()));
+                            }
+                            v.set("interfaces", J::Arr(interfaces));
+                            let mut fields = v
+                                .get("fields")
+                                .cloned()
+                                .unwrap_or(J::Obj(Default::default()));
+                            fields.set("weatherState", J::Str(stage.java_name().into()));
+                            v.set("fields", fields);
+                        }
                         // `SignBlock.getWoodType`: the wood's name is what
                         // the editor reads of it.
                         if let Some(wood) = &b.decl.wood_type
@@ -1375,6 +1406,9 @@ impl<'a> Plan<'a> {
                     }
                 }
                 self.items(doc.at("items").ok_or("no items")?, false)?;
+                let order = self.item_registration_order.iter();
+                let order = J::Arr(order.map(|id| J::Str(id.clone())).collect());
+                doc.set("item_registration_order", order);
                 for odds in ["fire/burnOdds", "fire/igniteOdds"] {
                     if let Some(map) = doc.at(odds) {
                         self.names(map, false);
@@ -1762,7 +1796,7 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Append mod creative tabs and leave mod search `lines` empty for runtime language resolution.
+    /// Append the mod creative tabs; as in Java, Search holds only what the tabs hold.
     fn creative_tabs(&self, doc: &mut J) -> Result<()> {
         let Some(J::Arr(tabs)) = doc.at("tabs") else {
             return Err("no tabs".into());
@@ -1770,9 +1804,6 @@ impl<'a> Plan<'a> {
         let stack = |id: &str| J::Str(format!("{{count:1,id:\"{id}\"}}"));
         // Blocks' items are among `items` already.
         let new: Vec<&str> = self.items.iter().map(|i| i.rename.to.as_str()).collect();
-        let search = tabs
-            .iter()
-            .position(|t| matches!(t.get("type"), Some(J::Str(k)) if k == "SEARCH"));
         let known = |id: &str| new.contains(&id) || self.vanilla_items.contains(id);
         for (i, tab) in self.tabs.iter().enumerate() {
             let slot = i % 10;
@@ -1804,17 +1835,6 @@ impl<'a> Plan<'a> {
                 ),
             );
             tabs.push(row);
-        }
-        if let Some(search) = search
-            && let Some(J::Arr(metadata)) = tabs[search].get_mut("search_metadata")
-        {
-            metadata.extend(new.into_iter().map(|id| {
-                J::Obj(vec![
-                    ("stack".into(), stack(id)),
-                    ("lines".into(), J::Arr(Vec::new())),
-                    ("ungrouped".into(), J::Bool(true)),
-                ])
-            }));
         }
         Ok(())
     }

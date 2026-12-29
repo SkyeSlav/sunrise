@@ -140,6 +140,7 @@ pub mod signal_access;
 mod signals;
 mod speleothem;
 mod survive;
+mod switches;
 mod tick;
 mod timeline;
 mod update;
@@ -382,10 +383,10 @@ pub enum LevelEvent {
         volume: f32,
         pitch: f32,
     },
-    /// A placed template's container whose data has a `LootTable`
-    /// (`RandomizableContainer.tryLoadLootTable`): the caller keeps the table
-    /// and rolls it, as for a container a command gives one.
-    ContainerLootTable {
+    /// A placed template's hopper, or its container whose data has a `LootTable`
+    /// (`RandomizableContainer.tryLoadLootTable`): the caller keeps the hopper's cooldown, and
+    /// the table, which it rolls as for a container a command gives one.
+    ContainerLoaded {
         pos: BlockPos,
         tag: sunrise_core::nbt::Tag,
     },
@@ -456,7 +457,7 @@ pub enum LevelEvent {
         a: i32,
         b: i32,
     },
-    /// A player-side effect of [`Behaviours::use_without_item`].
+    /// A player-side effect of block interaction or placement.
     Player {
         pos: BlockPos,
         state: BlockStateId,
@@ -475,6 +476,12 @@ pub enum LevelEvent {
         at: [f64; 3],
         event: &'static str,
         context: mod_api::GameEventContext,
+    },
+    /// A mod's `Block.pushEntitiesUp`, both states kept from the call: the cell may change again first.
+    PushEntitiesUp {
+        pos: BlockPos,
+        old: BlockStateId,
+        new: BlockStateId,
     },
 }
 
@@ -1268,6 +1275,9 @@ pub trait LevelAccess: BlockEntityNeighbors {
     ) -> Option<(bool, bool)> {
         None
     }
+    /// `CrafterBlockEntity.setTriggered` for the crafter block entity at `pos`,
+    /// written with the block state (`CrafterBlock.neighborChanged`).
+    fn set_crafter_triggered(&mut self, _pos: BlockPos, _triggered: bool) {}
     /// `PotentSulfurBlockEntity.resetCountdown` for the potent sulfur block
     /// entity at `pos` (`PotentSulfurBlock.validBlockState`).
     fn reset_potent_sulfur_countdown(&mut self, _pos: BlockPos) {}
@@ -2219,6 +2229,17 @@ impl Behaviours {
         state: BlockStateId,
     ) {
         self.sim(level, ticks).entity_inside_state(pos, state);
+    }
+    /// Like [`Self::entity_inside`] for one entity whose move passes through
+    /// `pos` and that doesn't ignore block triggers: it presses a tripwire
+    /// (`TripWireBlock.entityInside`) even when it has already left.
+    pub fn entity_passes<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) {
+        self.sim(level, ticks).entity_passes(pos);
     }
     /// Whether [`Self::entity_inside`] may do anything at a block of `state`:
     /// the entity-sensing blocks' classes it looks for. At any other block it

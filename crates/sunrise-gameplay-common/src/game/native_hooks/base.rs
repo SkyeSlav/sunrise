@@ -24,6 +24,20 @@ impl GameLevel<'_> {
     ) {
         self.fire_block_entity(block, state, entity);
     }
+    /// The text a content sign of `state` starts with (`SignBlockEntity`
+    /// construction): a mod's answer replaces the block's declared colour and
+    /// glow. Asked when the sign's block entity is created in a live level and
+    /// for missing or unreadable sides when a content sign is loaded in a live
+    /// level; never for vanilla signs, readable loaded sides, chunk loads or
+    /// worldgen promotion. The level is read-only.
+    #[inline(always)]
+    pub(in crate::game) fn native_sign_default_text(
+        &self,
+        state: BlockStateId,
+        answer: &mut Option<mod_api::SignDefaultText>,
+    ) {
+        self.fire_sign_default_text(state, answer);
+    }
     /// A hopper at `pos` is about to pick up `count` of `item`. Set `cancel` to leave the dropped stack in the world. Server-side.
     #[inline(always)]
     pub(in crate::game) fn native_hopper_pickup_item(
@@ -1163,7 +1177,7 @@ pub trait BaseGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         } else if let Some(id) = json["id"].as_str() {
             json["id"] = qualified(id).into();
         }
-        Ok(recipe_result(&json).filter(|s| self.items().get(&s.item).is_some()))
+        Ok(recipe_result(&json, self.items()).filter(|s| self.items().get(&s.item).is_some()))
     }
 }
 impl<'__sg, G: crate::game::SideGame<'__sg>> BaseGameExt1<'__sg> for G {}

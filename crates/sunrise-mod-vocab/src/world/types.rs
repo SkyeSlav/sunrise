@@ -2476,6 +2476,33 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
         unimplemented!("LevelWriteHost::perform_bonemeal")
     }
+    /// `Block.pushEntitiesUp(oldState, newState, level, pos)`: lifts everything standing in the
+    /// part of the block at `pos` that `new_state` adds over `old_state` (a 15/16 farmland or
+    /// path turning into a full block adds the top 1/16) onto the new block's top: players,
+    /// guests and other entities alike, while a rider stays in its vehicle and moves with it.
+    ///
+    /// Call it right BEFORE the [`set_block`](Self::set_block) that makes the change, naming the
+    /// state the block has now and the state the write gives it, exactly as vanilla's
+    /// `Block.pushEntitiesUp(old, new, ...)` runs before `setBlock`, and as the engine's own
+    /// farmland and path block does when it turns to dirt (`FarmBlock.turnToDirt`). The push is
+    /// queued, not run here: it runs after the block write that follows has been applied. Both
+    /// states are kept from this call, so a later write at `pos` (back to `old_state`, say) does
+    /// not cancel the lift, and two states of the same shape move nothing.
+    ///
+    /// Inside an open transaction the push runs at the outermost commit, in call order with the
+    /// other deferred effects, and is discarded on abort; otherwise it runs when the write that
+    /// runs the hook is done, with the write's own level events, in order.
+    ///
+    /// True when the push was queued; false off an authoritative server, for a position that is
+    /// not loaded or outside the build height, or a state the game does not know.
+    fn push_entities_up(
+        &mut self,
+        _pos: [i32; 3],
+        _old_state: BlockState,
+        _new_state: BlockState,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::push_entities_up")
+    }
 }
 
 /// Search parameters for `LevelRef::find_nearest_structure`.
@@ -2779,5 +2806,55 @@ mod level_host_dimension_tests {
         host: &mut dyn LevelRandomHost,
     ) -> Option<DimensionKey> {
         host.dimension()
+    }
+}
+
+/// One side of a new sign's default text (a `SignText` for a newly created `SignBlockEntity`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct SignSideDefault {
+    /// A `DyeColor` name, such as `black` or `light_blue`; an unknown name is refused.
+    pub color: String,
+    /// Whether the text glows (`SignText.hasGlowingText`).
+    pub glowing: bool,
+    /// The plain text of the four lines; missing lines are empty and lines past the fourth are ignored.
+    pub lines: Vec<String>,
+}
+
+impl SignSideDefault {
+    /// A side of `color` text with no lines, unlit.
+    pub fn new(color: impl Into<String>) -> Self {
+        Self {
+            color: color.into(),
+            glowing: false,
+            lines: Vec::new(),
+        }
+    }
+}
+
+/// The text a new content sign starts with on its front and back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct SignDefaultText {
+    /// The front text.
+    pub front: SignSideDefault,
+    /// The back text.
+    pub back: SignSideDefault,
+}
+
+impl SignDefaultText {
+    /// The `front` and `back` text of a new sign.
+    pub fn new(front: SignSideDefault, back: SignSideDefault) -> Self {
+        Self { front, back }
+    }
+
+    /// The same `side` on both faces, as a newly constructed `SignBlockEntity` starts with.
+    pub fn both(side: SignSideDefault) -> Self {
+        Self {
+            front: side.clone(),
+            back: side,
+        }
     }
 }

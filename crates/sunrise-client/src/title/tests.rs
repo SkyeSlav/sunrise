@@ -1024,6 +1024,52 @@ fn a_failed_pack_validation_restores_the_selection_and_reopens_the_pack_screen()
 }
 
 #[test]
+fn a_world_whose_packs_fail_to_load_offers_safe_mode() {
+    let mut f = Fixture::new();
+    f.world("World", "My world");
+    f.title.packs_refused("World");
+    let buttons: Vec<_> = f
+        .title
+        .buttons(481.0, 263.0)
+        .into_iter()
+        .map(|b| (b.label, b.x, b.y, b.w))
+        .collect();
+    assert_eq!(
+        buttons,
+        [
+            ("Safe Mode".to_owned(), 85.0, 139.0, 150.0),
+            ("Back".to_owned(), 245.0, 139.0, 150.0)
+        ]
+    );
+    // Escape does not close it.
+    f.title.escape();
+    assert!(matches!(f.title.mode, Mode::PacksRefused { .. }));
+    assert_eq!(
+        f.click("Safe Mode"),
+        Action::PlaySafe {
+            folder: "World".into()
+        }
+    );
+    assert!(matches!(f.title.mode, Mode::Select { .. }));
+
+    f.title.packs_refused("World");
+    assert_eq!(f.click("Back"), Action::None);
+    assert!(matches!(f.title.mode, Mode::Select { .. }));
+
+    // Safe mode failed too: an alert, and Back is the world list.
+    f.title.safe_mode_failed("World");
+    assert!(matches!(
+        f.title.mode,
+        Mode::Error {
+            alert: Some(Alert::SafeMode),
+            ..
+        }
+    ));
+    assert_eq!(f.click("Back"), Action::None);
+    assert!(matches!(f.title.mode, Mode::Select { .. }));
+}
+
+#[test]
 fn preparing_takes_no_input() {
     let mut f = Fixture::new();
     f.enter_create_world_for_packs();
@@ -1340,15 +1386,15 @@ fn icon_buttons_show_their_tooltip_while_hovered() {
         let mouse = button_middle(&f.title, id);
         let (tooltip, drawn) = draw_hovered(&f.title, &atlas, mouse, &mut frame);
         assert_eq!(tooltip.as_deref(), Some(text), "icon button {id}");
-        // The test atlas has no widget or tooltip sprites, so everything past
-        // the plain frame's vertices is the tooltip's text.
-        assert!(
-            drawn.len() > plain.len(),
-            "icon button {id} drew no tooltip"
-        );
-        let tail = &drawn[plain.len()..];
-        let min_x = tail.iter().map(|v| v.pos[0]).fold(f32::MAX, f32::min);
-        let min_y = tail.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
+        // Past the plain frame's vertices are the tooltip's box and its text;
+        // the positioner places the text.
+        let text: Vec<_> = drawn[plain.len()..]
+            .iter()
+            .filter(|v| v.text == 1)
+            .collect();
+        assert!(!text.is_empty(), "icon button {id} drew no tooltip");
+        let min_x = text.iter().map(|v| v.pos[0]).fold(f32::MAX, f32::min);
+        let min_y = text.iter().map(|v| v.pos[1]).fold(f32::MAX, f32::min);
         assert_eq!((min_x, min_y), top_left, "icon button {id}");
     }
     // A text button without a tooltip shows none.
