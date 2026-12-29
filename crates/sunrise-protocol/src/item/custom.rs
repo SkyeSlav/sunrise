@@ -224,6 +224,14 @@ pub fn server_only_entries() -> impl Iterator<Item = &'static str> {
         .flat_map(|types| types.server_only.iter().map(String::as_str))
 }
 
+/// Whether any server-only native component type is registered.
+#[doc(hidden)]
+pub fn has_server_only() -> bool {
+    TYPES
+        .get()
+        .is_some_and(|types| !types.server_only.is_empty())
+}
+
 fn patch_component_name(key: &sunrise_core::nbt::JavaString) -> String {
     let text = key.to_string_lossy();
     text.strip_prefix('!').unwrap_or(&text).to_owned()
@@ -234,6 +242,9 @@ fn patch_component_name(key: &sunrise_core::nbt::JavaString) -> String {
 /// bundles, containers, charged projectiles, pot decorations and remainders.
 #[doc(hidden)]
 pub fn redact_server_only_patch(tag: &mut Tag) {
+    if !has_server_only() {
+        return;
+    }
     match tag {
         Tag::Compound(entries) => {
             entries.retain(|key, value| {
@@ -249,6 +260,9 @@ pub fn redact_server_only_patch(tag: &mut Tag) {
 }
 
 fn redact_components_field(entries: &mut sunrise_core::nbt::Compound) {
+    if !has_server_only() {
+        return;
+    }
     let empty = match entries.get_str_mut("components") {
         Some(components) => {
             redact_server_only_patch(components);
@@ -280,6 +294,9 @@ fn redact_server_only_value(tag: &mut Tag) {
 /// hover patches nested in the text tree.
 #[doc(hidden)]
 pub fn redact_server_only_text(tag: &mut Tag) {
+    if !has_server_only() {
+        return;
+    }
     match tag {
         Tag::Compound(entries) => {
             if let Some(hover) = entries.get_str_mut("hover_event") {

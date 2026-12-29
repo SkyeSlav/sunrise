@@ -781,7 +781,7 @@ impl ChunkEncoder {
         state: u32,
         entity: &BlockEntity,
     ) -> Option<Tag> {
-        match entity {
+        let mut tag = match entity {
             BlockEntity::Mod(m) => {
                 let tag = self
                     .mod_update_tag
@@ -797,7 +797,11 @@ impl ChunkEncoder {
                 }
             }
             _ => entity_tag(entity, self.trial_active.contains(&state), &self.items),
+        };
+        if let Some(tag) = &mut tag {
+            sunrise_protocol::item::custom::redact_server_only_text(tag);
         }
+        tag
     }
     /// The tag of a block change at `pos`: [`Self::update_tag`] with a mod's
     /// queued one-shot fields taken and put over it. It takes them, so build it
@@ -829,7 +833,8 @@ impl ChunkEncoder {
             _ => Compound::new(),
         };
         merged.extend(fields);
-        let merged = Tag::Compound(merged);
+        let mut merged = Tag::Compound(merged);
+        sunrise_protocol::item::custom::redact_server_only_text(&mut merged);
         match TrustedCompound::validate(&merged) {
             Ok(()) => Some(merged),
             Err(e) => {
@@ -1450,7 +1455,11 @@ pub fn entity_tag(
             if let Some(d) = &t.next_spawn_data {
                 entries.push(("spawn_data", d.encode()));
             }
-            (!entries.is_empty()).then(|| Tag::compound(entries))
+            let mut tag = (!entries.is_empty()).then(|| Tag::compound(entries));
+            if let Some(tag) = &mut tag {
+                sunrise_protocol::item::custom::redact_server_only_text(tag);
+            }
+            tag
         }
         // SkullBlockEntity: the profile is the whole reason a head differs.
         BlockEntity::Skull(s) => {
@@ -2145,9 +2154,9 @@ mod tests {
             ..Default::default()
         };
         let block_entities = FxHashMap::from_iter([
-            (notice, BlockEntity::Sign(sign.clone())),
-            (lantern, BlockEntity::Sign(hanging.clone())),
-            (casing, BlockEntity::Sign(sign.clone())),
+            (notice, BlockEntity::Sign(Box::new(sign.clone()))),
+            (lantern, BlockEntity::Sign(Box::new(hanging.clone()))),
+            (casing, BlockEntity::Sign(Box::new(sign.clone()))),
         ]);
         let infos = encoder
             .encode(LevelShape::OVERWORLD, &chunk, &block_entities)
@@ -2163,7 +2172,7 @@ mod tests {
         sign.front.color = 9;
         sign.back.glowing = true;
         sign.waxed = true;
-        let entity = BlockEntity::Sign(sign);
+        let entity = BlockEntity::Sign(Box::new(sign));
         assert_eq!(encoder.entity_type(1), Some(7));
         assert_eq!(encoder.entity_type(2), Some(8));
         let tag = encoder.update_tag(notice, 1, &entity).unwrap();
@@ -2713,7 +2722,7 @@ mod tests {
         let mut entities = FxHashMap::default();
         entities.insert(
             (-7 * 16 + 8, 64, 12 * 16 + 1),
-            BlockEntity::Sign(sunrise_level::signs_data::SignData::default()),
+            BlockEntity::Sign(Box::default()),
         );
         let overworld = Layout::of(LevelShape::OVERWORLD);
         let nether = Layout::of(LevelShape::NETHER);
@@ -2814,7 +2823,7 @@ mod tests {
                 Arc::make_mut(&mut chunk.sections[(n % 24) as usize]).light = Light::Full(light);
                 world.block_entities.insert(
                     (x * 16 + 2, 70, z * 16 + 3),
-                    BlockEntity::Sign(sunrise_level::signs_data::SignData::default()),
+                    BlockEntity::Sign(Box::default()),
                 );
                 chunk.set(2, 70, 3, 3);
                 world.chunks.insert((x, z), Arc::new(chunk));

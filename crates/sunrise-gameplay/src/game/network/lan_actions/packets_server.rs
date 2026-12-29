@@ -426,6 +426,28 @@ impl crate::game::ServerGame<'_> {
         out.count = out.count.max(1);
         Some(out)
     }
+    /// Keep the server-only components of the stack being overwritten when a creative
+    /// client sends back its redacted copy of the same item.
+    fn keep_server_only_components(
+        old: Option<&ItemStack>,
+        mut new: Option<ItemStack>,
+    ) -> Option<ItemStack> {
+        let (Some(old), Some(stack)) = (old, new.as_mut()) else {
+            return new;
+        };
+        if old.item != stack.item {
+            return new;
+        }
+        if let Some(data) = old.data() {
+            for (name, value) in data.preserved_components() {
+                let component = name.strip_prefix('!').unwrap_or(name);
+                if sunrise_protocol::item::custom::is_server_only(component) {
+                    stack.data_mut().set_other(name, Some(value.clone()));
+                }
+            }
+        }
+        new
+    }
     /// Ordinary click routing. A scoped override calls this inside its action on Continue;
     /// an unsubscribed click uses it directly. False means the route refused the click.
     pub(in crate::game) fn lan_default_container_click(
@@ -1333,6 +1355,7 @@ impl crate::game::ServerGame<'_> {
                     .parts(host.hub.guests[gi].player)
                     .expect("a listed guest row has a reachable player record");
                 let old = player.view().menu_slot(slot);
+                let item = Self::keep_server_only_components(old.as_ref(), item);
                 player.set_menu_slot(slot, item.clone());
                 // InventoryMenu.setRemoteSlot: the client has it, so broadcastChanges sends nothing back.
                 host.hub

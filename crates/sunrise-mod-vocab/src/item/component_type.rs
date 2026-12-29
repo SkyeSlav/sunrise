@@ -172,6 +172,7 @@ impl std::error::Error for ComponentKeyError {}
 /// registration policy, not identity. A key implements [`crate::Component`], so it works
 /// anywhere a component descriptor does, including stack editor get, set and remove.
 // no wire: holds function pointers for component NBT (de)serialization; never crosses the wire.
+// exhaustive: fields are private and constructed only through ComponentKey::new and its builders.
 pub struct ComponentKey<T> {
     id: ComponentId,
     codec: ComponentCodec<T>,
@@ -186,9 +187,8 @@ impl<T> ComponentKey<T> {
     /// in [`ComponentKeyError::InvalidId`]. The default sync audience is
     /// [`ComponentSync::Clients`] and per-stack instance identity is off.
     pub fn new(id: &str, codec: ComponentCodec<T>) -> Result<Self, ComponentKeyError> {
-        let id = ComponentId::new(id).ok_or_else(|| ComponentKeyError::InvalidId {
-            id: id.to_owned(),
-        })?;
+        let id = ComponentId::new(id)
+            .ok_or_else(|| ComponentKeyError::InvalidId { id: id.to_owned() })?;
         Ok(Self {
             id,
             codec,
@@ -287,7 +287,10 @@ impl<T> fmt::Debug for ComponentKey<T> {
             .field("id", &self.id)
             .field("codec", &self.codec)
             .field("sync", &self.sync)
-            .field("per_stack_instance_identity", &self.per_stack_instance_identity)
+            .field(
+                "per_stack_instance_identity",
+                &self.per_stack_instance_identity,
+            )
             .finish()
     }
 }

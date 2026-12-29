@@ -510,9 +510,10 @@ impl crate::game::ServerGame<'_> {
             "times"
         } else {
             let text = self.component_arg(lp, ctx, "title")?;
-            let sent = play::Text {
+            let mut sent = play::Text {
                 text: component_nbt(&text.component()),
             };
+            sunrise_protocol::item::custom::redact_server_only_text(&mut sent.text);
             if ctx.has("subtitle") {
                 self.titles_or_packet(lp, &players, C::SetSubtitleText(sent));
                 "show.subtitle"
