@@ -1577,11 +1577,11 @@ impl DeferredSettlement {
             if self.entries[i].stage != SettlementStage::Installed {
                 continue;
             }
-            let (file, outcome) = {
+            let outcome = {
                 let entry = &self.entries[i];
-                let Some(file) = entry.file.clone() else {
+                if entry.file.is_none() {
                     continue;
-                };
+                }
                 let Some(canonical) = &entry.canonical else {
                     continue;
                 };
@@ -1607,7 +1607,7 @@ impl DeferredSettlement {
                         )),
                     }
                 };
-                (file, outcome)
+                outcome
             };
             match outcome {
                 Ok(()) => self.entries[i].stage = SettlementStage::Ready,
@@ -2687,6 +2687,11 @@ impl<'a> Publisher<'a> {
     /// How many publications are still waiting for a durable decision.
     pub fn undecided_count(&self) -> usize {
         self.state().authority.reconcile_order().len()
+    }
+
+    /// Every publication still waiting for a durable decision, in reconciliation order.
+    pub fn undecided_ids(&self) -> Vec<CommitId> {
+        self.state().authority.reconcile_order()
     }
 
     /// Plans the grouped settlement of `ids`: missing intents in one append, then each record's decision and install, fencing every settled file for the unlocked force.
