@@ -2654,6 +2654,47 @@ mod tests {
     }
 
     #[test]
+    fn sync_chunk_writes_benchmark_bound_writer() {
+        fn run(sync: bool) -> (std::time::Duration, std::time::Duration) {
+            let dir = tempfile::tempdir().unwrap();
+            let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+            let bound = bound_save(dir.path(), &ownership, sync);
+            let mut state = 0x1234_5678u32;
+            let blob: Vec<u8> = (0..8192)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let record = NamedTag {
+                name: "".into(),
+                tag: Tag::compound([("marker", Tag::Int(3)), ("blob", Tag::ByteArray(blob))]),
+            };
+            let mut measured = std::time::Duration::ZERO;
+            for round in 0..7i32 {
+                let records: Vec<_> = (0..48i32)
+                    .map(|region| (((round * 48 + region) * 32, 0), Some(record.clone())))
+                    .collect();
+                let started = std::time::Instant::now();
+                bound.write_records("region", records, false).unwrap();
+                bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
+                if round > 0 {
+                    measured += started.elapsed();
+                }
+            }
+            let started = std::time::Instant::now();
+            bound.flush().unwrap();
+            (measured, started.elapsed())
+        }
+        let (on, on_flush) = run(true);
+        let (off, off_flush) = run(false);
+        panic!(
+            "BENCH bound writer 288 records/48 regions x6 rounds: sync-on {:?} (flush {:?}), sync-off {:?} (flush {:?})",
+            on, on_flush, off, off_flush
+        );
+    }
+
+    #[test]
     fn first_region_write_does_not_disappear_from_admitted_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
