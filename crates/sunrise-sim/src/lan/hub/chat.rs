@@ -36,6 +36,11 @@ fn red(key: &str) -> Tag {
     t
 }
 
+/// `ServerPlayer.acceptsSystemMessages`: hidden-chat players accept overlays only.
+fn accepts_system_message(chat_visibility: i32, overlay: bool) -> bool {
+    overlay || chat_visibility != 2
+}
+
 /// PlayerChatMessage as the server relays it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatMessage {
@@ -557,10 +562,15 @@ impl Hub {
     /// PlayerList.broadcastSystemMessage.
     pub fn system_message(&self, mut content: Tag) {
         sunrise_protocol::item::custom::redact_server_only_text(&mut content);
-        self.broadcast(&C::SystemChat(play::SystemChat {
+        let packet = C::SystemChat(play::SystemChat {
             content,
             overlay: false,
-        }));
+        });
+        self.broadcast_to(
+            &packet,
+            self.online_players()
+                .filter(|g| accepts_system_message(g.info.chat_visibility, false)),
+        );
     }
     /// A system message for the guests `hears` picks by name
     /// (`PlayerList.broadcastSystemToTeam` and its kin).
@@ -571,7 +581,12 @@ impl Hub {
             overlay: false,
         })
         .encode();
-        for g in self.guests.iter().filter(|g| g.placed && hears(&g.name)) {
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && hears(&g.name))
+            .filter(|g| accepts_system_message(g.info.chat_visibility, false))
+        {
             g.sender.send(body.clone());
         }
     }
@@ -583,17 +598,27 @@ impl Hub {
             overlay: false,
         })
         .encode();
-        for g in self.guests.iter().filter(|g| g.placed && g.uuid == uuid) {
+        for g in self
+            .guests
+            .iter()
+            .filter(|g| g.placed && g.uuid == uuid)
+            .filter(|g| accepts_system_message(g.info.chat_visibility, false))
+        {
             g.sender.send(body.clone());
         }
     }
     /// `ServerPlayer.sendOverlayMessage` to every guest (the action bar).
     pub fn overlay_message(&self, mut content: Tag) {
         sunrise_protocol::item::custom::redact_server_only_text(&mut content);
-        self.broadcast(&C::SystemChat(play::SystemChat {
+        let packet = C::SystemChat(play::SystemChat {
             content,
             overlay: true,
-        }));
+        });
+        self.broadcast_to(
+            &packet,
+            self.online_players()
+                .filter(|g| accepts_system_message(g.info.chat_visibility, true)),
+        );
     }
     /// A chat message from the host (a disguised chat: the host has no connection to sign with).
     pub fn chat(&self, sender: &str, text: &str) {

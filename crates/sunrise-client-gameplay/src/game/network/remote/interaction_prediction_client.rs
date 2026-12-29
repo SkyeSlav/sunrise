@@ -1,6 +1,7 @@
 use super::*;
 use crate::game::client_side::native_net::PlaySend;
 use sunrise_gameplay_common::game::item_abilities::{ItemAbilitiesGameExt1 as _, ability};
+use sunrise_gameplay_common::game::minecarts::{CartType, MinecartRailGameExt as _};
 use sunrise_gameplay_common::game::powder_snow::FilledResultGameExt as _;
 
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt;
@@ -953,6 +954,19 @@ impl crate::game::ClientGame<'_> {
                 }
                 return true;
             }
+            item if CartType::placed_by(item).is_some() => {
+                // MinecartItem.useOn: SUCCESS on a rail (the server adds the cart), FAIL elsewhere and on another cart. A client never loads the item's entity data.
+                let bare = CartType::placed_by(item).is_some_and(CartType::placed_bare);
+                if self.minecart_item_position(lp, hit.pos).is_some_and(|at| {
+                    let store = self.client.replica_store.view();
+                    let bounds = self.plain_new_cart_bounds(lp, at);
+                    bare || !self.minecart_box_blocked(lp, bounds, |key| store.bounds(key))
+                }) {
+                    self.with_hand(lp, hand, ItemUseStacksGameExt1::consume_held);
+                    self.with_hand(lp, hand, PresentationSideGameExt::swing_arm);
+                }
+                return true;
+            }
             "minecraft:brush" => {
                 // BrushItem.useOn starts brushing (CONSUME, no swing); the
                 // server brushes and the dust is this client's own.
@@ -1096,7 +1110,7 @@ use sunrise_gameplay_common::game::game_mode_common::GameModeCommonGameExt1 as _
 
 use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1;
 
-use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1 as _;
+use sunrise_gameplay_common::game::item_use_stacks::ItemUseStacksGameExt1;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 

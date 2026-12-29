@@ -216,10 +216,21 @@ fn f32_tag(v: f32) -> Tag {
     Tag::Float(v.to_bits())
 }
 
-/// `TheEndGatewayBlockEntity.loadAdditional`: BlockPos.CODEC and Level.isInSpawnableBounds.
+/// `TheEndGatewayBlockEntity.loadAdditional`: `BlockPos.CODEC` (`Util.fixedSize(3)` keeps
+/// the first three numbers of a longer list/array under `TagValueInput.read`) and
+/// `Level.isInSpawnableBounds`.
 pub fn gateway_exit(tag: &Tag) -> Option<[i32; 3]> {
-    let Tag::IntArray(v) = tag else { return None };
-    let p: [i32; 3] = v.as_slice().try_into().ok()?;
+    let v: Vec<i32> = match tag {
+        Tag::IntArray(v) => v.clone(),
+        Tag::ByteArray(v) => v.iter().map(|b| i32::from(*b as i8)).collect(),
+        Tag::LongArray(v) => v.iter().map(|l| *l as i32).collect(),
+        Tag::List(v) => v
+            .iter()
+            .map(sunrise_core::nbt::numeric_int)
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    let p: [i32; 3] = v.get(..3)?.try_into().ok()?;
     ((-30_000_000..30_000_000).contains(&p[0])
         && (-20_000_000..20_000_000).contains(&p[1])
         && (-30_000_000..30_000_000).contains(&p[2]))
@@ -367,7 +378,7 @@ pub fn component(tag: &Tag) -> Option<Tag> {
     }
 }
 
-/// `ItemStack.CODEC`: `id`, `count` (1..=99, default 1) and a non-empty `components`
+/// `ItemStack.CODEC`: `id`, `count` (1..=99 or up to a mod's raised default, default 1) and a non-empty `components`
 /// patch kept as loaded. None for the empty stack and for invalid stacks.
 pub fn stack(tag: &Tag) -> Option<Tag> {
     let id = text(tag.get("id"))?;
@@ -375,7 +386,8 @@ pub fn stack(tag: &Tag) -> Option<Tag> {
         return None;
     }
     let count = int(tag.get("count")).unwrap_or(1);
-    if !(1..=99).contains(&count) {
+    let item = sunrise_world::datafix::dynamic::namespaced(&id);
+    if !sunrise_world::item_defaults::stack_count_in_range(&item, count.into()) {
         return None;
     }
     let mut out = vec![("id", string(&id)), ("count", Tag::Int(count))];
@@ -449,13 +461,20 @@ fn empty_sign_side() -> Tag {
         ("has_glowing_text", boolean(false)),
     ])
 }
+/// Whether `tag` decodes as a `SignText` under `SignText.CODEC` (`listOf(4, 4)`): `messages`
+/// is a list with at least four valid text components.
+pub fn sign_side_readable(tag: Option<&Tag>) -> bool {
+    match tag.and_then(|t| t.get("messages")) {
+        Some(Tag::List(list)) => list.iter().filter_map(component).take(4).count() == 4,
+        _ => false,
+    }
+}
 /// The loaded `SignText` of one side, or the empty text.
 pub fn sign_side(tag: Option<&Tag>) -> Tag {
-    // `SignText.DIRECT_CODEC`: `messages` is a component list (an entry that
-    // fails is dropped, `ListCodec`'s partial result) cut to 4 lines by
-    // `Util.fixedSize`. Fewer than 4 valid lines fail the side, and
-    // `SignBlockEntity.loadAdditional` then loads an empty one; more keep the
-    // first 4 with the side's colour and glow.
+    // `SignText.CODEC` (`listOf(4, 4)`): `messages` is a component list (an entry
+    // that fails is dropped, `ListCodec`'s partial result) of 4 lines. Fewer than
+    // 4 valid lines fail the side, and `SignBlockEntity.loadAdditional` then loads
+    // an empty one; more keep the first 4 with the side's colour and glow.
     let lines: Option<Vec<Tag>> = match tag.and_then(|t| t.get("messages")) {
         Some(Tag::List(list)) => {
             let lines: Vec<Tag> = list.iter().filter_map(component).take(4).collect();
@@ -555,12 +574,57 @@ pub fn is_known_type(id: &str) -> bool {
     TYPES.iter().chain(&NEWEST).any(|k| *k == id) || crate::block_entity_types::declared(id)
 }
 
+/// Whether block entity type `id` reads and writes a `lock`: the `BaseContainerBlockEntity`
+/// types and the beacon. A type that isn't vanilla's owns its data, so it keeps any.
+pub fn keeps_lock(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:furnace"
+            | "minecraft:smoker"
+            | "minecraft:blast_furnace"
+            | "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:barrel"
+            | "minecraft:dispenser"
+            | "minecraft:dropper"
+            | "minecraft:hopper"
+            | "minecraft:shulker_box"
+            | "minecraft:crafter"
+            | "minecraft:brewing_stand"
+            | "minecraft:beacon"
+    ) || !TYPES.iter().chain(&NEWEST).any(|k| *k == id)
+}
+
+/// Whether block entity type `id` reads and writes a `CustomName`: every type with a `lock`,
+/// and the three nameable ones without.
+pub fn keeps_custom_name(id: &str) -> bool {
+    keeps_lock(id)
+        || matches!(
+            id,
+            "minecraft:banner" | "minecraft:command_block" | "minecraft:enchanting_table"
+        )
+}
+
+/// The `lock` a block entity loads from its full saved `tag` (`LockCode.fromTag`).
+pub fn lock(tag: &Tag) -> Option<&Tag> {
+    tag.get("lock")
+        .filter(|lock| matches!(lock, Tag::Compound(_)) && id(tag).is_none_or(|id| keeps_lock(&id)))
+}
+
+/// The `CustomName` a block entity loads from its full saved `tag`.
+pub fn custom_name(tag: &Tag) -> Option<Tag> {
+    let name = tag.get("CustomName").and_then(component)?;
+    id(tag)
+        .is_none_or(|id| keeps_custom_name(&id))
+        .then_some(name)
+}
+
 /// `tag`, a live block entity's save with `id`, `x`, `y`, `z`, as vanilla writes it; else None.
 pub fn canonical(tag: &Tag) -> Option<Tag> {
     canonical_with_stack(tag, &stack, None).map(Tag::Compound)
 }
 
-/// Canonical block entity fields with the caller's saved-stack codec.
+/// Canonical chunk-save block entity fields with the caller's saved-stack codec.
 /// Only actual stack fields use this codec; templates and opaque metadata stay intact.
 /// A save snapshot may carry already-encoded live items alongside pending loot.
 pub fn canonical_with_stack(
@@ -568,7 +632,15 @@ pub fn canonical_with_stack(
     stack: &dyn Fn(&Tag) -> Option<Tag>,
     live_items: Option<Tag>,
 ) -> Option<Compound> {
-    saved_fields(tag, stack, live_items, Origin::Live)
+    let mut out = saved_fields(tag, stack, live_items, Origin::Live)?;
+    out.insert("keepPacked".into(), keep_packed(tag));
+    Some(out)
+}
+
+/// Full-metadata view fields (`BlockEntity.saveWithFullMetadata`), without chunk-only
+/// `keepPacked` so the fresh `Compound` preserves vanilla's `HashMap` bucket capacity/order.
+pub fn viewed_with_stack(tag: &Tag, stack: &dyn Fn(&Tag) -> Option<Tag>) -> Option<Compound> {
+    saved_fields(tag, stack, None, Origin::Live)
 }
 
 /// Where the tag [`saved_fields`] reads comes from.
@@ -595,7 +667,7 @@ fn saved_fields(
         stack,
     };
     // A mod's type: its own fields as loaded (`saveAdditional`), its component patch (empty
-    // when it has none), the position and `keepPacked`, as a block entity is saved in a chunk.
+    // when it has none), and the position; chunk callers add `keepPacked`.
     if crate::block_entity_types::declared(&id) {
         f.custom(tag);
         let mut out = f.out;
@@ -607,7 +679,6 @@ fn saved_fields(
             },
         );
         write_metadata(&mut out, &id, [x, y, z]);
-        out.insert("keepPacked".into(), keep_packed(tag));
         return Some(out);
     }
     match id.as_str() {
@@ -674,7 +745,9 @@ fn saved_fields(
         }
         "minecraft:end_gateway" => {
             f.long("Age", 0);
-            f.keep("exit_portal", |t| gateway_exit(t).is_some());
+            if let Some(exit) = tag.get("exit_portal").and_then(gateway_exit) {
+                f.put("exit_portal", Tag::IntArray(exit.to_vec()));
+            }
             if flag(tag.get("ExactTeleport")) == Some(true) {
                 f.put("ExactTeleport", boolean(true));
             }
@@ -932,6 +1005,8 @@ fn saved_fields(
             // added: an absent one loads as Optional.empty and is not stored, and
             // an empty entity would keep the spawner from ever picking a mob.
             f.custom(tag);
+            f.out.remove_str("CustomName");
+            f.out.remove_str("lock");
         }
         "minecraft:vault" => {
             // `VaultConfig.DEFAULT` (when the config is absent): the trial key and the
@@ -989,7 +1064,6 @@ fn saved_fields(
         },
     );
     write_metadata(&mut out, &id, [x, y, z]);
-    out.insert("keepPacked".into(), keep_packed(tag));
     Some(out)
 }
 
@@ -1231,6 +1305,51 @@ mod tests {
             );
         }
         assert!(canonical(&snbt("{id:\"minecraft:nope\",x:1,y:2,z:3}")).is_none());
+    }
+
+    #[test]
+    fn only_the_types_that_read_a_name_or_a_lock_keep_them() {
+        let (mut named, mut locked) = (Vec::new(), Vec::new());
+        for id in TYPES.iter().chain(&NEWEST) {
+            let tag = snbt(&format!(
+                "{{id:\"{id}\",x:1,y:2,z:3,CustomName:\"Larder\",lock:{{items:\"minecraft:stick\"}}}}"
+            ));
+            let saved = canonical(&tag).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(custom_name(&tag).as_ref(), saved.get("CustomName"), "{id}");
+            assert_eq!(lock(&tag), saved.get("lock"), "{id}");
+            if keeps_custom_name(id) {
+                named.push(*id);
+            }
+            if keeps_lock(id) {
+                locked.push(*id);
+            }
+        }
+        let containers = [
+            "minecraft:furnace",
+            "minecraft:chest",
+            "minecraft:trapped_chest",
+            "minecraft:dispenser",
+            "minecraft:dropper",
+            "minecraft:brewing_stand",
+            "minecraft:beacon",
+            "minecraft:hopper",
+            "minecraft:shulker_box",
+            "minecraft:barrel",
+            "minecraft:smoker",
+            "minecraft:blast_furnace",
+            "minecraft:crafter",
+        ];
+        assert_eq!(locked, containers);
+        named.retain(|id| !containers.contains(id));
+        assert_eq!(
+            named,
+            [
+                "minecraft:enchanting_table",
+                "minecraft:banner",
+                "minecraft:command_block"
+            ]
+        );
+        assert!(keeps_custom_name("example:crate") && keeps_lock("example:crate"));
     }
 
     #[test]

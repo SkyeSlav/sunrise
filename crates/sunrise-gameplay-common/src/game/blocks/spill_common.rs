@@ -102,12 +102,14 @@ pub fn live_full_metadata(
         .and_then(|saved| saved.block_entity_sources.iter().find(|(p, _)| *p == key))
         .map(|(_, original)| original)
         .filter(|original| block_entity_nbt::id(original) == block_entity_nbt::id(&current));
-    match original {
-        Some(original) => {
-            sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items)
-        }
-        None => current,
-    }
+    let Some(original) = original else {
+        return current;
+    };
+    let mut tag =
+        sunrise_sim::save::overlay_block_entity_source(original, entity, block, &current, items);
+    // Fields the loaded NBT held that vanilla drops on load (unknown keys, unreadable values) go.
+    sunrise_sim::save::admit_viewed_fields(&mut tag, items);
+    tag
 }
 
 impl Pending {
@@ -129,6 +131,7 @@ impl Pending {
         self.record_source(
             pos,
             source_snapshot(saved, name, world.block_lock(key), state),
+            &world.item_catalog,
         );
     }
     pub fn record_saved(
@@ -136,10 +139,16 @@ impl Pending {
         pos: [i32; 3],
         tag: &sunrise_core::nbt::Tag,
         state: BlockStateId,
+        items: &sunrise_items::items::Items,
     ) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None, state));
+        self.record_source(pos, source_snapshot(tag.clone(), None, None, state), items);
     }
-    pub fn record_source(&mut self, pos: [i32; 3], source: sunrise_world::loot::copy::BlockSource) {
+    pub fn record_source(
+        &mut self,
+        pos: [i32; 3],
+        source: sunrise_world::loot::copy::BlockSource,
+        items: &sunrise_items::items::Items,
+    ) {
         let source = std::sync::Arc::new(source);
         self.sources.insert(pos, source.clone());
         let tag = &source.nbt;
@@ -154,7 +163,7 @@ impl Pending {
                 damage: 0,
                 extra: None,
             }),
-            Some(t) => sunrise_sim::save::item_from_nbt(t),
+            Some(t) => sunrise_sim::save::item_from_nbt(t, items),
             None => None,
         };
         self.pot.insert(
@@ -1027,7 +1036,8 @@ impl GameLevel<'_> {
             self.pending.record_from(self.world, at, saved, state);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
-            self.pending.record_saved(at, &tag, state);
+            self.pending
+                .record_saved(at, &tag, state, &self.world.item_catalog);
             if self.native_authoritative
                 && mod_api::__private::listened(mod_api::HookId::BlockDrops)
             {
@@ -1269,7 +1279,11 @@ impl GameLevel<'_> {
         mut from: RemovalRow<'_>,
     ) -> RemovingBlockEntity {
         let key = (pos.x, pos.y, pos.z);
+        let container = self.world.block_entities.mod_container(old.0).cloned();
+        // Slots that are only an item handler are no `Container`: they have no loot table to roll.
+        let handler_only = container.as_ref().is_some_and(|c| c.handler_only);
         match &mut from {
+            _ if handler_only => {}
             RemovalRow::Placed => {
                 self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
             }
@@ -1356,14 +1370,19 @@ impl GameLevel<'_> {
         }
         let entity = from.row(&self.world.block_entities, key);
         let name = self.facts.get(old).name.clone();
-        // BaseContainerBlockEntity.preRemoveSideEffects: Containers.dropContents
-        // visits every declared slot, even if its empty storage hasn't been materialized.
+        // BlockEntity.preRemoveSideEffects: Containers.dropContents of a `Container` visits every
+        // declared slot, even if its empty storage hasn't been materialized. Slots that are only
+        // an item handler are the mod's to drop.
         let kind = if let Some(BlockEntity::Mod(m)) = entity
-            && let Some(container) = self.world.block_entities.mod_container(old.0)
+            && let Some(container) = &container
         {
-            PreRemove::Contents {
-                slots: container.slots.max(m.items.len()),
-                furnace: false,
+            if handler_only {
+                PreRemove::Nothing
+            } else {
+                PreRemove::Contents {
+                    slots: container.slots.max(m.items.len()),
+                    furnace: false,
+                }
             }
         } else {
             removal::pre_remove(&name)
@@ -1623,22 +1642,25 @@ impl GameLevel<'_> {
         tag: sunrise_core::nbt::Tag,
     ) {
         let name = self.facts.get(old).name.clone();
+        let catalog = self.world.item_catalog.clone();
         let items = match removal::pre_remove(&name) {
             PreRemove::Contents { slots, .. } if &*name == "minecraft:decorated_pot" => {
                 // Containers.dropContents reads getTheItem, which unpacks the loot table.
                 let mut tag = tag;
                 self.unpack_saved_pot_loot(&mut tag);
                 let mut items = vec![None; slots];
-                items[0] = tag.get("item").and_then(sunrise_sim::save::item_from_nbt);
+                items[0] = tag
+                    .get("item")
+                    .and_then(|tag| sunrise_sim::save::item_from_nbt(tag, &catalog));
                 items
             }
             PreRemove::Contents { slots, .. } => {
-                sunrise_sim::save::decode_items(tag.get("Items"), slots)
+                sunrise_sim::save::decode_items(tag.get("Items"), slots, &catalog)
             }
-            PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4),
+            PreRemove::Campfire => sunrise_sim::save::decode_items(tag.get("Items"), 4, &catalog),
             PreRemove::CreakingHeart => {
                 if let Some((_, BlockEntity::CreakingHeart(h))) =
-                    sunrise_sim::save::decode_block_entity(&tag)
+                    sunrise_sim::save::decode_block_entity(&tag, &catalog)
                     && let Some(creaking) = h.creaking
                 {
                     self.events
@@ -1649,7 +1671,7 @@ impl GameLevel<'_> {
             PreRemove::SculkShrieker => {
                 if self.is_shrieking_shrieker(old)
                     && let Some((_, BlockEntity::Sculk(e))) =
-                        sunrise_sim::save::decode_block_entity(&tag)
+                        sunrise_sim::save::decode_block_entity(&tag, &catalog)
                     && e.kind == sunrise_level::sculk::SculkKind::Shrieker
                 {
                     self.events.push(LevelEvent::SculkShriekerRemoved {
@@ -1689,5 +1711,155 @@ impl GameLevel<'_> {
                 delay: 0,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use sunrise_level::chunk::{Chunk, ChunkExtras};
+    use sunrise_world::registry::BlockStateId;
+
+    /// `saveWithFullMetadata` after a first load: what vanilla does not read is gone.
+    #[test]
+    fn the_full_metadata_of_a_loaded_block_entity_drops_what_vanilla_does_not_read() {
+        let items = Items::empty();
+        let snbt = |text: &str| sunrise_core::nbt::parse_snbt(text).unwrap().0;
+        let gateway = r#"{id:"minecraft:end_gateway",x:1,y:64,z:1,Age:5L,ExactTeleport:"x","#;
+        let gateway = snbt(&(gateway.to_owned() + "exit_portal:[0,64,0]}"));
+        let chest = snbt(r#"{id:"minecraft:chest",x:3,y:64,z:1,Items:[],sunrise_probe:1b}"#);
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((1, 64, 1), gateway.clone()), ((3, 64, 1), chest)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let decoded = sunrise_sim::save::decode_end_gateway(&gateway);
+        // `BlockPos.CODEC` reads a list of numbers and saves an int array.
+        let int_array = Tag::IntArray(vec![0, 64, 0]);
+        for (key, entity, block, exit) in [
+            (
+                (1, 64, 1),
+                BlockEntity::EndGateway(decoded),
+                "minecraft:end_gateway",
+                Some(&int_array),
+            ),
+            (
+                (3, 64, 1),
+                BlockEntity::Chest(vec![None; 27]),
+                "minecraft:chest",
+                None,
+            ),
+        ] {
+            let current =
+                sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
+            let view = live_full_metadata(&world, key, &entity, block, &items, current);
+            assert_eq!(view.get("ExactTeleport"), None, "{block}");
+            assert_eq!(view.get("sunrise_probe"), None, "{block}");
+            assert_eq!(view.get("keepPacked"), None, "{block}");
+            assert_eq!(view.get("exit_portal"), exit, "{block}");
+            assert_eq!(view.get("id"), Some(&Tag::String(block.into())));
+        }
+    }
+
+    /// A loaded 12-key furnace's `data get` view must not insert+remove `keepPacked` (which would
+    /// grow Java's `HashMap` from 16 to 32 buckets and scramble `snbt::pretty` key order).
+    #[test]
+    fn the_full_metadata_of_a_loaded_furnace_keeps_vanillas_key_order() {
+        let items = Items::empty();
+        let disk = sunrise_core::nbt::parse_snbt(
+            r#"{id:"minecraft:furnace",x:20,y:-60,z:0,keepPacked:0b,sunrise_probe:1b,cooking_time_spent:0,cooking_total_time:0,lit_time_remaining:0,lit_total_time:0,speed_multiplier:1.0f,Items:[],RecipesUsed:{},components:{}}"#,
+        )
+        .unwrap()
+        .0;
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((20, -60, 0), disk)],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(1, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((1, 0), Arc::new(chunk));
+        let furnace = BlockEntity::for_block("minecraft:furnace").unwrap();
+        let current = sunrise_sim::save::block_entity_encode::data_with(
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            sunrise_sim::save::block_entity_encode::DataFields::default(),
+            &items,
+            |_| None,
+        );
+        let view = live_full_metadata(
+            &world,
+            (20, -60, 0),
+            &furnace,
+            "minecraft:furnace",
+            &items,
+            current,
+        );
+        assert_eq!(
+            sunrise_game_data::snbt::pretty(&view).plain(),
+            r#"{lit_total_time: 0, components: {}, cooking_time_spent: 0, speed_multiplier: 1.0f, x: 20, y: -60, cooking_total_time: 0, Items: [], z: 0, id: "minecraft:furnace", lit_time_remaining: 0, RecipesUsed: {}}"#,
+        );
+    }
+
+    /// A mod type's view is its payload, from disk or not; a vanilla type's is filtered.
+    #[test]
+    #[ignore = "daily"]
+    fn the_full_metadata_of_a_mod_block_entity_is_its_own_payload() {
+        const CHILD: &str = "SUNRISE_TEST_MOD_BLOCK_ENTITY_VIEW";
+        const NAME: &str =
+            "game::spill_common::tests::the_full_metadata_of_a_mod_block_entity_is_its_own_payload";
+        // The declared types are frozen once per process: install them in a fresh one.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(report.contains("test result: ok. 1 passed;"), "{report}");
+            return;
+        }
+        use sunrise_sim::block_entity_types::{self, BlockEntityTypes};
+        let id = "test:machine";
+        let types = BlockEntityTypes::new(
+            [(id.into(), id.into())].into(),
+            vec![id.into()],
+            [id.into()],
+        );
+        block_entity_types::install(types).unwrap();
+        let items = Items::empty();
+        let snbt = |text: &str| sunrise_core::nbt::parse_snbt(text).unwrap().0;
+        let payload = "energy:5,components:{},sunrise_probe:1b}";
+        let machine = |x: i32| snbt(&format!(r#"{{id:"{id}",x:{x},y:64,z:1,{payload}"#));
+        let (loaded, resident) = (machine(1), machine(3));
+        let chest = snbt(r#"{id:"minecraft:chest",x:5,y:64,z:1,Items:[],sunrise_probe:1b}"#);
+        let extras = ChunkExtras {
+            block_entity_sources: vec![((1, 64, 1), loaded.clone()), ((5, 64, 1), chest.clone())],
+            ..Default::default()
+        };
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.saved = Some(Arc::new(extras));
+        let mut world = sunrise_level::world::World::new(BlockStateId(0), 0);
+        world.chunks.insert((0, 0), Arc::new(chunk));
+        let view = |key: (i32, i32, i32), tag: &Tag, block: &str| {
+            let (_, entity) =
+                sunrise_sim::save::decode_block_entity(tag, &Default::default()).unwrap();
+            let current =
+                sunrise_sim::save::block_entity_encode::encode(key, &entity, block, &items);
+            live_full_metadata(&world, key, &entity, block, &items, current)
+        };
+        let from_disk = view((1, 64, 1), &loaded, id);
+        let live = view((3, 64, 1), &resident, id);
+        for key in ["energy", "components", "sunrise_probe"] {
+            assert!(from_disk.get(key).is_some(), "{key}");
+            assert_eq!(from_disk.get(key), live.get(key), "{key}");
+        }
+        let chest_view = view((5, 64, 1), &chest, "minecraft:chest");
+        assert_eq!(chest_view.get("sunrise_probe"), None);
     }
 }
