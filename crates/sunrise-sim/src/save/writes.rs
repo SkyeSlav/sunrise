@@ -1613,7 +1613,7 @@ impl Outstanding {
 fn settle_deferred_unlocked(world: &SharedOwnership) -> std::io::Result<()> {
     let mut settlement = {
         let mut publisher = world.lock().map_err(|_| poisoned())?;
-        let ids = publisher.state().authority.reconcile_order();
+        let ids = publisher.undecided_ids();
         match publisher.prepare_settlement(&ids) {
             Ok(settlement) => settlement,
             Err(error) => {
