@@ -450,6 +450,9 @@ fn change_of(write: Option<&CompressedWrite>, timestamp: u32) -> RegionChange<'_
     }
 }
 
+/// The open deferred commit count that triggers a settlement pass on sync-off writes.
+const DEFERRED_SETTLEMENT_LIMIT: usize = 512;
+
 /// The batch written through the ownership log. Consecutive plain records of distinct files group-commit: one force per region file and folder before their intents, one log force for the intents, one per region file and folder after their headers, and one for their decisions, with the world unlocked across every region force; a record with tree obligations publishes alone where it stands.
 fn publish_region_batch(
     storage: RegionStorage<'_>,
@@ -597,7 +600,35 @@ fn publish_region_batch(
         if round.is_empty() {
             continue;
         }
-        fence.files = round.iter().map(|(_, file, _)| file.clone()).collect();
+        let predecessor_files: Vec<SaveFile> =
+            round.iter().map(|(_, file, _)| file.clone()).collect();
+        fence.files = predecessor_files.clone();
+        let prepared = world.prepare_predecessor_settlement(&predecessor_files);
+        drop(world);
+        let prepared = match prepared {
+            Ok(mut settlement) => {
+                settlement.force();
+                Some(settlement)
+            }
+            Err(_) => None,
+        };
+        let mut world = match binding.world.lock() {
+            Ok(world) => world,
+            Err(poisoned_lock) => {
+                // A prepared settlement must still finish, or its files stay in flight.
+                let mut world = poisoned_lock.into_inner();
+                if let Some(settlement) = prepared {
+                    let _ = world.finish_settlement(settlement);
+                }
+                for (at, ..) in &round {
+                    results[*at] = Some(Err(poisoned()));
+                }
+                continue;
+            }
+        };
+        if let Some(settlement) = prepared {
+            let _ = world.finish_settlement(settlement);
+        }
         let inputs = round
             .iter()
             .map(|(at, file, region)| GroupInput {
@@ -681,8 +712,19 @@ fn publish_region_batch(
             }
         }
     }
-    if let Ok(mut world) = binding.world.lock() {
-        world.drain();
+    let settle_due = match binding.world.lock() {
+        Ok(mut world) => {
+            if !sync_region && world.undecided_count() > DEFERRED_SETTLEMENT_LIMIT {
+                true
+            } else {
+                world.drain();
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if settle_due && let Err(error) = settle_deferred_unlocked(&binding.world) {
+        log::warn!("Sunrise: deferred ownership settlement is retried: {error}");
     }
     outcome
 }
@@ -1567,6 +1609,52 @@ impl Outstanding {
     }
 }
 
+/// Settles every undecided publication through the grouped path: prepare under the lock, force unlocked, then finish and drain under the lock.
+fn settle_deferred_unlocked(world: &SharedOwnership) -> std::io::Result<()> {
+    let mut settlement = {
+        let mut publisher = world.lock().map_err(|_| poisoned())?;
+        let ids = publisher.state().authority.reconcile_order();
+        match publisher.prepare_settlement(&ids) {
+            Ok(settlement) => settlement,
+            Err(error) => {
+                let failure = ids.first().map(|id| {
+                    std::io::Error::other(format!(
+                        "ownership commit {} stays undecided: {error}",
+                        id.0
+                    ))
+                });
+                publisher.drain();
+                return match failure {
+                    Some(failure) => Err(failure),
+                    None => Ok(()),
+                };
+            }
+        }
+    };
+    settlement.force();
+    let (mut publisher, lock_failed) = match world.lock() {
+        Ok(publisher) => (publisher, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    };
+    let results = publisher.finish_settlement(settlement);
+    let mut failure = if lock_failed { Some(poisoned()) } else { None };
+    for (id, result) in results {
+        if let Err(error) = result {
+            failure.get_or_insert_with(|| {
+                std::io::Error::other(format!(
+                    "ownership commit {} stays undecided: {error}",
+                    id.0
+                ))
+            });
+        }
+    }
+    publisher.drain();
+    match failure {
+        Some(failure) => Err(failure),
+        None => Ok(()),
+    }
+}
+
 /// An explicit flush settles deferred sync-off commits only after its region force succeeds; an earlier write error still wins.
 fn settle_after_force(
     outstanding: &Outstanding,
@@ -1577,10 +1665,7 @@ fn settle_after_force(
         return prior.and(Err(error));
     }
     let settled = match outstanding.binding() {
-        Some(binding) => match binding.world.lock() {
-            Ok(mut world) => world.settle_deferred(),
-            Err(_) => Err(poisoned()),
-        },
+        Some(binding) => settle_deferred_unlocked(&binding.world),
         None => Ok(()),
     };
     prior.and(settled)
@@ -2654,44 +2739,59 @@ mod tests {
     }
 
     #[test]
-    fn sync_chunk_writes_benchmark_bound_writer() {
-        fn run(sync: bool) -> (std::time::Duration, std::time::Duration) {
-            let dir = tempfile::tempdir().unwrap();
-            let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
-            let bound = bound_save(dir.path(), &ownership, sync);
-            let mut state = 0x1234_5678u32;
-            let blob: Vec<u8> = (0..8192)
-                .map(|_| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    (state >> 24) as u8
-                })
-                .collect();
-            let record = NamedTag {
-                name: "".into(),
-                tag: Tag::compound([("marker", Tag::Int(3)), ("blob", Tag::ByteArray(blob))]),
-            };
-            let mut measured = std::time::Duration::ZERO;
-            for round in 0..7i32 {
-                let records: Vec<_> = (0..48i32)
-                    .map(|region| (((round * 48 + region) * 32, 0), Some(record.clone())))
-                    .collect();
-                let started = std::time::Instant::now();
-                bound.write_records("region", records, false).unwrap();
-                bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
-                if round > 0 {
-                    measured += started.elapsed();
-                }
-            }
-            let started = std::time::Instant::now();
-            bound.flush().unwrap();
-            (measured, started.elapsed())
-        }
-        let (on, on_flush) = run(true);
-        let (off, off_flush) = run(false);
-        panic!(
-            "BENCH bound writer 288 records/48 regions x6 rounds: sync-on {:?} (flush {:?}), sync-off {:?} (flush {:?})",
-            on, on_flush, off, off_flush
+    fn sync_chunk_writes_off_settlement_forces_region_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = IoGate::count(GatePoint::RecordForce);
+        let ownership = gated(dir.path(), &gate);
+        let bound = bound_save(dir.path(), &ownership, false);
+        let records = |offset: i32| -> Vec<((i32, i32), Option<NamedTag>)> {
+            (0..32)
+                .map(|x| ((x, 0), Some(marker_record(offset + x))))
+                .collect()
+        };
+        bound.write_records("region", records(0), false).unwrap();
+        bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
+        assert_eq!(gate.hits(), 0, "sync-off write forced a region file");
+
+        let forced_before = gate.hits();
+        let synced_before = gate.hits_at(GatePoint::LogSync);
+        bound.write_records("region", records(100), false).unwrap();
+        bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
+        assert!(
+            gate.hits() - forced_before <= 2,
+            "re-save forced {} times for 32 records in one region",
+            gate.hits() - forced_before
         );
+        assert!(
+            gate.hits_at(GatePoint::LogSync) - synced_before <= 4,
+            "re-save synced the log {} times",
+            gate.hits_at(GatePoint::LogSync) - synced_before
+        );
+
+        let forced_before_flush = gate.hits();
+        bound.flush().unwrap();
+        assert!(
+            gate.hits() - forced_before_flush <= 2,
+            "flush forced {} times for 32 records in one region",
+            gate.hits() - forced_before_flush
+        );
+        let entries = log_entries(&ownership);
+        let commits: Vec<CommitId> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LogEntry::Intent(intent) => Some(intent.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commits.len(), 64);
+        for commit in commits {
+            assert_eq!(
+                decided_and_retired(&entries, commit),
+                (true, true),
+                "commit {} was not decided and retired",
+                commit.0
+            );
+        }
     }
 
     #[test]
