@@ -1892,7 +1892,7 @@ impl crate::game::ServerGame<'_> {
                     lp: &*lp,
                 };
                 let scene = view.arrow_scene(&rain);
-                let live = view.live_proj_world(query, &[]);
+                let live = view.live_proj_world(query, &[], aid);
                 sunrise_sim::entities::arrows::step_pierce_next_live(
                     &mut arrow,
                     sunrise_sim::entities::arrows::ArrowBody {
@@ -3410,7 +3410,7 @@ impl crate::game::ServerGame<'_> {
                         // Level.destroyBlock binds its original subject before the roll.
                         // A writable loot listener can replace it before BlockDrops runs.
                         let data = if self.native_authoritative()
-                            && mod_api::__private::listened(mod_api::HookId::BlockDrops)
+                            && sunrise_gameplay_common::game::native_hooks::exp_drop::wants_drop_data(old)
                         {
                             match lp.common.lv.world.block_entities.get(&key) {
                                 Some(row)
@@ -9048,7 +9048,7 @@ impl crate::game::ServerGame<'_> {
                 g: &*self,
                 lp: &*lp,
             };
-            let live = view.live_proj_world(query, &[]);
+            let live = view.live_proj_world(query, &[], pid);
             let (keep, hit) = if p.arrow.is_some() {
                 let rain = self.arrow_rain(lp);
                 let scene = view.arrow_scene(&rain);

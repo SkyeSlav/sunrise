@@ -1105,13 +1105,13 @@ impl crate::game::ServerGame<'_> {
         let Some(entity_id) = mod_api::EntityId::new(id) else {
             return false;
         };
-        let uuid = self.mob_uuid(lp, id);
+        let own = sunrise_sim::save::Constructed::fresh();
         let (kind, yaw) = (boat.entity_type(), boat.yaw);
-        let mut base = EntityBase::new(entity_id, boat.kind(), uuid, at, DEFAULT_MAX_AIR);
+        let mut base = EntityBase::new(entity_id, boat.kind(), own.uuid, at, DEFAULT_MAX_AIR);
         base.yaw = yaw;
         let chunk = (at.x.floor() as i32 >> 4, at.z.floor() as i32 >> 4);
         lp.common.lv.world.modified.insert(chunk);
-        let key = self.admit_new_boat(lp, base, ColdBase::new(), boat);
+        let key = self.admit_new_boat(lp, base, ColdBase::with_random(own.random), boat);
         self.apply_item_stack_config(lp, super::commands::Target::Boat(id), &kind, stack, true);
         // BoatItem.use: setYRot(player.getYRot()) after the stack's config.
         self.set_boat_yaw(lp, id, yaw);

@@ -358,6 +358,7 @@ pub(in crate::game) fn test_goal_pick(
         m: mob,
         base,
         synced,
+        sync: sunrise_sim::store::entity_store::SyncBits::EMPTY,
         w: &world,
         host: &at,
     };

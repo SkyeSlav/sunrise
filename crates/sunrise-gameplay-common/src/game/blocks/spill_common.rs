@@ -307,6 +307,15 @@ impl<'a> BlockDropEntity<'a> {
             data.map_or(Self::None, Self::Saved)
         }
     }
+
+    /// The saved data a drop or experience hook is lent: only when it gets no resident handle.
+    pub fn lent_data(self, resident: bool) -> Option<&'a Compound> {
+        match self {
+            Self::Saved(data) => Some(data),
+            Self::Resident(_, data) if !resident => data,
+            Self::None | Self::Resident(..) => None,
+        }
+    }
 }
 
 /// What a broken block spawns (`GameLevel::block_dropped`).
@@ -1039,7 +1048,7 @@ impl GameLevel<'_> {
             self.pending
                 .record_saved(at, &tag, state, &self.world.item_catalog);
             if self.native_authoritative
-                && mod_api::__private::listened(mod_api::HookId::BlockDrops)
+                && crate::game::native_hooks::exp_drop::wants_drop_data(state)
             {
                 packed_block_entity_payload(tag)
             } else {
@@ -1094,7 +1103,7 @@ impl GameLevel<'_> {
             self.award_orbs(centre, dropped.experience);
         }
     }
-    /// Sample before applying the tool's enchantments, which spawners ignore.
+    /// Sample block break experience from the block's `exp_drop` part or vanilla before tool enchantments (which spawners ignore).
     pub fn block_break_experience(
         &mut self,
         pos: BlockPos,
@@ -1104,9 +1113,32 @@ impl GameLevel<'_> {
         block_entity: BlockDropEntity<'_>,
     ) -> u32 {
         let name = self.facts.get(state).name.clone();
-        let Some(amount) = self
-            .part_break_experience(pos, state, breaker, tool, block_entity)
-            .or_else(|| removal::break_experience(self.world.random.get_mut(), &name))
+        // Lend the actual stream only after item offsets have been drawn.
+        let answer = if self.part_break_experience_listens(state) {
+            let mut loan =
+                sunrise_level::world::loan::RandomLoan::lend_from(&mut self.world.random)
+                    .expect("break experience owns the level random");
+            let answer = self.part_break_experience(
+                pos,
+                state,
+                breaker,
+                tool,
+                block_entity,
+                &mut crate::game::api_values::LiveLevelRandom(&mut loan.random),
+            );
+            loan.settle_into(&mut self.world.random)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "break experience random settlement failed: {:?}",
+                        err.reason
+                    )
+                });
+            answer
+        } else {
+            None
+        };
+        let Some(amount) =
+            answer.or_else(|| removal::break_experience(self.world.random.get_mut(), &name))
         else {
             return 0;
         };
@@ -1195,11 +1227,7 @@ impl GameLevel<'_> {
             });
             let (block_entity_ref, breaker_entity) =
                 self.drop_event_refs(pos, breaker, block_entity);
-            let block_entity_data = match block_entity {
-                BlockDropEntity::Saved(data) => Some(data),
-                BlockDropEntity::Resident(_, data) if block_entity_ref.is_none() => data,
-                BlockDropEntity::None | BlockDropEntity::Resident(..) => None,
-            };
+            let block_entity_data = block_entity.lent_data(block_entity_ref.is_some());
             let project_tool = |metadata| {
                 tool.and_then(|stack| crate::game::api_values::project_stack(stack, metadata).ok())
             };

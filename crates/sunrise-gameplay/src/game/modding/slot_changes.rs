@@ -1337,6 +1337,7 @@ mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
             mod_type: Some(layout),
             craft: None,

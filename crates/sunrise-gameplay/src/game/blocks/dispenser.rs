@@ -1477,16 +1477,16 @@ impl crate::game::ServerGame<'_> {
         }
         let id = self.take_entity_id();
         let entity_id = EntityId::new(id).expect("take_entity_id mints non-zero ids");
-        let uuid = self.mob_uuid(lp, id);
+        let own = sunrise_sim::save::Constructed::fresh();
         let (kind, yaw) = (boat.entity_type(), boat.yaw);
-        let mut base = EntityBase::new(entity_id, boat.kind(), uuid, at, DEFAULT_MAX_AIR);
+        let mut base = EntityBase::new(entity_id, boat.kind(), own.uuid, at, DEFAULT_MAX_AIR);
         base.yaw = yaw;
         lp.common
             .lv
             .world
             .modified
             .insert((front.0 >> 4, front.2 >> 4));
-        let key = self.admit_new_boat(lp, base, ColdBase::new(), boat);
+        let key = self.admit_new_boat(lp, base, ColdBase::with_random(own.random), boat);
         // BoatDispenseItemBehavior: createDefaultStackConfig with no user,
         // then setYRot(direction.toYRot()).
         self.apply_item_stack_config(lp, super::commands::Target::Boat(id), &kind, &stack, false);

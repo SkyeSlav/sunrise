@@ -1,3 +1,4 @@
+use super::super::advancements_common::MatchedCriteria;
 use super::super::maps::MapData;
 use super::*;
 use indexmap::{IndexMap, IndexSet};
@@ -745,6 +746,10 @@ pub enum After {
         Vec<super::super::spill_common::Spawn>,
         Vec<([f64; 3], u32, i32)>,
     ),
+    /// A block transform's criterion, drops and tool wear, queued ahead of its block write.
+    BlockTransformUse(Box<BlockTransformUse>),
+    /// A block transform's particles, sound, statistic and game event, queued after its block write.
+    BlockTransform(Box<BlockTransformEffects>),
     /// Save, remesh and resend a changed biome column.
     Biome((i32, i32)),
     /// Deferred interaction effects, replayed in the same root-commit order.
@@ -879,6 +884,8 @@ impl After {
             | Self::BlockGameEvent(..)
             | Self::DestroyBlockGameEvent { .. }
             | Self::BlockDropSpawns(..)
+            | Self::BlockTransformUse(_)
+            | Self::BlockTransform(_)
             | Self::Biome(_)
             | Self::Drop(..)
             | Self::GrindstoneEvent(_)
@@ -917,6 +924,33 @@ impl After {
             | Self::RecipeBookSettings(..) => Scope::Global,
         }
     }
+}
+
+/// What `BlockTransformer.transformBlock` does before `setBlock`.
+pub struct BlockTransformUse {
+    pub player: Option<PlayerRef>,
+    pub hand: mod_api::Hand,
+    /// The `item_used_on_block` criteria met while the old block still stood.
+    pub criteria: Option<MatchedCriteria>,
+    pub drops: Vec<super::super::spill_common::Spawn>,
+    pub durability_trigger: Option<(ItemStack, i32)>,
+    pub broke_tool: Option<(ItemStack, ItemStack)>,
+    pub consumed_last: Option<ItemStack>,
+}
+
+/// What `BlockTransformer.transformBlock` and `ItemStack.useOn` do after `setBlock`.
+pub struct BlockTransformEffects {
+    pub player: Option<PlayerRef>,
+    pub hand: mod_api::Hand,
+    pub stack: ItemStack,
+    pub pos: [i32; 3],
+    pub old: BlockStateId,
+    pub new: BlockStateId,
+    pub sound: String,
+    pub particle: String,
+    pub copper_chest: bool,
+    pub exclude_predicted_guest: Option<u32>,
+    pub fallback_actor: Option<sunrise_sim::mobs::Who>,
 }
 
 /// Effects shared by transactional interaction contexts.

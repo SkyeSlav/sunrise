@@ -372,18 +372,16 @@ fn recipe_book_categories_accept_mod_declarations() {
             _host: crate::HostSide,
             event: &mut RecipeBookCategoriesEvent<'_>,
         ) {
-            event.categories.push(RecipeBookCategory {
-                id: "mymod:crushing".into(),
-                recipe_type: "mymod:crusher".into(),
-                icon: "minecraft:stone".into(),
-                secondary_icon: None,
-                target_menu: "mymod:crusher".into(),
-                book: crate::item::recipe_book::RecipeBookTypeKey {
+            event.categories.push(RecipeBookCategory::new(
+                "mymod:crushing",
+                "mymod:crusher",
+                crate::ItemStack::of(crate::__private::parts_installation::item_key(0)),
+                "mymod:crusher",
+                crate::item::recipe_book::RecipeBookTypeKey {
                     id: "mymod:crusher".into(),
                 },
-                search_group: "mymod:search".into(),
-                displays: Vec::new(),
-            });
+                "mymod:search",
+            ));
         }
     }
     let mut declarations = Vec::new();
@@ -395,7 +393,10 @@ fn recipe_book_categories_accept_mod_declarations() {
     assert_eq!(declarations.len(), 1);
     assert_eq!(declarations[0].id, "mymod:crushing");
     assert_eq!(declarations[0].recipe_type, "mymod:crusher");
-    assert_eq!(declarations[0].icon, "minecraft:stone");
+    assert_eq!(
+        declarations[0].icon.item(),
+        crate::__private::parts_installation::item_key(0)
+    );
 }
 
 #[test]
@@ -1296,6 +1297,7 @@ fn player_rules_take_their_hosts(
     config: PlayerRespawnConfig,
 ) {
     let _: Option<bool> = player.may_use_item_at(read, [0, 64, 0], BlockFace::Up, stack);
+    let _: Option<bool> = player.may_interact(read, [0, 64, 0]);
     let _: Option<bool> = player.can_harm(read, other);
     let _: Option<Option<PlayerRespawnConfig>> = player.respawn_config(read);
     let _: Option<bool> = player.text_filtering(read);

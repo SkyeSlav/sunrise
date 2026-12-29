@@ -240,7 +240,7 @@ fn apply_body_rows(
     if let Some(kept) = rows.effects
         && let Some(mob) = mob_mut(level, id, false)
     {
-        mob.restore_effects_snapshot(kept.active);
+        mob.restore_effects_snapshot(kept.active, kept.revision);
         mob.extra.effect_chains = kept.chains;
         mob.extra.ambient_effects = kept.ambient;
         mob.extra.hidden_effects = kept.hidden;
@@ -1544,6 +1544,7 @@ impl crate::game::ServerGame<'_> {
                 .entry(id)
                 .or_insert_with(|| KeptMobEffects {
                     active: mob.extra.effects.clone(),
+                    revision: mob.effects_revision(),
                     chains: mob.extra.effect_chains.clone(),
                     ambient: mob.extra.ambient_effects.clone(),
                     hidden: mob.extra.hidden_effects.clone(),
@@ -2914,6 +2915,21 @@ impl crate::game::ServerGame<'_> {
         };
         for (holder, kept) in journal.attachments.drain() {
             match holder {
+                Holder::Menu { window, opening } => {
+                    if let Some(map) = self
+                        .server
+                        .lan
+                        .as_mut()
+                        .and_then(|host| host.hub.guests.menu_attachments_mut(window, opening))
+                    {
+                        map.replace_contents(kept.contents);
+                        if map.has_pending_sync() {
+                            level.world.attachment_syncs.insert(holder);
+                        } else {
+                            level.world.attachment_syncs.remove(&holder);
+                        }
+                    }
+                }
                 Holder::Entity(id) => {
                     if let Some(map) = self.common.entity_attachments.get_mut(&id) {
                         map.replace_contents(kept.contents);
@@ -3242,6 +3258,8 @@ impl crate::game::ServerGame<'_> {
             } => {
                 self.post_destroy_block_game_event(lp, pos, state, breaker);
             }
+            After::BlockTransformUse(used) => self.commit_block_transform_use(lp, *used),
+            After::BlockTransform(effects) => self.commit_block_transform_effects(lp, *effects),
             After::BlockDropSpawns(items, orbs) => self.publish_block_spawns(lp, items, orbs),
             After::Changed(pos) => self.container_changed(lp, pos),
             After::ChangedWithoutHook(pos) => self.container_changed_without_hook(lp, pos),

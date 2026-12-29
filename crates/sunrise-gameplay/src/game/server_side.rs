@@ -464,6 +464,8 @@ pub mod native_living_flags;
 pub mod native_living_position;
 #[path = "modding/native_living_refs.rs"]
 pub mod native_living_refs;
+#[path = "modding/native_living_shield.rs"]
+pub(in crate::game) mod native_living_shield;
 #[path = "modding/native_living_writes.rs"]
 pub(in crate::game) mod native_living_writes;
 #[path = "modding/native_menu_places.rs"]
@@ -1326,6 +1328,8 @@ pub struct ServerState {
     pub(in crate::game) detached_generators: native_detached_generation::DetachedGenerators,
     /// Scheduled end of the server tick (`MinecraftServer.haveTime`).
     pub server_tick_deadline: Option<Instant>,
+    /// Cached chunk-send host config for `block_entity_update_tag`.
+    pub(in crate::game) mod_send_config: Option<api_values_server::SendConfigCache>,
     /// The block a guest is acting on (game/network/lan_actions/interaction.rs).
     pub forced_hit: Option<Hit>,
     /// The part of a right click a guest's packet asks for (game/network/lan_actions/interaction.rs).
@@ -1867,6 +1871,7 @@ impl ServerState {
             saved_chunk_readers,
             detached_generators,
             server_tick_deadline: None,
+            mod_send_config: None,
             forced_hit: None,
             guest_use: None,
             use_failed: false,

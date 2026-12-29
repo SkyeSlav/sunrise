@@ -1269,6 +1269,12 @@ impl LevelAccess for GameLevel<'_> {
         Some(&self.biomes.get(biome).name)
     }
     #[inline]
+    fn generator_biome_settings(
+        &self,
+    ) -> Option<&sunrise_world::worldgen::live::GeneratorBiomeSettings> {
+        Some(&self.world.generator.as_ref()?.biome_settings)
+    }
+    #[inline]
     fn world_seed(&self) -> i64 {
         self.seed
     }

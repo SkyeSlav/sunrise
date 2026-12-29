@@ -34,8 +34,8 @@ use sunrise_gameplay_common::hoppers::HopperState;
 use sunrise_level::spans::time as span;
 use sunrise_level::world::World;
 use sunrise_level::{block_entity_ticks::BlockEntityLevelTicks, chunk_streamer::ChunkStreamer};
+use sunrise_sim::minecart_types::behavior_spec;
 use sunrise_sim::store::{
-    classes_generated::kind_spec,
     entity_store::EntityStore,
     family::Family,
     key::EntityKey,
@@ -272,7 +272,7 @@ impl LevelRecord {
     ) -> bool {
         let lv = &self.common;
         lv.store.iter_live_bases().any(|(key, base)| {
-            kind_spec(base.kind)
+            behavior_spec(base.kind)
                 .is_some_and(|spec| matches!(spec.family, Family::Mob | Family::Dragon))
                 && lv.store.bounds(key).is_some_and(&mut obstructs)
         }) || lv
@@ -2843,7 +2843,7 @@ impl crate::game::ServerGame<'_> {
             .session
             .root()
             .map_err(|_| "the world is closed")?;
-        let (streaming, save, locator, generator_type) = super::world_loading::make_streaming(
+        let (streaming, save, locator, active_generator) = super::world_loading::make_streaming(
             &self.common.res,
             self.shared_items(),
             &self.common.pack,
@@ -2883,7 +2883,7 @@ impl crate::game::ServerGame<'_> {
                 world.weather.thunder_level.1 = 1.0;
             }
         }
-        world.generator_type = Some(generator_type);
+        world.generator = Some(active_generator);
         world.fast_lava = self.common.dimension_type_of(dim).fast_lava;
         world.infiniburn = Some(self.resolve_level_infiniburn(self.common.dimension_type_of(dim)));
         world.golem_heads = Some(self.resolve_golem_heads());
@@ -3794,6 +3794,13 @@ impl crate::game::ServerGame<'_> {
         }
         if result.is_ok() {
             self.update_parked_light(lp, &order);
+            // IntegratedServer.tickPaused only ticks the connections. A frozen
+            // world still runs tickChildren, including the chunk sender.
+            if running.is_some() {
+                result = sunrise_level::spans::time("lan_send_chunks", || {
+                    self.send_lan_chunk_batches(lp, &dimensions)
+                });
+            }
         }
         self.server.levels.0.tick_order = order;
         self.server.levels.0.tick_dimensions = dimensions;

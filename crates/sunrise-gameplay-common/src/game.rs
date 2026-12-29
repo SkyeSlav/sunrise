@@ -3485,6 +3485,43 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         self.block_transform_with_random(lp, stack, hit, sneaking, &mut random)
     }
 
+    /// The `minecraft:block_transformer` id carried by `stack.item`, if any.
+    fn item_block_transformer(&self, stack: &ItemStack) -> Option<String> {
+        self.items().get(&stack.item)?.block_transformer.clone()
+    }
+
+    /// Evaluates `f` against the active side's `minecraft:block_transformer` table (falling back to resources).
+    fn with_block_transformers<R>(
+        &self,
+        f: impl FnOnce(&sunrise_sim::block_transform::Transformers) -> R,
+    ) -> R {
+        match self.side_transformers() {
+            Some(transformers) => f(transformers),
+            None => {
+                let fallback = self.res.transformers();
+                f(&fallback)
+            }
+        }
+    }
+
+    /// Whether `id` is registered in the active side's `minecraft:block_transformer` table.
+    fn block_transformer_registered(&self, id: &str) -> bool {
+        self.with_block_transformers(|transformers| transformers.is_registered(id))
+    }
+
+    /// Whether `offhand` suppresses a `hand` block transformation (`BlockTransformer.playerHasBlockingItemUseIntent`: main hand only, not sneaking).
+    fn block_transform_blocking(
+        &self,
+        lp: &crate::game::Turn<Self::TurnSide>,
+        hand: Hand,
+        offhand: Option<&ItemStack>,
+        sneaking: bool,
+    ) -> bool {
+        hand == Hand::Main
+            && !sneaking
+            && offhand.is_some_and(|s| self.blocks_attacks(lp, s).is_some())
+    }
+
     /// Like [`Self::block_transform`], drawing from `random` so authoritative
     /// actions advance the level's own `LevelRandom`.
     fn block_transform_with_random(
@@ -3502,13 +3539,9 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         String,
         TransformKind,
     )> {
-        let blocking = lp
-            .common
-            .pl
-            .offhand
-            .as_ref()
-            .is_some_and(|s| self.blocks_attacks(lp, s).is_some())
-            && !sneaking;
+        let transformer = self.item_block_transformer(stack)?;
+        let blocking =
+            self.block_transform_blocking(lp, self.hand, lp.common.pl.offhand.as_ref(), sneaking);
         self.block_transform_in_with_random(
             lp,
             stack,
@@ -3525,6 +3558,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 blocking,
                 simulated: false,
             },
+            &transformer,
             random,
         )
     }
@@ -3535,6 +3569,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
+        id: &str,
     ) -> Option<(
         BlockStateId,
         String,
@@ -3544,7 +3579,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         TransformKind,
     )> {
         let mut random = context.world.random.get().clone();
-        self.block_transform_in_with_random(lp, stack, hit, context, &mut random)
+        self.block_transform_in_with_random(lp, stack, hit, context, id, &mut random)
     }
 
     fn block_transform_in_with_random(
@@ -3553,6 +3588,7 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         stack: &ItemStack,
         hit: &Hit,
         context: TransformContext<'_>,
+        id: &str,
         random: &mut sunrise_core::random::LevelRandom,
     ) -> Option<(
         BlockStateId,
@@ -3602,10 +3638,6 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 WorldGenerationContext::new(layout.min_y(), layout.height(), self.sea_level)
             }
         }
-        let id = self
-            .items()
-            .get(&stack.item)
-            .and_then(|i| i.block_transformer.clone())?;
         // playerHasBlockingItemUseIntent: a shield in the off hand is raised
         // instead, unless sneaking.
         if blocking {
@@ -3627,71 +3659,65 @@ pub trait GameGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             pos,
             sea_level: lp.common.lv.dim().sea_level(),
         };
-        let fallback;
-        let transformers = match self.side_transformers() {
-            Some(transformers) => transformers,
-            None => {
-                fallback = self.res.transformers();
-                &*fallback
+        self.with_block_transformers(|transformers| {
+            let vanilla = transformers
+                .apply_with_random(self.items(), registry, id, face_name, &around, random)
+                .and_then(|(_, t, state)| Some((registry.resolve(&state).ok()?, t)));
+            let result = |new, t: &sunrise_sim::block_transform::Transform| {
+                (
+                    new,
+                    t.sound.clone(),
+                    t.loot.clone(),
+                    t.damage,
+                    t.particle.clone(),
+                    TransformKind {
+                        transform_type: t.transform_type.clone(),
+                        drop_strategy: t.drop_strategy.clone(),
+                        update_from_neighbors: t.update_from_neighbors,
+                        consume_on_use: t.consume_on_use,
+                    },
+                )
+            };
+            if mod_api::__private::mods().is_empty() {
+                let (new, t) = vanilla?;
+                return Some(result(new, t));
             }
-        };
-        let vanilla = transformers
-            .apply_with_random(self.items(), registry, &id, face_name, &around, random)
-            .and_then(|(_, t, state)| Some((registry.resolve(&state).ok()?, t)));
-        let result = |new, t: &sunrise_sim::block_transform::Transform| {
-            (
-                new,
-                t.sound.clone(),
-                t.loot.clone(),
-                t.damage,
-                t.particle.clone(),
-                TransformKind {
-                    transform_type: t.transform_type.clone(),
-                    drop_strategy: t.drop_strategy.clone(),
-                    update_from_neighbors: t.update_from_neighbors,
-                    consume_on_use: t.consume_on_use,
-                },
-            )
-        };
-        if mod_api::__private::mods().is_empty() {
-            let (new, t) = vanilla?;
-            return Some(result(new, t));
-        }
-        use mod_api::ToolAbility::*;
-        let actions: &[_] = match id.as_str() {
-            "minecraft:axe" => &[AxeStrip, AxeScrape, AxeWaxOff],
-            "minecraft:shovel" => &[ShovelFlatten],
-            "minecraft:hoe" => &[HoeTill],
-            _ => return vanilla.map(|(new, t)| result(new, t)),
-        };
-        for &ability in actions {
-            let mut state = vanilla
-                .as_ref()
-                .and_then(|(state, t)| vanilla_tool_state(&id, &t.particle, ability, *state));
-            let matches_vanilla = state.is_some();
-            let mut cancel = false;
-            let tool = mod_api::ToolUse::from(mod_api::__private::built::ToolUse {
-                player,
-                hand,
-                pos,
-                face,
-                click: hit.point,
-                ability,
-                simulated,
-            });
-            self.mod_tool_modification(lp, stack, block, &tool, &mut state, &mut cancel);
-            if cancel {
-                return None;
-            }
-            if let Some(new) = state {
-                if matches_vanilla {
-                    let (_, t) = vanilla?;
-                    return Some(result(new, t));
+            use mod_api::ToolAbility::*;
+            let actions: &[_] = match id {
+                "minecraft:axe" => &[AxeStrip, AxeScrape, AxeWaxOff],
+                "minecraft:shovel" => &[ShovelFlatten],
+                "minecraft:hoe" => &[HoeTill],
+                _ => return vanilla.map(|(new, t)| result(new, t)),
+            };
+            for &ability in actions {
+                let mut state = vanilla
+                    .as_ref()
+                    .and_then(|(state, t)| vanilla_tool_state(id, &t.particle, ability, *state));
+                let matches_vanilla = state.is_some();
+                let mut cancel = false;
+                let tool = mod_api::ToolUse::from(mod_api::__private::built::ToolUse {
+                    player,
+                    hand,
+                    pos,
+                    face,
+                    click: hit.point,
+                    ability,
+                    simulated,
+                });
+                self.mod_tool_modification(lp, stack, block, &tool, &mut state, &mut cancel);
+                if cancel {
+                    return None;
                 }
-                return Some(waxing_common::tool_ability_result(new, ability));
+                if let Some(new) = state {
+                    if matches_vanilla {
+                        let (_, t) = vanilla?;
+                        return Some(result(new, t));
+                    }
+                    return Some(waxing_common::tool_ability_result(new, ability));
+                }
             }
-        }
-        None
+            None
+        })
     }
     fn set_state_named(
         &mut self,

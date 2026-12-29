@@ -517,7 +517,7 @@ impl crate::game::ServerGame<'_> {
                 })
                 .clone(),
         );
-        self.lan_update_tag_sources(&mut encoder);
+        self.lan_update_tag_sources(lp, &mut encoder);
         let lan = super::lan_configuration_tasks::start(sync.clone(), net)?;
         #[cfg(feature = "net-trace")]
         lan.shared.set_capture_tick(self.level_data.game_time);
@@ -2215,22 +2215,6 @@ impl crate::game::ServerGame<'_> {
                 HostEvent::Flight { conn, flying } => {
                     self.lan_flight_toggled(lp, conn, flying);
                 }
-                HostEvent::Sneak { conn, sneaking } => {
-                    if !mod_api::__private::listened(mod_api::HookId::PlayerToggleSneak) {
-                        continue;
-                    }
-                    if let Some(g) = self
-                        .server
-                        .lan
-                        .as_ref()
-                        .and_then(|host| host.hub.guest(conn))
-                    {
-                        let (uuid, name) = (g.uuid, g.name.clone());
-                        self.as_player(lp, conn, |game, lp| {
-                            game.native_player_toggle_sneak(lp, uuid, &name, sneaking);
-                        });
-                    }
-                }
                 HostEvent::Kicked {
                     conn,
                     player,
@@ -2256,20 +2240,51 @@ impl crate::game::ServerGame<'_> {
                     }
                 }
                 HostEvent::PlayerMove(conn) => self.lan_player_move(lp, conn),
-                HostEvent::Input { conn, flags } => {
-                    if !mod_api::__private::listened(mod_api::HookId::PlayerInput) {
+                HostEvent::Input {
+                    conn,
+                    flags,
+                    loaded,
+                } => {
+                    let Some(key) = self.server.lan.as_mut().and_then(|host| {
+                        host.hub.update_guest(conn, |g| {
+                            g.input = flags;
+                            g.player
+                        })
+                    }) else {
+                        continue;
+                    };
+                    if !loaded {
                         continue;
                     }
-                    if let Some(g) = self
-                        .server
-                        .lan
-                        .as_ref()
-                        .and_then(|host| host.hub.guest(conn))
+                    let mut players =
+                        ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+                    let Some(mut body) = players.body_parts(key) else {
+                        continue;
+                    };
+                    let sneaking = flags & 32 != 0;
+                    let changed = body.presence.sneaking != sneaking;
+                    body.set_sneaking(sneaking);
+                    let input = mod_api::__private::listened(mod_api::HookId::PlayerInput);
+                    let toggle =
+                        changed && mod_api::__private::listened(mod_api::HookId::PlayerToggleSneak);
+                    if (input || toggle)
+                        && let Some(g) = self
+                            .server
+                            .lan
+                            .as_ref()
+                            .and_then(|host| host.hub.guest(conn))
                     {
                         let (uuid, name) = (g.uuid, g.name.clone());
-                        self.as_player(lp, conn, |game, lp| {
-                            game.native_player_input(lp, uuid, &name, flags);
-                        });
+                        if input {
+                            self.as_player(lp, conn, |game, lp| {
+                                game.native_player_input(lp, uuid, &name, i32::from(flags));
+                            });
+                        }
+                        if toggle {
+                            self.as_player(lp, conn, |game, lp| {
+                                game.native_player_toggle_sneak(lp, uuid, &name, sneaking);
+                            });
+                        }
                     }
                 }
                 HostEvent::ClientInformation(conn, old, new) => {
@@ -2349,9 +2364,68 @@ impl crate::game::ServerGame<'_> {
         self.server.lan.take()
     }
 
+    /// Send queued chunk batches after the level and connection passes. A level with none to
+    /// send may have closed during the tick; one that has some and cannot be entered is an error.
+    pub(in crate::game) fn send_lan_chunk_batches(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        dimensions: &[super::Dim],
+    ) -> Result<()> {
+        if self
+            .server
+            .lan
+            .as_ref()
+            .is_none_or(|host| host.hub.guests.is_empty())
+        {
+            return Ok(());
+        }
+        for &dim in dimensions {
+            if !self.prepare_lan_chunk_batches(dim) {
+                continue;
+            }
+            let id = LevelId::loaded(lp, self, dim)
+                .ok_or_else(|| format!("{}: chunk batches: the level is not open", dim.id()))?;
+            self.run_in_level(lp, id, |game, lp| {
+                if game.send_lan_chunk_batches_here(lp) {
+                    game.run_chunk_watches(lp);
+                    game.flush_attachment_sync(lp);
+                }
+            })
+            .map_err(|why| format!("{}: chunk batches: {why}", dim.id()))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_lan_chunk_batches(&mut self, dim: super::Dim) -> bool {
+        self.server
+            .lan
+            .as_mut()
+            .is_some_and(|host| host.hub.prepare_chunk_batches(dim.id()))
+    }
+
+    fn send_lan_chunk_batches_here(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+    ) -> bool {
+        let Some(host) = self.server.lan.as_mut() else {
+            return false;
+        };
+        let tickets = lp.lv.chunk_ticking.tickets.levels();
+        let mut players =
+            ServerPlayers::new(&mut self.server.players, &mut lp.common.pl, &mut lp.pl);
+        host.hub.send_prepared_chunk_batches(
+            lp.lv.hub_level(),
+            &lp.common.lv.world,
+            Some(&lp.lv.streaming),
+            Some(&tickets),
+            &mut players,
+        )
+    }
+
     /// `MinecraftServer.processQueuedPackets` once per server tick before any level: poll, each connection's packets in its own level, then handshakes and configuration; joins land in the turn's level.
     pub fn tick_lan_ingress(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
         let _rng = crate::rng_count::guard_consumer(crate::rng_count::Consumer::LanPackets);
+        self.sync_encoder_send_level(lp);
         let Some(mut host) = self.server.lan.take() else {
             return;
         };
@@ -2564,6 +2638,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
     ) -> Option<usize> {
+        self.sync_encoder_send_level(lp);
         if let Some(host) = self.server.lan.as_mut() {
             let level = lp.lv.hub_level();
             host.hub.broadcast_changes(level, &mut lp.common.lv.world);
@@ -2960,6 +3035,7 @@ impl crate::game::ServerGame<'_> {
                 .as_ref()
                 .is_some_and(|host| !host.hub.guests.is_empty());
             self.fill_move_solids(lp, &mut solids, guests);
+            self.sync_encoder_send_level(lp);
             // Every phase of the hub pass consumes `living_flags_dirty`, so the byte it marks is copied last.
             self.lan_living_flags();
             let rest = lp.common.lv.store.level_at_rest();
@@ -3122,6 +3198,9 @@ impl crate::game::ServerGame<'_> {
             .is_some_and(|host| !host.hub.native_menu_events.is_empty())
         {
             self.run_native_menu_events(lp);
+        }
+        if !paused && !defer_connections && self.prepare_lan_chunk_batches(lp.common.lv.dim()) {
+            self.send_lan_chunk_batches_here(lp);
         }
         self.run_chunk_watches(lp);
         self.flush_passages();
@@ -3565,6 +3644,7 @@ impl crate::game::ServerGame<'_> {
                 }};
             }
             let joining = {
+                game.sync_encoder_send_level(lp);
                 let ctx = join_ctx!();
                 let mut players =
                     ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);
@@ -3576,6 +3656,7 @@ impl crate::game::ServerGame<'_> {
             };
             if joining {
                 game.send_player_command_tree(lp, conn);
+                game.sync_encoder_send_level(lp);
                 let ctx = join_ctx!();
                 let mut players =
                     ServerPlayers::new(&mut game.server.players, &mut lp.common.pl, &mut lp.pl);

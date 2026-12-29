@@ -1575,7 +1575,12 @@ borrow = "shared"
 kind = "common"
 owner = "::sunrise_gameplay_common::game::CommonGame"
 
-[host.server."ConfigServerHost::tick_rate_is_frozen"]
+[host.client."ConfigHost::tick_rate_is_frozen"]
+borrow = "shared"
+kind = "common"
+owner = "::sunrise_gameplay_common::game::CommonGame"
+
+[host.server."ConfigHost::tick_rate_is_frozen"]
 borrow = "shared"
 kind = "common"
 owner = "::sunrise_gameplay_common::game::CommonGame"
@@ -3941,7 +3946,9 @@ server = [
     "LevelBlockUpdatesBackendMut::level_set_break_progress",
     "LevelBlockUpdatesBackendMut::level_update_neighbors",
     "LevelBlocksBackend::level_block_transform",
+    "LevelBlocksBackend::level_block_transform_preview_with",
     "LevelBlocksBackendMut::level_block_drops",
+    "LevelBlocksBackendMut::level_block_transform_with",
     "LevelBlocksBackendMut::level_bone_meal",
     "LevelBlocksBackendMut::level_brush_block",
     "LevelBlocksBackendMut::level_destroy_block",
@@ -4107,6 +4114,7 @@ server = [
     "LivingBackend::living_last_hurt_mob",
     "LivingBackend::living_owner",
     "LivingBackend::living_player",
+    "LivingBackend::living_resolve_blocked_damage",
     "LivingBackend::living_weapon_item",
     "LivingBackendMut::living_add_attribute_modifier",
     "LivingBackendMut::living_add_effect",
@@ -4117,6 +4125,7 @@ server = [
     "LivingBackendMut::living_heal",
     "LivingBackendMut::living_hurt_and_break",
     "LivingBackendMut::living_hurt_armor",
+    "LivingBackendMut::living_hurt_blocking_item",
     "LivingBackendMut::living_knockback",
     "LivingBackendMut::living_random_teleport",
     "LivingBackendMut::living_release_using_item",
@@ -4205,6 +4214,7 @@ server = [
     "MobsBackend::mob_can_float",
     "MobsBackend::mob_can_open_doors",
     "MobsBackend::mob_can_pass_doors",
+    "MobsBackend::mob_can_path_to",
     "MobsBackend::mob_can_pick_up_loot",
     "MobsBackend::mob_goals",
     "MobsBackend::mob_has_restriction",
@@ -4286,6 +4296,7 @@ server = [
     "PlayerInteractionBackend::player_attack_strength_ticker",
     "PlayerInteractionBackend::player_can_harm",
     "PlayerInteractionBackend::player_current_item_attack_strength_delay",
+    "PlayerInteractionBackend::player_may_interact",
     "PlayerInteractionBackendMut::player_ack_block_changes",
     "PlayerInteractionBackendMut::player_attack",
     "PlayerInteractionBackendMut::player_break_canceled",
