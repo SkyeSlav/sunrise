@@ -1333,6 +1333,9 @@ pub struct ClientState {
     pub(in crate::game) native_leave: Option<native_disconnect::LeaveRequest>,
     /// Client mods' open UDP sockets, closed on disconnect (modding/native_udp_socket.rs).
     pub(in crate::game) native_udp_sockets: mod_api::UdpSocketRegistry,
+    /// Mod ids whose UDP open was refused because the player has not decided yet.
+    pub(in crate::game) udp_socket_permission_notices:
+        std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The running agent action from the control socket (game/runtime/agent/mod.rs).
     pub agent: agent::Agent,
     /// Connected to a server: the world comes from the network (game/network/remote/mod.rs).
@@ -2260,6 +2263,7 @@ impl ClientState {
             packet_holds: Default::default(),
             native_leave: None,
             native_udp_sockets: mod_api::UdpSocketRegistry::new(),
+            udp_socket_permission_notices: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             agent: agent::Agent::default(),
             remote: None,
             constructing_size_kind: None,

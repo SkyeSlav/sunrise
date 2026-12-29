@@ -116,26 +116,17 @@ pub trait NetworkClientHost {
     /// The reason is local to the client, not encoded into a packet.
     fn disconnect(&mut self, reason: Option<Text>) -> Result<(), DisconnectError>;
     /// Side: client.
-    /// Opens one UDP datagram socket on an ephemeral local port for the calling mod. The mod
-    /// sends with [`UdpSocketRef::send_to`] and collects waiting datagrams with
-    /// [`UdpSocketRef::poll`]; one datagram per send, no stream framing and no payload
-    /// inspection. Opening is scoped to the calling native mod, which must be identified;
-    /// a per-mod `udp_socket` manifest declaration is the intended gate, but no declaration
-    /// mechanism is reachable from the client host yet, so that check is an open question
-    /// and [`UdpRefusal::NotDeclared`] is reserved for it. One owner holds at most [`MAX_UDP_SOCKETS_PER_MOD`]
-    /// open sockets, a send is refused past [`MAX_UDP_DATAGRAM`] bytes, and each poll returns
-    /// at most [`MAX_UDP_POLL`] datagrams. Sockets close on disconnect, on mod unload, or when
-    /// the returned handle is closed or dropped.
-    ///
-    /// Destination policy is an open question for maintainers: this API allows arbitrary
-    /// outbound destinations for an identified mod, rather than restricting sends to the
-    /// current server host. It is built without a destination restriction.
-    ///
-    /// Refuses with [`UdpRefusal::OnServer`] on a server, [`UdpRefusal::Unavailable`] outside
-    /// client setup or later, [`UdpRefusal::NotDeclared`] without the mod's own declaration,
-    /// [`UdpRefusal::Unidentified`] when the caller is not an identified native mod,
-    /// [`UdpRefusal::TooMany`] at the per-owner cap, or [`UdpRefusal::BindFailed`] when the
-    /// local port cannot be bound.
+    /// Opens one UDP datagram socket on an ephemeral local port for the calling native mod.
+    /// The mod's own `[native] udp_socket = true` declaration is required; another mod's declaration does not count.
+    /// The player must also allow that mod; no declaration or no yes refuses with [`UdpRefusal::NotDeclared`] or [`UdpRefusal::NotAllowed`].
+    /// Destinations are arbitrary: [`UdpSocketRef::send_to`] is not limited to the current server host.
+    /// Available on [`ClientHost`](crate::ClientHost) hooks after client setup; [`ClientSetupContext`](crate::ClientSetupContext) does not include this method.
+    /// A vanilla build without `sunrise-extras` has no socket implementation and refuses [`UdpRefusal::Unavailable`].
+    /// One owner holds at most [`MAX_UDP_SOCKETS_PER_MOD`] open sockets, the client holds at most [`MAX_UDP_SOCKETS_TOTAL`], and sends share [`MAX_UDP_SENDS_PER_SECOND`].
+    /// A send larger than [`MAX_UDP_DATAGRAM`] is refused; [`UdpSocketRef::poll`] returns at most [`MAX_UDP_POLL`] datagrams as `Result`.
+    /// Sockets close on disconnect or leaving, on explicit [`UdpSocketRef::close`], and when the handle is dropped.
+    /// Native libraries are not unloaded, so unload is not a close path.
+    /// Refuses [`UdpRefusal::OnServer`] on a server, [`UdpRefusal::Unidentified`] when the caller is not an identified native mod, [`UdpRefusal::TooMany`] at a cap, [`UdpRefusal::Unavailable`] while leaving, or [`UdpRefusal::BindFailed`] when the local port cannot be bound.
     ///
     /// ```
     /// use mod_api::{ClientHost, UdpRefusal, UdpSocketRef};
@@ -147,8 +138,10 @@ pub trait NetworkClientHost {
     /// // Then, on any later tick: send one datagram and collect what arrived.
     /// fn exchange(socket: &UdpSocketRef, host: &str, port: u16, payload: &[u8]) {
     ///     let _ = socket.send_to(host, port, payload);
-    ///     for datagram in socket.poll() {
-    ///         let _ = (datagram.source, datagram.payload);
+    ///     if let Ok(datagrams) = socket.poll() {
+    ///         for datagram in datagrams {
+    ///             let _ = (datagram.source, datagram.payload, datagram.truncated);
+    ///         }
     ///     }
     /// }
     /// ```
