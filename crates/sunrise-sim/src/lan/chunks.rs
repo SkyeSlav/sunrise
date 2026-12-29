@@ -2145,9 +2145,9 @@ mod tests {
             ..Default::default()
         };
         let block_entities = FxHashMap::from_iter([
-            (notice, BlockEntity::Sign(sign.clone())),
-            (lantern, BlockEntity::Sign(hanging.clone())),
-            (casing, BlockEntity::Sign(sign.clone())),
+            (notice, BlockEntity::Sign(Box::new(sign.clone()))),
+            (lantern, BlockEntity::Sign(Box::new(hanging.clone()))),
+            (casing, BlockEntity::Sign(Box::new(sign.clone()))),
         ]);
         let infos = encoder
             .encode(LevelShape::OVERWORLD, &chunk, &block_entities)
@@ -2163,7 +2163,7 @@ mod tests {
         sign.front.color = 9;
         sign.back.glowing = true;
         sign.waxed = true;
-        let entity = BlockEntity::Sign(sign);
+        let entity = BlockEntity::Sign(Box::new(sign));
         assert_eq!(encoder.entity_type(1), Some(7));
         assert_eq!(encoder.entity_type(2), Some(8));
         let tag = encoder.update_tag(notice, 1, &entity).unwrap();
@@ -2178,7 +2178,8 @@ mod tests {
         {
             nbt.insert(axis.into(), Tag::Int(value));
         }
-        let (_, loaded) = crate::save::decode_block_entity(&Tag::Compound(nbt)).unwrap();
+        let (_, loaded) =
+            crate::save::decode_block_entity(&Tag::Compound(nbt), &Default::default()).unwrap();
         assert!(
             matches!((&loaded, &entity), (BlockEntity::Sign(a), BlockEntity::Sign(b)) if a == b)
         );
@@ -2712,7 +2713,7 @@ mod tests {
         let mut entities = FxHashMap::default();
         entities.insert(
             (-7 * 16 + 8, 64, 12 * 16 + 1),
-            BlockEntity::Sign(sunrise_level::signs_data::SignData::default()),
+            BlockEntity::Sign(Box::default()),
         );
         let overworld = Layout::of(LevelShape::OVERWORLD);
         let nether = Layout::of(LevelShape::NETHER);
@@ -2813,7 +2814,7 @@ mod tests {
                 Arc::make_mut(&mut chunk.sections[(n % 24) as usize]).light = Light::Full(light);
                 world.block_entities.insert(
                     (x * 16 + 2, 70, z * 16 + 3),
-                    BlockEntity::Sign(sunrise_level::signs_data::SignData::default()),
+                    BlockEntity::Sign(Box::default()),
                 );
                 chunk.set(2, 70, 3, 3);
                 world.chunks.insert((x, z), Arc::new(chunk));
@@ -2983,7 +2984,7 @@ mod tests {
             for k in ["x", "y", "z"] {
                 tag.insert(k.into(), Tag::Int(0));
             }
-            crate::save::decode_block_entity(&Tag::Compound(tag))
+            crate::save::decode_block_entity(&Tag::Compound(tag), &Default::default())
                 .expect("loads")
                 .1
         };

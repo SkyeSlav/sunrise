@@ -179,6 +179,8 @@ pub struct BlockEntities {
     /// State-aware native factory ownership. Shared across level snapshots;
     /// an empty slice means the declarations have not yet been compiled.
     stateful_entities: Arc<[bool]>,
+    /// The stock states whose block makes no block entity, whatever its state.
+    entityless: Arc<[bool]>,
     /// The energy buffers of mod blocks' block entities, by block state id;
     /// built with `states`, like the containers. `None` until the game builds it: the
     /// declared-buffer table is built only by the server's block entity pass.
@@ -542,8 +544,18 @@ impl BlockEntities {
     pub fn mod_fluids(&self, state: u32) -> Option<&Arc<ModFluidTanks>> {
         self.mod_fluids.get(&state)
     }
-    pub fn set_stateful_entities(&mut self, states: Vec<bool>) {
-        self.stateful_entities = states.into();
+    /// Per block state: whether its block's factory reads the state, and whether it is a
+    /// stock block with no factory.
+    pub fn set_entity_states(&mut self, stateful: Vec<bool>, entityless: Vec<bool>) {
+        self.stateful_entities = stateful.into();
+        self.entityless = entityless.into();
+    }
+    /// Whether `state` is known to make no block entity, without asking its block.
+    pub fn entityless(&self, state: u32) -> bool {
+        self.entityless
+            .get(state as usize)
+            .copied()
+            .unwrap_or(false)
     }
     pub fn has_stateful_entity_table(&self) -> bool {
         !self.stateful_entities.is_empty()
@@ -561,7 +573,7 @@ impl BlockEntities {
         self.mod_energy = Some(energy);
     }
     /// Whether the energy buffer table is built (`set_mod_energy`), even an empty one: until
-    /// then (always on a client, and on a server before its first block entity pass),
+    /// then (always on a client, and on a server level that has not opened),
     /// [`Self::mod_energy`] cannot tell a block with no buffer.
     pub fn has_mod_energy_table(&self) -> bool {
         self.mod_energy.is_some()
@@ -2586,7 +2598,7 @@ mod tests {
 
     #[test]
     fn container_candidates_summary_matches_full_scan_across_all_mutations_and_loans() {
-        let sign = || BlockEntity::Sign(crate::signs_data::SignData::default());
+        let sign = || BlockEntity::Sign(Box::default());
         let mod_be = || {
             BlockEntity::Mod(Box::new(crate::chunk::block_entity::ModBlockEntity::new(
                 "test:container".into(),

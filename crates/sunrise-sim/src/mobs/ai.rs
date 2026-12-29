@@ -36,14 +36,12 @@ pub use social::{
     movement_sounds, requires_custom_persistence, set_age_locked_data, sound_volume, swim_sound,
     walk_target_value,
 };
-#[cfg(test)]
-use social::{
-    check_despawn_at, feline_removed_when_far, never_removed_when_far, turtle_ambient_silent,
-};
 pub(super) use social::{
     chicken_sound, cow_sound, farm_sound, inherited_voice_sounds, pig_sound, play_ambient,
     wolf_sound,
 };
+#[cfg(test)]
+use social::{feline_removed_when_far, never_removed_when_far, turtle_ambient_silent};
 #[cfg(test)]
 pub(super) use social::{play_cat_ambient, play_farm_ambient, play_wolf_ambient};
 use std::ops::ControlFlow;
@@ -1149,7 +1147,14 @@ fn tick_until_pause(
         return TickProgress::Complete(false);
     }
     // ServerLevel.tick checks despawning before ticking the entity.
-    if !check_despawn(m, base, synced.read(), w) {
+    if !check_despawn(
+        m,
+        base,
+        synced.read(),
+        w.rides,
+        w.difficulty.effective == 0.0,
+        w.nearest_player,
+    ) {
         synced.mark_removed(RemovalReason::Discarded);
         return TickProgress::Complete(false);
     }
@@ -1721,6 +1726,10 @@ fn ai_and_finish_tick_at(
         if m.species() == Species::Endermite {
             super::hostile::endermite_lifetime(m, synced);
         }
+        // An enderman's own step comes before what every living mob does.
+        if m.species() == Species::Enderman {
+            super::tame::update_persistent_anger(m, base, synced.read(), w);
+        }
         // AbstractHorse.aiStep (it overrides LivingEntity.aiStep, which NoAI doesn't skip) and AbstractHorse.tick: a NoAI horse still swishes its tail before super.aiStep, then heals, grazes and runs its stand counter and animations.
         let horse = super::equine::is_equine(m.species())
             && !super::camel::is_camel(m.species())
@@ -2036,6 +2045,13 @@ fn continue_ai_tail(
                         aquatic::no_ai_step(m, base, synced, w, events);
                     }
                     super::cube::no_ai_tick(m, base, synced.read(), w, events);
+                    // A bee and a zombified piglin only grow angry with AI.
+                    match m.species() {
+                        Species::IronGolem => super::golem::iron_ai_step(m, base, synced.read(), w),
+                        Species::Wolf => super::tame::ai_step(m, base, synced, w, events),
+                        Species::PolarBear => super::polar_bear::ai_step(m, base, synced.read(), w),
+                        _ => {}
+                    }
                     if m.species() == Species::Shulker {
                         super::shulker::shell_tick(m, base, synced, w, events);
                     }
@@ -2534,6 +2550,10 @@ fn ai_step(
     // Blaze.aiStep slows the fall before super.aiStep(), so before travel.
     if m.species() == Species::Blaze {
         super::nether::blaze_ai_step(base);
+    }
+    // Enderman.aiStep: its anger starts over before the goals draw.
+    if m.species() == Species::Enderman {
+        super::enderman::ai_step(m, base, synced.read(), w, events);
     }
     // AbstractHorse.aiStep: the tail swishes now and then (moveTail).
     if super::equine::is_equine(m.species()) {
@@ -3331,7 +3351,6 @@ fn species_ai_step(
         return AiStage::DolphinHop;
     }
     match m.species() {
-        Species::Enderman => super::enderman::ai_step(m, base, synced.read(), w, events),
         // Endermite.aiStep: `counter` is the life; an endermite not required to persist is discarded at 2400.
         Species::Endermite => super::hostile::endermite_lifetime(m, synced),
         Species::Wolf => super::tame::ai_step(m, base, synced, w, events),
@@ -4002,6 +4021,9 @@ mod in_wall_tests;
 #[cfg(test)]
 #[path = "ai/tests/inside_walk_tests.rs"]
 mod inside_walk_tests;
+#[cfg(test)]
+#[path = "ai/tests/invulnerable_target_tests.rs"]
+mod invulnerable_target_tests;
 #[cfg(test)]
 #[path = "ai/tests/iron_golem_push_tests.rs"]
 mod iron_golem_push_tests;

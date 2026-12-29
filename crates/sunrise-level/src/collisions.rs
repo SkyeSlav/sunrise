@@ -722,7 +722,11 @@ impl CursorSceneCollisions<'_, '_, '_> {
                         for z in z0.max(lo.z + 1)..=z1.min(hi.z - 1) {
                             for y in y0.max(lo.y + 1)..=y1.min(hi.y - 1) {
                                 for x in x0.max(lo.x + 1)..=x1.min(hi.x - 1) {
-                                    if self.binding.may_collide(chunk.block(x, y, z)) {
+                                    if self.cell_may_collide(
+                                        chunk.block(x, y, z),
+                                        BlockPos::new(x, y, z),
+                                        bounds,
+                                    ) {
                                         return false;
                                     }
                                 }
@@ -746,7 +750,11 @@ impl CursorSceneCollisions<'_, '_, '_> {
                                     }
                                     continue;
                                 }
-                                if self.binding.may_collide(chunk.block(x, y, z)) {
+                                if self.cell_may_collide(
+                                    chunk.block(x, y, z),
+                                    BlockPos::new(x, y, z),
+                                    bounds,
+                                ) {
                                     return false;
                                 }
                             }
@@ -756,6 +764,20 @@ impl CursorSceneCollisions<'_, '_, '_> {
             }
         }
         true
+    }
+
+    /// Whether the scan of `bounds` may keep `state` at `p`, one of its inner cells: false for a
+    /// block with no shape, and for a plain full cube the box does not reach into (the floor a
+    /// body rests on, by the scan's own test); where unsure, true.
+    fn cell_may_collide(&self, state: BlockStateId, p: BlockPos, bounds: Aabb) -> bool {
+        if !self.binding.may_collide(state) {
+            return false;
+        }
+        let full_cube = !self.binding.has_context_rule(state)
+            && !self.binding.reaches_out(state)
+            && matches!(self.binding.static_shape(state), Ok(Some(shape)) if shape.is_block());
+        let at = Vec3::from_block(p);
+        !full_cube || bounds.intersects_corners(at, at.add_vector(Vec3::new(1.0, 1.0, 1.0)))
     }
 
     /// Whether every block a section's palette holds has an empty collision shape (air, plants);
@@ -1448,7 +1470,7 @@ mod section_tests {
     use super::*;
 
     impl SceneCollisions<'_, '_> {
-        /// `cells_without_collision` as it was before it skipped sections: every cell of the box, one at a time.
+        /// `cells_without_collision` without skipping sections: every cell of the box, one at a time.
         fn cells_without_collision_by_cell(&self, bounds: Aabb) -> bool {
             let (min, max) = (bounds.min_position(), bounds.max_position());
             if !min.is_finite() || !max.is_finite() {
@@ -1508,7 +1530,11 @@ mod section_tests {
                             }
                             continue;
                         }
-                        if self.binding.may_collide(chunk.block(x, y, z)) {
+                        if self.cursor_scene().cell_may_collide(
+                            chunk.block(x, y, z),
+                            BlockPos::new(x, y, z),
+                            bounds,
+                        ) {
                             return false;
                         }
                     }
@@ -1560,6 +1586,11 @@ mod section_tests {
         assert!(scene.cells_without_collision(torches));
         let over_floor = Aabb::new(Vec3::new(30.4, 5.2, 30.4), Vec3::new(30.6, 5.4, 30.6));
         assert!(scene.cells_without_collision(over_floor));
+        // Resting on the floor: the scan reads the floor's cells and keeps none of them.
+        let resting = Aabb::new(Vec3::new(30.4, 4.0, 30.4), Vec3::new(30.6, 4.2, 30.6));
+        assert!(scene.cells_without_collision(resting));
+        let sunk = Aabb::new(Vec3::new(30.4, 3.9, 30.4), Vec3::new(30.6, 4.1, 30.6));
+        assert!(!scene.cells_without_collision(sunk));
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -1572,7 +1603,11 @@ mod section_tests {
             let size = if i % 2 == 0 { 0.2 } else { 0.6 };
             // Near the floor (y 0..4) and the stepped pyramid (y 4..11) for most, higher for the rest.
             let height = if i % 4 == 0 { 40.0 } else { 14.0 };
-            let at = Vec3::new(next() * 80.0 - 40.0, next() * height, next() * 80.0 - 40.0);
+            let mut at = Vec3::new(next() * 80.0 - 40.0, next() * height, next() * 80.0 - 40.0);
+            // A body at rest stands on a block's edge to the bit.
+            if i % 5 == 0 {
+                at.y = sunrise_core::mth::floor(at.y).into();
+            }
             let bb = Aabb::new(at, Vec3::new(at.x + size, at.y + size, at.z + size));
             let reach = if i % 3 == 0 { 3.0 } else { 0.3 };
             let d = Vec3::new(

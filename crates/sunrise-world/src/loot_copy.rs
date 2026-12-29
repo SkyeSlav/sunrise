@@ -102,7 +102,10 @@ pub fn copy_components<'a>(
 pub fn component_defaults(
     defaults: &crate::item_defaults::ItemDefaults,
 ) -> Result<Arc<std::collections::HashMap<String, Compound>>, String> {
-    defaults
+    if let Some(built) = defaults.compounds.get() {
+        return Ok(built.clone());
+    }
+    let built = defaults
         .entries()
         .iter()
         .map(|(id, value)| {
@@ -115,8 +118,8 @@ pub fn component_defaults(
                     .map_err(|error| error.to_string())?,
             ))
         })
-        .collect::<Result<_, String>>()
-        .map(Arc::new)
+        .collect::<Result<_, String>>()?;
+    Ok(defaults.compounds.get_or_init(|| Arc::new(built)).clone())
 }
 
 impl super::LootData {
@@ -132,13 +135,22 @@ pub fn components_with_patch(prototype: Option<&Compound>, patch: Option<&Tag>) 
         for (id, value) in patch {
             let name = id.to_string_lossy();
             if let Some(base) = name.strip_prefix('!') {
-                components.remove(&base.into());
+                components.remove(&component_key(base));
             } else {
-                components.insert(id.clone(), value.clone());
+                components.insert(component_key(&name), value.clone());
             }
         }
     }
     components
+}
+
+/// `DataComponentPatch.CODEC` reads `damage` and `minecraft:damage` as one component.
+fn component_key(id: &str) -> sunrise_core::java_string::JavaString {
+    if id.contains(':') {
+        id.into()
+    } else {
+        format!("minecraft:{id}").as_str().into()
+    }
 }
 
 /// A stack's effective components: its item's prototype plus the ordered patch, where `None` removes.
@@ -147,10 +159,10 @@ pub fn stack_components(prototype: Option<&Compound>, patch: &[(String, Option<T
     for (id, value) in patch {
         match value {
             Some(value) => {
-                components.insert(id.as_str().into(), value.clone());
+                components.insert(component_key(id), value.clone());
             }
             None => {
-                components.remove(&id.as_str().into());
+                components.remove(&component_key(id));
             }
         }
     }

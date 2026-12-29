@@ -307,6 +307,17 @@ pub struct FakeHost {
     pub transaction_abort_epoch: u64,
     /// Whether this fake is the client's host (`Host::is_client_side`); a server's by default.
     pub client_side: bool,
+    /// Identity of the fake's open screen instance, read through
+    /// `ScreensClientHost::current_screen_instance`; `None` while no fake
+    /// screen is open. Mint and close it with [`FakeHost::open_screen_instance`],
+    /// [`FakeHost::open_overlay_instance`] and [`FakeHost::close_screen_instance`]
+    /// so a mod test sees the game's mint, stable-read, and invalidation
+    /// semantics.
+    pub screen_instance: Option<crate::ScreenInstanceId>,
+    /// Next raw screen instance identity the fake mints.
+    next_screen_instance: u64,
+    /// Identities under the open fake overlays, the topmost last.
+    covered_screen_instances: Vec<Option<crate::ScreenInstanceId>>,
     /// Open world folder returned by [`crate::prelude::ConfigServerHost::world_dir`] (`None` until set; never created on disk).
     pub world_dir: Option<std::path::PathBuf>,
     scratch: scratch::FakeScratch,
@@ -316,6 +327,34 @@ impl FakeHost {
     /// A host with an empty overworld, no players and no mods loaded.
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Open a fake screen, minting a fresh instance identity distinct from
+    /// every earlier opening, and return it. Opening over an open fake
+    /// screen or overlay replaces it, as the game's screen transition does.
+    pub fn open_screen_instance(&mut self) -> crate::ScreenInstanceId {
+        self.covered_screen_instances.clear();
+        self.mint_screen_instance()
+    }
+
+    /// Open a fake overlay over what is open, minting its own identity; closing
+    /// it gives the covered screen its original identity back.
+    pub fn open_overlay_instance(&mut self) -> crate::ScreenInstanceId {
+        self.covered_screen_instances.push(self.screen_instance);
+        self.mint_screen_instance()
+    }
+
+    fn mint_screen_instance(&mut self) -> crate::ScreenInstanceId {
+        self.next_screen_instance = self.next_screen_instance.wrapping_add(1);
+        let instance = crate::ScreenInstanceId::from_raw(self.next_screen_instance);
+        self.screen_instance = Some(instance);
+        instance
+    }
+
+    /// Close the fake screen or topmost overlay, invalidating its identity:
+    /// `current_screen_instance` reads the covered screen's original value, or
+    /// `None` until the next opening, which mints a different value.
+    pub fn close_screen_instance(&mut self) {
+        self.screen_instance = self.covered_screen_instances.pop().flatten();
     }
     /// Freeze the current load's entity-type table after declaring the fake world's entities.
     /// Includes requested mod keys, the player type and every kind in this host's level.
@@ -400,9 +439,18 @@ impl FakeHost {
         items.slots.get(slot)?.as_ref()
     }
     fn max_stack(&self, resource: &crate::ItemResource) -> u32 {
-        match resource.value_id(self, "minecraft:max_stack_size") {
-            Some(Tag::Int(size)) if (1..=99).contains(&size) => size as u32,
-            None => 1,
+        let Some(value) = resource.value_id(self, "minecraft:max_stack_size") else {
+            return 1;
+        };
+        // Vanilla's 99, or the item's default a mod raised past it.
+        let ceiling = crate::prelude::ItemsHost::max_stack_size(self, resource.item())
+            .unwrap_or(0)
+            .max(99);
+        match value {
+            Tag::Int(size) => u32::try_from(size)
+                .ok()
+                .filter(|size| (1..=ceiling).contains(size))
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -757,7 +805,12 @@ impl crate::prelude::ConfigServerHost for FakeHost {
 }
 crate::impl_server_host_areas!(FakeHost, except(config, mod_state, payloads, services));
 impl ClientHost for FakeHost {}
-crate::impl_client_host_areas!(FakeHost);
+impl crate::prelude::ScreensClientHost for FakeHost {
+    fn current_screen_instance(&self) -> Option<crate::ScreenInstanceId> {
+        self.screen_instance
+    }
+}
+crate::impl_client_host_areas!(FakeHost, except(screens));
 
 impl Backend for FakeHost {}
 impl crate::LevelHost for FakeHost {
@@ -1173,12 +1226,32 @@ impl crate::prelude::LevelTickingBackendMut for FakeHost {
     fn with_level_random(&mut self, _: LevelRef, _: crate::RandomDraw<'_>) {}
 }
 impl crate::prelude::ItemsBackendMut for FakeHost {
+    fn container_set_stack_limit(
+        &mut self,
+        at: BlockSide,
+        limit: u32,
+        tx: &TransactionContext,
+    ) -> bool {
+        if !self.journal.matches(Some(tx)) || !(1..=99).contains(&limit) {
+            return false;
+        }
+        let Some(items) = self
+            .level
+            .standing_mut(at.level, at.pos)
+            .and_then(|standing| standing.items.as_mut())
+        else {
+            return false;
+        };
+        items.limit = limit;
+        true
+    }
     fn container_insert(
         &mut self,
         at: BlockSide,
         slot: usize,
         resource: &crate::ItemResource,
         amount: u32,
+        _hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> Result<Option<ItemStack>, crate::StackWriteError> {
         if !self.journal.matches(Some(tx)) {
@@ -1213,6 +1286,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
         at: BlockSide,
         resource: &crate::ItemResource,
         amount: u64,
+        hopper_ticked: Option<i64>,
         tx: &TransactionContext,
     ) -> u64 {
         use crate::prelude::ItemsBackend;
@@ -1235,7 +1309,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
                 }
                 let ask = left.min(u32::MAX as u64) as u32;
                 let rest = self
-                    .container_insert(at, slot, resource, ask, tx)
+                    .container_insert(at, slot, resource, ask, hopper_ticked, tx)
                     .ok()
                     .flatten()
                     .map_or(0, |rest| rest.count());
@@ -1661,3 +1735,7 @@ mod player_authority_tests;
 #[cfg(test)]
 #[path = "testing/host_side_tests.rs"]
 mod host_side_tests;
+
+#[cfg(test)]
+#[path = "testing/screen_instance_tests.rs"]
+mod screen_instance_tests;

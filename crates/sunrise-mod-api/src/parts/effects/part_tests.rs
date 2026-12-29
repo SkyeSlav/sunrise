@@ -105,6 +105,33 @@ fn optional_effect_parts_skip_only_when_the_package_is_absent() {
     }
 }
 
+/// An effect another mod declares in code keeps its optional Parts though no package owns its namespace.
+#[test]
+fn an_optional_effect_part_on_a_declared_effect_is_kept_without_its_package() {
+    crate::load_state::with_test_package_inventory(
+        vec![package("behaviour", Some(DependencyKind::Optional))],
+        || {
+            let mut registrar = PartRegistrar::new("declarer");
+            let effect = registrar
+                .declare_mob_effect(
+                    "owner:comfort",
+                    MobEffectDefinition::new(EffectCategory::Beneficial, 0),
+                )
+                .unwrap();
+            registrar.mod_id = "behaviour";
+            let part = Arc::new(Cadence::<3> {
+                package: "behaviour",
+                trace: Arc::new(Mutex::new(Vec::new())),
+            });
+            registrar
+                .attach_mob_effect_part(&effect, "cadence", part)
+                .unwrap();
+            registrar.skip_absent_effect_parts();
+            assert_eq!(registrar.parts.effects["owner:comfort"].len(), 1);
+        },
+    );
+}
+
 /// An optional provider that is listed when the Parts are installed but whose content layer was
 /// refused (an opened, refused package) is not admitted: the dependent's Part is dropped. A provider
 /// that is admitted and lacks the effect keeps the unknown-effect refusal.

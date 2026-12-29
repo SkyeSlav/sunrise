@@ -289,6 +289,8 @@ pub mod item_snapshot;
 pub mod level_data;
 #[path = "game/runtime/memory_common.rs"]
 pub mod memory_common;
+#[path = "game/modding/native_block_state_providers.rs"]
+pub mod native_block_state_providers;
 #[path = "game/modding/native_chunk_snapshot.rs"]
 pub mod native_chunk_snapshot;
 #[path = "game/modding/native_datapack_values_common.rs"]
@@ -988,6 +990,12 @@ pub struct GameLevel<'w> {
     pub cake_probe: bool,
     pub cake_requested: std::cell::Cell<bool>,
     pub cake_answer: Option<bool>,
+    /// Tick writes queued through a shared `&GameLevel` (`update_shape`) while a transaction is
+    /// open, flushed immediately into the innermost transaction frame when the hook returns.
+    pub pending_tick_writes: std::cell::RefCell<Vec<journal_level_effects::PendingWrite>>,
+    /// Chunks dirtied by an immediate tick cancellation through a shared `&GameLevel`
+    /// (`update_shape`), flushed immediately into `world.modified` when the hook returns.
+    pub dirty_tick_chunks: std::cell::RefCell<Vec<(i32, i32)>>,
     pub api_level: Option<mod_api::LevelRef>,
     pub level_key: transactions::LevelKey,
     pub part_state_index: Option<
@@ -1475,7 +1483,19 @@ pub use condition_reload_state::PreparedWorldReload;
 
 impl WorldTables {
     /// The registries [`WorldTables::pack_tags`] holds.
-    pub const PACK_TAG_REGISTRIES: [&'static str; 2] = ["worldgen/biome", "worldgen/structure"];
+    pub const PACK_TAG_REGISTRIES: [&'static str; 9] = [
+        "worldgen/biome",
+        "worldgen/structure",
+        // The registries whose tags an item predicate names.
+        "attribute",
+        "jukebox_song",
+        // The effects a consumed item takes away.
+        "mob_effect",
+        "potion",
+        "trim_material",
+        "trim_pattern",
+        "villager_type",
+    ];
 
     /// The level's tag generation (vanilla's `RegistryAccess` tags as `DamageSources` and `MobWorld` read them).
     pub fn tag_generation(&self) -> &Arc<sunrise_game_data::tags::TagGeneration> {
@@ -1489,7 +1509,7 @@ pub fn durability_damage(damage: f32) -> f32 {
     (damage / 4.0).max(1.0)
 }
 /// The durability damage a mod left for `slot` (`mod_api::ArmorHurt::new_damage`, cast to int
-/// as vanilla casts it); an entry it removed keeps vanilla's `fallback`.
+/// as vanilla casts it, at most `i32::MAX`); an entry it removed keeps vanilla's `fallback`.
 pub fn answered_wear(
     entries: &[mod_api::ArmorHurt],
     slot: sunrise_core::equipment_slot::EquipmentSlot,
@@ -1498,7 +1518,7 @@ pub fn answered_wear(
     entries
         .iter()
         .find(|e| e.slot == slot)
-        .map_or(fallback, |e| e.new_damage as u32)
+        .map_or(fallback, |e| (e.new_damage as u32).min(i32::MAX as u32))
 }
 
 pub fn armor_slot(index: usize) -> sunrise_core::equipment_slot::EquipmentSlot {

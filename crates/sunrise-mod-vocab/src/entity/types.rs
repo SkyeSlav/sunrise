@@ -40,6 +40,26 @@ pub enum AttributeRegistrationError {
     InvalidBounds,
 }
 
+/// Why a mod's creative tab declaration was refused
+/// ([`Registrar::declare_creative_tab`](CreativeTabsRegistrar::declare_creative_tab)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum CreativeTabRegistrationError {
+    /// Only both-side packages may declare creative tabs.
+    WrongSide,
+    /// The tab's id is malformed or empty, or uses the `minecraft:` namespace.
+    InvalidId,
+    /// Another declaration already covers the tab.
+    Duplicate,
+    /// The tab's title is empty.
+    EmptyTitle,
+    /// The icon's id is malformed or empty.
+    InvalidIcon,
+    /// The anchor tab id is malformed or empty.
+    InvalidAnchor,
+}
+
 /// An effect requested once through [`Registrar::effect_key`](EffectsRegistrar::effect_key). The registry is fixed until restart.
 // no wire: decoding validates the u32 slot with EffectKey::from_slot on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

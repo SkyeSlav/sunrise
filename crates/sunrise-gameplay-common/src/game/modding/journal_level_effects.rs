@@ -3,7 +3,7 @@ use crate::game::transactions::{BodyGuard, WindowGuard};
 use mod_api::{BlockPos, PlayerRef};
 use sunrise_core::ticks::TickPriority;
 use sunrise_sim::lan::server_effects::ServerQueuedParticle;
-use sunrise_world::{fluid::FluidKind, level::states::BlockId};
+use sunrise_world::{fluid::FluidKind, level::states::BlockId, registry::BlockStateId};
 
 /// What an event reads of its source player, owned at capture.
 #[allow(dead_code)]
@@ -25,6 +25,7 @@ pub struct DeferredGameEventPlayer {
 
 pub enum PendingWrite {
     BlockTick(super::Dim, BlockPos, BlockId, i32, TickPriority),
+    CancelBlockTick(super::Dim, BlockPos, BlockId),
     FluidTick(super::Dim, BlockPos, FluidKind, i32, TickPriority),
     /// A level or entity-bound sound. `seed` is the caller's (`ServerLevel.playSeededSound`), or
     /// `None` to draw the level's next sound seed when the sound is published (`Level.playSound`).
@@ -49,6 +50,14 @@ pub enum PendingWrite {
     BlockEvent {
         level: super::Dim,
         event: sunrise_world::level::pistons::BlockEventData,
+    },
+    /// `Block.pushEntitiesUp(old, new, level, pos)`: at publication, lifts what stands in the
+    /// part `new` adds over `old` onto it, whatever the cell holds by then.
+    PushEntitiesUp {
+        level: super::Dim,
+        pos: [i32; 3],
+        old: BlockStateId,
+        new: BlockStateId,
     },
     /// `Level.gameEvent` with the source's facts and hook cause frozen at the call, posted entered in `level`.
     GameEvent {

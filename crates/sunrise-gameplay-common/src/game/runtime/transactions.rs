@@ -391,6 +391,11 @@ impl OpenTransactions {
             .map(Box::as_ref)
     }
 
+    /// Whether any frame is open, active or suspended: each still holds undo images.
+    pub fn has_open_frames(&self) -> bool {
+        self.open_frames().next().is_some()
+    }
+
     /// Whether no frame, running commit or close references the storage lifetime `instance`.
     pub fn releases(&self, instance: u64) -> bool {
         !matches!(self.closing, Some(TransactionLifecycle::RootClosing))
@@ -557,7 +562,7 @@ impl OpenTransactions {
         &mut self,
         key: LevelKey,
         world: &World,
-        hoppers: &HashMap<Pos, HopperState>,
+        hoppers: &FxHashMap<Pos, HopperState>,
         holder: Holder,
     ) {
         if matches!(holder, Holder::BlockEntity(_)) {
@@ -1012,7 +1017,7 @@ pub struct Kept {
 impl Kept {
     pub fn capture(
         world: &sunrise_level::world::World,
-        hoppers: &HashMap<Pos, HopperState>,
+        hoppers: &FxHashMap<Pos, HopperState>,
         pos: Pos,
     ) -> Self {
         let entity = world.block_entities.get(&pos);

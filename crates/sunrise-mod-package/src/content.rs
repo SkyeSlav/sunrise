@@ -245,6 +245,10 @@ pub struct BlockProperties {
     /// Opt into `VegetationBlock` survival independently of the template.
     #[serde(default)]
     pub vegetation: bool,
+    /// Weathering copper oxidation stage (`WeatheringCopper.WeatherState`).
+    /// Marks the block as `WeatheringCopper` at that stage and enables random
+    /// ticks for stages before `oxidized` unless `random_ticks` overrides it.
+    pub weathering_stage: Option<WeatheringAge>,
 }
 
 /// A block's mob spawn rule (`BlockBehaviour.Properties.isValidSpawn`), the answer of
@@ -271,6 +275,28 @@ pub enum SpawnRule {
 pub enum ForceSolid {
     On,
     Off,
+}
+
+/// Vanilla's `WeatheringCopper.WeatherState` oxidation stage.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatheringAge {
+    Unaffected,
+    Exposed,
+    Weathered,
+    Oxidized,
+}
+
+impl WeatheringAge {
+    /// Vanilla's `WeatheringCopper.WeatherState` constant name.
+    pub fn java_name(self) -> &'static str {
+        match self {
+            Self::Unaffected => "UNAFFECTED",
+            Self::Exposed => "EXPOSED",
+            Self::Weathered => "WEATHERED",
+            Self::Oxidized => "OXIDIZED",
+        }
+    }
 }
 
 /// Vanilla's per-column offset mode (`BlockBehaviour.OffsetType`).
@@ -1074,9 +1100,21 @@ pub struct FluidModel {
     pub overlay: Option<String>,
 }
 
+/// Where a code-declared creative tab sits relative to an anchor tab id.
+/// File-defined tabs leave this unset and append after vanilla's tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreativeTabOrder {
+    /// Insert immediately before the named tab.
+    Before(String),
+    /// Insert immediately after the named tab.
+    After(String),
+}
+
 /// A creative inventory tab the mod adds (`data/<id>/sunrise/creative_tab/`):
 /// its title, the item on its button, and its items in order. Items no mod
-/// or vanilla registers are left out when the game loads.
+/// or vanilla registers are left out when the game loads. A code mod's
+/// `declare_creative_tab` joins the same list with empty `items` and a
+/// relative [`CreativeTabOrder`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreativeTab {
     /// `<mod id>:<path>`.
@@ -1084,6 +1122,10 @@ pub struct CreativeTab {
     pub title: String,
     pub icon: String,
     pub items: Vec<String>,
+    /// Relative placement for a code-declared tab; file tabs leave this unset.
+    pub order: Option<CreativeTabOrder>,
+    /// The declaring mod, for join refusals. File tabs leave this unset.
+    pub declared_by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -1242,10 +1284,11 @@ pub const DYE_COLORS: [&str; 16] = [
 
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), arrows ([`ARROW_TEMPLATE`]),
-/// then living mobs ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 10] = [
+/// minecarts ([`MINECART_TEMPLATES`]), then living mobs ([`LIVING_TEMPLATES`]).
+pub const ENTITY_TEMPLATES: [&str; 11] = [
     "minecraft:snowball",
     ARROW_TEMPLATE,
+    "minecraft:hopper_minecart",
     "minecraft:cat",
     "minecraft:drowned",
     "minecraft:parrot",
@@ -1260,6 +1303,10 @@ pub const ENTITY_TEMPLATES: [&str; 10] = [
 /// a mod's arrow, the ammo its `item` is (`ArrowItem.createArrow`), with its
 /// own `base_damage`.
 pub const ARROW_TEMPLATE: &str = "minecraft:arrow";
+
+/// the [`ENTITY_TEMPLATES`] that are minecarts: a type copying one is a mod's
+/// minecart, which behaves as the template except where its file says otherwise.
+pub const MINECART_TEMPLATES: [&str; 1] = ["minecraft:hopper_minecart"];
 
 /// whether an entity type file declares `damage` at all, whatever its value
 /// (`0` and `-0.0` included): the decoded [`EntityType::damage`] defaults to 0.
@@ -1296,7 +1343,7 @@ pub const LIVING_TEMPLATES: [&str; 8] = [
 
 pub mod entity_sounds;
 mod entity_type;
-pub use entity_type::EntityType;
+pub use entity_type::{EntityType, MinecartPlacement};
 mod face_rules;
 pub use face_rules::{check_face_rule_properties, parse_face_rules};
 pub mod fluid_interaction;
@@ -1313,6 +1360,8 @@ pub use references::{Findings, JarLayer, check_references};
 pub struct BlockEntityType {
     pub id: String,
     pub blocks: Vec<String>,
+    /// Whether its block entities keep the container `lock`.
+    pub lockable: bool,
 }
 
 /// a menu type the mod adds (vanilla's `MenuType`, NeoForge's
@@ -2141,6 +2190,8 @@ impl Content {
                 title: file.title,
                 icon: file.icon,
                 items: file.items,
+                order: None,
+                declared_by: None,
             });
         }
         for (fluid, name) in fluids {
@@ -2200,6 +2251,7 @@ impl Content {
             file.check().map_err(|e| format!("{name}: {e}"))?;
             self.fluid_interactions.push(file);
         }
+        let mut carts = Vec::new();
         for (kind, name) in types {
             let bytes = reader.read(&name)?;
             let file: EntityType =
@@ -2211,6 +2263,7 @@ impl Content {
                     file.template
                 ));
             }
+            file.validate_minecart_keys(&name)?;
             if file.is_living() {
                 // a mob is spawned, not thrown: nothing throws it, and its
                 // attack is its `minecraft:attack_damage`.
@@ -2242,6 +2295,21 @@ impl Content {
                 continue;
             }
             file.validate_thrown_overrides(&name)?;
+            if file.is_minecart() {
+                if names_damage(&bytes) || file.base_damage.is_some() {
+                    return Err(format!(
+                        "{name}: a minecart has no damage or base_damage (its template is {})",
+                        file.template
+                    ));
+                }
+                file.validate_minecart(
+                    &name,
+                    |namespace| self.namespaces.iter().any(|own| own == namespace),
+                    |item| ids.contains(item),
+                    |block| self.blocks.iter().any(|b| b.id == block),
+                )?;
+                carts.push((name.clone(), self.entity_types.len()));
+            }
             let Some(item) = &file.item else {
                 return Err(if file.is_arrow() {
                     format!("{name}: an arrow names the item that is its ammo")
@@ -2263,22 +2331,23 @@ impl Content {
                 if file.base_damage.is_some_and(|d| !d.is_finite()) {
                     return Err(format!("{name}: base_damage is a finite number"));
                 }
-            } else if file.base_damage.is_some() {
+            } else if !file.is_minecart() && file.base_damage.is_some() {
                 return Err(format!(
                     "{name}: only an arrow has base_damage (its template is {})",
                     file.template
                 ));
             }
             // its own item, so no vanilla item loses its use to it.
-            if !ids.contains(item) {
+            if !file.is_minecart() && !ids.contains(item) {
                 return Err(format!(
                     "{name}: item {item:?} is not one of this mod's items"
                 ));
             }
-            if self
-                .entity_types
-                .iter()
-                .any(|t| t.item.as_ref() == Some(item))
+            if file.claims_item()
+                && self
+                    .entity_types
+                    .iter()
+                    .any(|t| t.claims_item() && t.item.as_ref() == Some(item))
             {
                 return Err(format!(
                     "{name}: item {item:?} is already another entity type's item"
@@ -2296,6 +2365,9 @@ impl Content {
                 serde_json::from_slice(&bytes).map_err(|e| format!("{source}: {e}"))?;
             validate_menu_type(&file).map_err(|reason| format!("{source}: {reason}"))?;
             self.menu_types.push(MenuType { id: menu, ..file });
+        }
+        for (name, cart) in carts {
+            self.entity_types[cart].validate_minecart_menu(&name, &self.menu_types)?;
         }
         Ok(())
     }
@@ -3416,6 +3488,31 @@ capabilities = ["registries"]
     }
 
     #[test]
+    fn weathering_stage_parses_all_four_stages_and_rejects_unknown() {
+        let block = |stage: &str| {
+            let json = format!(
+                r#"{{"template":"minecraft:hopper","properties":{{"weathering_stage":"{stage}"}}}}"#
+            );
+            let files: &[(&str, &[u8])] =
+                &[("data/ruby/sunrise/block/patina.json", json.as_bytes())];
+            smod("weather", MANIFEST_TEXT, files)
+        };
+        for (name, expected) in [
+            ("unaffected", WeatheringAge::Unaffected),
+            ("exposed", WeatheringAge::Exposed),
+            ("weathered", WeatheringAge::Weathered),
+            ("oxidized", WeatheringAge::Oxidized),
+        ] {
+            let content = block(name).unwrap();
+            assert_eq!(
+                content.blocks[0].properties.weathering_stage,
+                Some(expected)
+            );
+        }
+        assert!(block("waxed").is_err());
+    }
+
+    #[test]
     fn content_only_mod_round_trips() {
         let files: &[(&str, &[u8])] = &[
             ("data/ruby/sunrise/block/ruby_block.json", BLOCK),
@@ -4134,6 +4231,195 @@ capabilities = ["registries"]
             e.ends_with(
                 "data/ruby/sunrise/entity_type/b.json: item \"ruby:gem\" is already another entity type's item"
             ),
+            "{e}"
+        );
+    }
+
+    /// Every minecart key, with its default, and each refusal by name.
+    #[test]
+    fn minecart_types_name_their_drop_and_their_own_keys() {
+        const MENU: &[u8] = br#"{"slots": 5}"#;
+        let cart = |rest: &str| format!(r#"{{"template": "minecraft:hopper_minecart"{rest}}}"#);
+        let read = |case: &str, file: &str| {
+            smod(
+                case,
+                MANIFEST_TEXT,
+                &[
+                    ("data/ruby/sunrise/item/sieve_cart.json", ITEM),
+                    (
+                        "data/ruby/sunrise/block/sieve.json",
+                        br#"{"template": "minecraft:stone"}"#,
+                    ),
+                    ("data/ruby/sunrise/menu/sieve.json", MENU),
+                    ("data/ruby/sunrise/menu/wide.json", br#"{"slots": 9}"#),
+                    (
+                        "data/ruby/sunrise/menu/gauge.json",
+                        br#"{"slots": 5, "data_slots": 1}"#,
+                    ),
+                    ("data/ruby/sunrise/entity_type/a.json", file.as_bytes()),
+                ],
+            )
+        };
+        let plain = read("cart-plain", &cart(r#", "item": "ruby:sieve_cart""#)).unwrap();
+        let t = &plain.entity_types[0];
+        assert!(t.is_minecart() && !t.is_arrow() && !t.is_living());
+        assert_eq!(t.placement(), MinecartPlacement::Vanilla);
+        assert_eq!(
+            (&t.pick_item, t.dispensable, t.display_offset, &t.menu),
+            (&None, None, None, &None)
+        );
+        let full = read(
+            "cart-full",
+            &cart(
+                r#", "item": "ruby:sieve_cart", "pick_item": "ruby:sieve_cart",
+                "dispensable": true, "placement": "bare", "display_block": "ruby:sieve",
+                "display_block_fixed": true, "display_offset": 6,
+                "title": "container.ruby.sieve", "menu": "ruby:sieve""#,
+            ),
+        )
+        .unwrap();
+        let t = &full.entity_types[0];
+        assert_eq!(t.placement(), MinecartPlacement::Bare);
+        assert_eq!(t.pick_item.as_deref(), Some("ruby:sieve_cart"));
+        assert_eq!(t.dispensable, Some(true));
+        assert_eq!(t.display_block.as_deref(), Some("ruby:sieve"));
+        assert_eq!(t.display_block_fixed, Some(true));
+        assert_eq!(t.display_offset, Some(6));
+        assert_eq!(t.title.as_deref(), Some("container.ruby.sieve"));
+        assert_eq!(t.menu.as_deref(), Some("ruby:sieve"));
+        // A cart its item does not make may drop any item.
+        let foreign = cart(r#", "item": "minecraft:hopper_minecart", "placement": "none""#);
+        let foreign = read("cart-foreign-drop", &foreign).unwrap();
+        assert_eq!(
+            foreign.entity_types[0].placement(),
+            MinecartPlacement::Unplaced
+        );
+        let item = r#", "item": "ruby:sieve_cart""#;
+        for (case, file, why) in [
+            (
+                "cart-no-item",
+                cart(""),
+                "a minecart names the item it drops when destroyed",
+            ),
+            (
+                "cart-placed-by-vanilla-item",
+                cart(r#", "item": "minecraft:hopper_minecart""#),
+                r#"item "minecraft:hopper_minecart" is not one of this mod's items"#,
+            ),
+            (
+                "cart-dispensed-by-vanilla-item",
+                cart(
+                    r#", "item": "minecraft:hopper_minecart", "placement": "none", "dispensable": true"#,
+                ),
+                r#"item "minecraft:hopper_minecart" is not one of this mod's items"#,
+            ),
+            (
+                "cart-drops-undeclared",
+                cart(r#", "item": "ruby:gone", "placement": "none""#),
+                r#"item "ruby:gone" is not one of this mod's items"#,
+            ),
+            (
+                "cart-pick-undeclared",
+                cart(&format!(r#"{item}, "pick_item": "ruby:gone""#)),
+                r#"pick_item "ruby:gone" is not one of this mod's items"#,
+            ),
+            (
+                "cart-pick-malformed",
+                cart(&format!(r#"{item}, "pick_item": "gone""#)),
+                r#"pick_item "gone" is not an id (namespace:path)"#,
+            ),
+            (
+                "cart-block-undeclared",
+                cart(&format!(r#"{item}, "display_block": "ruby:gone""#)),
+                r#"display_block "ruby:gone" is not one of this mod's blocks"#,
+            ),
+            (
+                "cart-empty-title",
+                cart(&format!(r#"{item}, "title": """#)),
+                "title is a translation key",
+            ),
+            (
+                "cart-foreign-menu",
+                cart(&format!(r#"{item}, "menu": "minecraft:generic_9x3""#)),
+                r#"menu "minecraft:generic_9x3" is neither minecraft:hopper nor one of this mod's menus"#,
+            ),
+            (
+                "cart-wide-menu",
+                cart(&format!(r#"{item}, "menu": "ruby:wide""#)),
+                "menu ruby:wide has 9 slots, the minecart 5",
+            ),
+            (
+                "cart-data-menu",
+                cart(&format!(r#"{item}, "menu": "ruby:gauge""#)),
+                "menu ruby:gauge has crafting, links, owned_slots, player_equipment or data_slots, which a minecart cannot back",
+            ),
+            (
+                "cart-damage",
+                cart(&format!(r#"{item}, "damage": 0"#)),
+                "a minecart has no damage or base_damage (its template is minecraft:hopper_minecart)",
+            ),
+            (
+                "cart-base-damage",
+                cart(&format!(r#"{item}, "base_damage": 2.0"#)),
+                "a minecart has no damage or base_damage (its template is minecraft:hopper_minecart)",
+            ),
+            (
+                "cart-attributes",
+                cart(&format!(
+                    r#"{item}, "attributes": {{"minecraft:max_health": 4}}"#
+                )),
+                "only a living type has attributes (its template is minecraft:hopper_minecart)",
+            ),
+        ] {
+            let e = read(case, &file).unwrap_err();
+            let want = format!("data/ruby/sunrise/entity_type/a.json: {why}");
+            assert!(e.ends_with(&want), "{case}: {e}");
+        }
+        // Each minecart key is refused on every other template, whatever its value.
+        for template in ["snowball", "arrow", "zombie"] {
+            for (key, value) in [
+                ("pick_item", r#""ruby:sieve_cart""#),
+                ("dispensable", "false"),
+                ("placement", r#""vanilla""#),
+                ("display_block", r#""ruby:sieve""#),
+                ("display_block_fixed", "false"),
+                ("display_offset", "0"),
+                ("title", r#""a""#),
+                ("menu", r#""minecraft:hopper""#),
+            ] {
+                let file = format!(r#"{{"template": "minecraft:{template}", "{key}": {value}}}"#);
+                let e = read(&format!("{template}-{key}"), &file).unwrap_err();
+                let want =
+                    format!("only a minecart has {key} (its template is minecraft:{template})");
+                assert!(e.ends_with(&want), "{template} {key}: {e}");
+            }
+        }
+        // Two carts may drop one item, but only one type is made by it.
+        let shares = |case: &str, second: &str| {
+            let second = cart(&format!(r#"{item}{second}"#));
+            smod(
+                case,
+                MANIFEST_TEXT,
+                &[
+                    ("data/ruby/sunrise/item/sieve_cart.json", ITEM),
+                    (
+                        "data/ruby/sunrise/entity_type/a.json",
+                        cart(item).as_bytes(),
+                    ),
+                    ("data/ruby/sunrise/entity_type/b.json", second.as_bytes()),
+                ],
+            )
+        };
+        assert_eq!(
+            shares("cart-shared-drop", r#", "placement": "none""#)
+                .unwrap()
+                .entity_types
+                .len(),
+            2
+        );
+        let e = shares("cart-shared-place", "").unwrap_err();
+        assert!(
+            e.ends_with(r#"b.json: item "ruby:sieve_cart" is already another entity type's item"#),
             "{e}"
         );
     }
@@ -5540,6 +5826,8 @@ capabilities = ["registries"]
                 title: "Ruby Gems".into(),
                 icon: "ruby:ruby".into(),
                 items: vec!["ruby:ruby".into(), "minecraft:diamond".into()],
+                order: None,
+                declared_by: None,
             }]
         );
         let e = tab(r#"{"title": "Gems", "icon": "ruby", "items": []}"#).unwrap_err();

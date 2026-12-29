@@ -324,6 +324,11 @@ lets you milk it into that stew. The item must place the block: neither `block_i
 place it. This does not add a crafting recipe. To craft the stew, supply a `minecraft:crafting_shapeless` recipe with
 the block's item, a bowl and two `#minecraft:mushrooms`, and set `minecraft:suspicious_stew_effects` on the result.
 
+In the stew list, mods' stews follow vanilla's, one mod after another in load order. Within a mod they follow the items
+that place these blocks: first the items generated for blocks, then the items declared separately, so an order that
+interleaves the two is not kept. In each of those two groups, declaration files come first, in sorted path order, then
+native declarations in the order the mod submits them.
+
 `push_reaction` sets vanilla's `BlockBehaviour.Properties.pushReaction` to `"PUSH_PULL"`, `"PUSH"`, `"POPPED"`, `"IMMOVEABLE"`, or `"IGNORE_ENTITY"`.
 
 `random_ticks` makes a block tick randomly whatever its template does, as vanilla's
@@ -332,6 +337,16 @@ ticks grows: `"random_ticks": true` for every state (or `false`, to stop a templ
 `{ "property": "grown", "values": ["false"] }` for the states whose own state property (declared in
 `state_properties`) is one of the values. The block's native `random_tick` hook then fires as it does
 for a vanilla block that ticks, and its sections count it.
+
+`weathering_stage` takes `"unaffected"`, `"exposed"`, `"weathered"` or `"oxidized"` (`WeatheringAge` in code drafts,
+`BlockProperties::weathering_stage`) and makes the block a `WeatheringCopper` at that stage: nearby weathering copper,
+vanilla's or a mod's, counts it when it ages, lightning's cleaning walks land on it, and a lightning strike on it starts
+those walks. Stages before `"oxidized"` tick randomly unless `random_ticks` says otherwise. The stage names no other
+block: list the block in [`neoforge:oxidizables`](items/data-maps.md#neoforges-built-in-block-maps) to give it the next
+stage it ages into, which is also what scraping and lightning step it back from. For a waxed block that still counts as
+weathering copper, give it the stage and `"random_ticks": false`, name it as the `waxed` twin in
+`neoforge:waxables` and leave it out of `neoforge:oxidizables`: it never ages, and a lightning strike leaves it
+unchanged but still starts the walks.
 
 `render_shape` says how a block is drawn whatever its template does, as vanilla's `getRenderShape`:
 `"MODEL"` puts its block model in the chunk mesh, `"ENTITYBLOCK_ANIMATED"` leaves the model out for a block whose
@@ -539,10 +554,25 @@ signs `template_hanging_sign_rot_0` to `_rot_3`, `template_attached_hanging_sign
 wall form a loot table of its own, or name it `<x>_wall_sign` so that it drops what `<x>_sign`'s table does.
 
 `sign_text_color` (a `DyeColor` name such as `"white"` or `"light_blue"`, black when unset) and `sign_text_glow`
-(`true` or `false`) are the text a new sign starts with, as `SignBlockEntity.createDefaultSignText` gives it, for a
-dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
-dye and glow ink work on it as usual; a saved sign loads as vanilla's does. A sign and its `wall_block` declare the
-same values, so a sign does not change colour when it is hung on a wall.
+(`true` or `false`) are the text a new sign starts with (replacing vanilla `SignBlockEntity`'s default `SignText.EMPTY`)
+for a dark board whose black text would not read. They apply to the front and back text of a sign when it is placed, and
+dye and glow ink work on it as usual; a saved sign keeps any readable loaded side, while missing or unreadable sides
+fall back to the declared text. A sign and its `wall_block` declare the same values, so a sign does not change colour
+when it is hung on a wall.
+
+A native mod can choose the default text dynamically instead (as a mod customizing its `SignBlockEntity` subclass
+does): answer the `BlockPart::sign_default_text` hook of your sign block with `Some(SignDefaultText)`, a
+`SignSideDefault` (colour name, glow and up to four plain lines) for the front and for the back. It is asked in a live
+level when the sign's block entity is created (by placement, `/setblock`, or any level write) and again for each new
+sign, so an answer read from the mod's settings can differ between two placements. Left empty, the declared
+`sign_text_color` and `sign_text_glow` apply. As a Sunrise content-sign-only contract, when a content sign that
+declares custom text or registers `sign_default_text` is loaded with a missing or unreadable `front_text` or
+`back_text` side, any present readable side keeps its loaded text while only the missing or unreadable side falls back
+to the sign's default text: live level loads (`/setblock`, `/data`, live structure placement, and client
+`BlockEntityData`) consult `sign_default_text` first and then the declared colour/glow, whereas chunk loads and
+worldgen structure promotion do not call `sign_default_text` and fall back only to the statically declared
+`sign_text_color` and `sign_text_glow`. Vanilla `minecraft:` signs and ordinary content signs without declared text
+or a hook are never affected and keep `SignText.EMPTY` on missing or unreadable sides.
 
 A block can override its targeting outline with `shapes`. The declared outline also controls render
 solidity, face occlusion and default lighting: an occluding full cube is solid and blocks light; a partial
@@ -921,12 +951,29 @@ doesn't have are left out):
 ```
 
 They come after vanilla's tabs, ten to a page; the
-buttons above the inventory turn the pages. The title is a lang key or English
+arrows in the window's top right corner and Page Up and Page Down turn the pages. A resource
+pack with Fabric API's `fabric:textures/gui/creative_buttons.png` redraws the arrows. The title is a lang key or English
 text: `"title": "itemGroup.ruby"` uses that key from the mod's lang files, and a
 lang file's `itemGroup.<mod id>.<file name>` (`creative_tab/gems.json` →
 `itemGroup.ruby.gems`) translates any title. As in Java, the search tab holds only what
 the other tabs hold, so a mod item on no tab (none lists it and no listener adds it) is
 not in it.
+
+A code mod can declare a tab of its own with `Registrar::declare_creative_tab`.
+Only both-side packages may declare one, so the client and server catalogs agree.
+The tab joins the catalog at load; fill it from `build_creative_mode_tab_contents`
+like any vanilla tab. Ordering is relative (`TabOrder::After` / `Before` an
+anchor tab id). An empty declared tab is hidden, like any empty
+vanilla category tab.
+
+```rust,ignore
+registrar.declare_creative_tab(CreativeTab::new(
+    "example:cedar_works",
+    "Cedar Works",
+    "example:cedar_log",
+    TabOrder::After("minecraft:building_blocks".into()),
+))?;
+```
 
 A file only makes new tabs. To edit a registered tab's contents, listen to
 `build_creative_mode_tab_contents` (NeoForge's `BuildCreativeModeTabContentsEvent`). It fires for every tab on the
@@ -1007,6 +1054,32 @@ amplifier changes and removed with the effect, however it ends (expiry, milk, `/
 no such attribute gets none. The modifiers are saved and synced as the entity's others are, and a potion's "When
 Applied:" lines list them, for the potion's own effects and its `custom_effects`.
 
+A code mod declares the same effect in `Hooks::register` with
+`registrar.declare_mob_effect("glow", MobEffectDefinition::new(EffectCategory::Beneficial, 0x94A061))`,
+which returns the `EffectKey` for `mob_effect_part`. `with_sort_order` and
+`with_attribute_modifier(MobEffectAttributeModifier::new(...))` set the optional fields. The same
+refusals apply: a duplicate (including one already in content JSON), a `minecraft:` id, and a wrong
+side. Only `side = "both"` packages may declare. Instant effects are not declarable yet.
+
+```rust,ignore
+fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+    let glow = r
+        .declare_mob_effect(
+            "glow",
+            MobEffectDefinition::new(EffectCategory::Beneficial, 0x94A061)
+                .with_sort_order(10)
+                .with_attribute_modifier(MobEffectAttributeModifier::new(
+                    "minecraft:movement_speed",
+                    "ruby:effect/glow_speed",
+                    0.2,
+                    AttributeOperation::AddMultipliedTotal,
+                )),
+        )
+        .unwrap();
+    let _ = r.mob_effect_part(&glow, Glow);
+}
+```
+
 It is the effect `<id>:<name>`: `/effect give @s ruby:glow 30` gives it, saves and mobs keep it, and it reaches LAN and
 dedicated server players who run the same mods (its network id follows vanilla's). Its name is the translation
 `effect.<id>.<name>` from the mod's `assets/<id>/lang/`, its icon `assets/<id>/textures/mob_effect/<name>.png` (18x18,
@@ -1021,7 +1094,8 @@ returns `None` before the effect registry is complete; it never guesses a catego
 #### Entity types
 
 A mod entity type is declared in `data/<id>/sunrise/entity_type/<name>.json`. It copies a vanilla type:
-`minecraft:snowball`, a thrown item projectile, `minecraft:arrow`, an arrow (below), or a living mob (below). A thrown
+`minecraft:snowball`, a thrown item projectile, `minecraft:arrow`, an arrow (below), `minecraft:hopper_minecart`, a
+minecart (below), or a living mob (below). A thrown
 type's `item` is one of the mod's own items (one type per item), and `damage` (0 by default) is what a hit deals to
 anything it hits, as `thrown` damage from the thrower (the snowball's 3 to blazes is not copied):
 
@@ -1089,6 +1163,41 @@ damage, explosions, particles, summons, functions, item damage) is refused befor
 Owner launch also refuses unsupported requirement contexts (including entity flags),
 and invalid clamped level-value ranges before insertion. Supported requirements
 are entity type predicates, random chance, and their boolean combinations.
+
+A minecart type copies vanilla's hopper minecart: it rolls, holds five slots, pulls from above, picks up items and is
+switched by an activator rail as `MinecartHopper` does. `item` is what it drops when destroyed (`getDropItem`), under
+the cart's custom name:
+
+```json
+{
+  "template": "minecraft:hopper_minecart",
+  "item": "ruby:sorter_cart",
+  "pick_item": "ruby:sorter_cart",
+  "dispensable": true,
+  "display_block": "ruby:sorter",
+  "display_offset": 6,
+  "title": "container.ruby.sorter"
+}
+```
+
+| Key | What it does | When omitted |
+| --- | --- | --- |
+| `pick_item` | What a middle click on the cart gives (`getPickResult`). | `minecraft:hopper_minecart`, as for a subclass that overrides only `getDropItem` |
+| `placement` | How using `item` on a rail places the cart: `vanilla` as `MinecartItem` does, with the stack's custom name and entity data; `bare` without them; `none` not at all, for an item your code places. | `vanilla` |
+| `dispensable` | Whether a dispenser puts the cart on a rail in front of it. | `false`: the item is thrown out as an item, since vanilla registers `MinecartDispenseItemBehavior` for its own six carts only |
+| `display_block` | The block whose default state the cart carries (`getDefaultDisplayBlockState`). | the template's hopper |
+| `display_block_fixed` | `true` always shows `display_block`, as a class overriding `getDisplayBlockState` does: a `DisplayState` in the cart's data is saved but not shown. | `false` |
+| `display_offset` | The block's height in the cart, in sixteenths of a block (`getDefaultDisplayOffset`). | the template's 1 |
+| `title` | A translation key for the menu's title, whatever the cart is named. | the cart's own title |
+| `menu` | The menu the cart opens: `minecraft:hopper`, or one of the mod's own [menus](client/screens.md) with exactly five plain container slots and no `data_slots`, `crafting` or other link to a block. | `minecraft:hopper` |
+
+While `item` places the cart or a dispenser does, it must be one of the mod's own items, and one type per item. With
+`placement` `none` and no `dispensable` it is only the drop, and may be any item. The thrown, arrow and living types'
+own keys are refused on a minecart, and the keys in the table on any other type.
+
+The cart is saved with its chunk under its own id, `/summon <id>:<name>` makes one, `@e[type=<id>:<name>]` finds it and
+`/data` reads and writes it as a hopper minecart. It has the hopper minecart's row in `entity-types.json` and its model
+and texture. A code mod reaches it as it reaches vanilla's carts, through `MinecartRef` and entity attachments.
 
 A living type may set optional `shadow_radius` and `shadow_strength` next to `template`:
 `{ "template": "minecraft:zombie", "shadow_radius": 0.2, "shadow_strength": 0.6 }`.
@@ -1473,6 +1582,34 @@ each slot index (vanilla's `ItemStackWithSlot.CODEC`). Content files can declare
 saved block container storage. The container's `faces` say which slots each side reaches; `inputs`
 lists the slots insertion may use, and `outputs` the slots items may leave through a side.
 Per-slot `insert_rules` provide static admission, with missing entries treated as `Any`.
+`items_path` names where the saved `Items` list sits in the block entity's compound, one key per level
+(`vec!["Inventory".into(), "Items".into()]` saves `Inventory.Items`, as a Java mod using an `ItemStackHandler` does).
+Empty keeps the top-level `Items`. The nested compounds keep their other fields. An empty inventory
+is written as `Items: []` at the path, unless loot is pending or a non-compound field blocks the path.
+Ctrl + Pick Block leaves the empty list out of the item's data.
+
+Two flags, both `false` by default, say how the block entity differs from a Java
+`BaseContainerBlockEntity`:
+
+- `silent_set_item`: its `setItem` leaves out `setChanged()`, as a hopper's does. `/item` and
+  `/loot replace` then write a slot without updating comparators or marking the chunk unsaved. An
+  open menu still shows the write.
+- `handler_only`: it is no Java `Container`; the slots only back its menu, `ITEMS` and `STORAGE`.
+  `/item`, `/loot` and `execute if items` answer that the block is not a container, and breaking the
+  block drops nothing: drop the contents from `pre_remove_side_effects`. It has no loot table: a
+  `LootTable` field in its data is the mod's own.
+
+```rust,ignore
+ModContainer { slots: 5, ..Default::default() }.with_handler_only(true)
+```
+
+Registration refuses an empty key, more than 8 keys, a first key the engine owns (`id`, `x`, `y`,
+`z`, `components`, `keepPacked`, `lock`, `CustomName`, `LootTable`, `LootTableSeed`,
+`sunrise:published_shapes`, `sunrise:attachments`, `sunrise:stack_limit`) and a path nested under
+`Items`. A list saved at the path replaces a stale top-level `Items` on load; a legacy top-level list
+loads and moves to the path on the next save. When a non-compound field or a non-list value already
+occupies the path, the load ignores it, a save keeps the list at the top-level `Items` without
+touching that field, and an error is logged.
 
 Registration validates the declared shape: `slots` must be at most 256, every index in
 `faces`, `inputs` and `outputs` must be strictly below `slots`, and `insert_rules.len()` must be at
@@ -1484,9 +1621,10 @@ block's declared container shape.
 For state-dependent admission, implement `BlockEntityPart::can_place_item`
 (vanilla's `Container.canPlaceItem`). Its `CanPlaceItemEvent` gives the server part the block
 entity's own `pos` and current block `state`, its saved data and slots, the queried slot index,
-and the offered stack. Parts shared by several blocks can branch on `state.block()`. To filter
-by a property without a Host in this query, resolve matching `BlockState` values in a hook with
-block metadata and keep them for comparison here. Returning
+the offered stack and the `face` it comes in through (`None` for an insert with no direction).
+Parts shared by several blocks can branch on `state.block()`. To filter by a property without
+a Host in this query, resolve matching `BlockState` values in a hook with block metadata and
+keep them for comparison here. Returning
 `Some(true)` or `Some(false)` replaces the declared rule for that slot; `None` keeps it. Face
 and input-slot rules and stack limits still apply. Hoppers and hopper minecarts, droppers,
 default `ITEMS` and `STORAGE` insertion, and nonempty offers from `/loot insert` and

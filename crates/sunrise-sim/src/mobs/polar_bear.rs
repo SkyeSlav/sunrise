@@ -3,10 +3,8 @@
 //! hurts it and calls the adults.
 //!
 //! `extra.flag` is `DATA_STANDING_ID`, `extra.counter` the warning sound's
-//! delay, `extra.anger` the `NeutralMob` anger left and `extra.flag2` whether
-//! the player is who it is angry at. `anim.v[STAND]` is
-//! `clientSideStandAnimation`.
-use sunrise_core::{geometry::Vec3, random::RandomSource};
+//! delay. `anim.v[STAND]` is `clientSideStandAnimation`.
+use sunrise_core::geometry::Vec3;
 
 use super::{
     EntityBase, Mob, MobSyncedRef, MobWorld, Species, Who,
@@ -47,7 +45,7 @@ pub fn register(m: &mut Mob) {
     );
     t.add(
         3,
-        NearestTarget::player(true).when(|m, _, _| m.extra.anger > 0 && m.extra.flag2),
+        NearestTarget::player(true).when(|m, _, w| super::tame::angry_at_player(m, w)),
     );
     t.add(
         4,
@@ -192,50 +190,7 @@ pub fn ai_step(m: &mut Mob, base: &mut EntityBase, synced: MobSyncedRef<'_>, w: 
     if m.extra.counter > 0 {
         m.extra.counter -= 1;
     }
-    if m.ai.target.is_some() {
-        // Anger follows the target and starts over every tick it is held:
-        // 20 to 39 seconds (`PERSISTENT_ANGER_TIME`).
-        m.extra.flag2 = m.ai.target == Some(Who::Player);
-        m.extra.anger = 400 + m.random.next_int_bound(381).unwrap_or(0);
-    } else if m.extra.anger > 0 {
-        m.extra.anger -= 1;
-        if m.extra.anger == 0 {
-            stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
-        }
-    }
-    // A player in creative or spectator mode is forgiven at once.
-    if m.extra.flag2
-        && w.selected_player()
-            .is_some_and(|p| p.creative || p.spectator)
-    {
-        stop_being_angry_with_world(m, Some((&mut *base, synced, w)));
-    }
-}
-/// `NeutralMob.playerDied`: a bear angry at the player (its target, kept in
-/// `flag2` until the anger ends) stops.
-pub fn forgive_dead_player(m: &mut Mob, _base: &EntityBase) {
-    if m.extra.flag2 {
-        stop_being_angry(m);
-    }
-}
-/// `NeutralMob.stopBeingAngry`.
-fn stop_being_angry(m: &mut Mob) {
-    stop_being_angry_with_world(m, None);
-}
-
-fn stop_being_angry_with_world(
-    m: &mut Mob,
-    world: Option<(&mut EntityBase, MobSyncedRef<'_>, &MobWorld)>,
-) {
-    m.ai.last_hurt_by = None;
-    m.ai.last_hurt_by_ref = None;
-    if let Some((base, synced, world)) = world {
-        m.set_ai_target(base, synced, world, None);
-    } else {
-        m.ai.target = None;
-    }
-    super::neutral_anger::stop(m);
-    m.extra.flag2 = false;
+    super::tame::update_persistent_anger(m, base, synced, w);
 }
 
 #[cfg(test)]

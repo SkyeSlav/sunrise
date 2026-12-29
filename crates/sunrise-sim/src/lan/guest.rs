@@ -910,6 +910,12 @@ impl Guest {
             Err(error) => eprintln!("[lan] send refused: {error}"),
         }
     }
+    /// [`Self::send`] for a packet several clients get, encoded once.
+    pub fn send_shared(&self, body: &super::Body) {
+        if self.participates_online() {
+            self.sender.send_body(body.clone());
+        }
+    }
     /// Send the committed data that fits the negotiated blockless packet's index.
     pub fn send_menu_data_snapshot(&self) {
         let Some(menu) = &self.menu else { return };

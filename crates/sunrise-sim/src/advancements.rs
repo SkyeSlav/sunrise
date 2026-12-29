@@ -22,6 +22,7 @@ use std::{
 };
 use sunrise_world::lazy_json::LazyJson;
 use sunrise_world::loot::bind::{GenerationSources, LootGeneration};
+use sunrise_world::loot::item_predicates::{AdmittedNames, ComponentMatchers, PredicateReader};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame {
@@ -378,9 +379,7 @@ impl Tree {
         generation: Arc<LootGeneration>,
         sources: &dyn GenerationSources,
     ) -> Arc<Tree> {
-        if overlay.kind("advancement").next().is_some()
-            || overlay.kind("predicate").next().is_some()
-        {
+        if overlay.changes("advancement") || overlay.changes("predicate") {
             return Arc::new(Tree::load_with(data, overlay, generation, sources));
         }
         type TreeKey = (
@@ -479,6 +478,9 @@ impl Tree {
                 }
             }
         }
+        for id in overlay.hidden("advancement") {
+            json.remove(id);
+        }
         for (id, files) in overlay.kind("advancement") {
             match serde_json::from_slice::<Value>(sunrise_world::loot::PackOverlay::top(files)) {
                 Ok(v) => {
@@ -516,37 +518,62 @@ impl Tree {
         tree.index_player_facts();
         tree
     }
-    /// The advancements that name a `#tag` of `loot_table` or `recipe` ids (a reward's `loot`,
-    /// `recipe_unlocked`/`recipe_crafted`'s `recipes`, `player_generates_container_loot`'s
-    /// `loot_tables`) that `bound(registry, full tag id)` denies. `HolderSetCodec.lookupTag`
-    /// fails an advancement with such a tag ("Missing tag"), like any other refused one.
-    pub fn unbound_tags(&self, bound: impl Fn(&str, &str) -> bool) -> Vec<String> {
+    /// What the advancements name of the `loot_table` and `recipe` registries (a reward's `loot`,
+    /// `recipe_unlocked`/`recipe_crafted`/`crafter_recipe_crafted`'s `recipes`, `player_generates_container_loot`'s
+    /// `loot_tables`) and is not there: a `#tag` that `tagged(registry, full id)` denies, for each
+    /// advancement that names it, then the ids that `known(registry, full id)` denies, for each
+    /// registry. Vanilla loads no data with either. A reward may name any recipe: it is only looked
+    /// up when it is given.
+    pub fn unbound(
+        &self,
+        tagged: impl Fn(&str, &str) -> bool,
+        known: impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
         let mut refused = Vec::new();
-        let mut check = |advancement: &str, registry: &str, entry: Option<&str>| {
-            if let Some(tag) = entry.and_then(|s| s.strip_prefix('#'))
-                && !bound(registry, &full(tag))
-            {
-                refused.push(format!(
-                    "advancement {advancement}: Missing tag: '{}' in '{registry}'",
-                    full(tag)
-                ));
+        let mut unbound: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new(); // ORDER: by name, for the message
+        let mut check = |advancement: &str, registry: &'static str, entry: &str| match entry
+            .strip_prefix('#')
+        {
+            Some(tag) if !tagged(registry, &full(tag)) => refused.push(format!(
+                "advancement {advancement}: Missing tag: '{}' in '{registry}'",
+                full(tag)
+            )),
+            None if !known(registry, &full(entry)) => {
+                let ids = unbound.entry(registry).or_default();
+                ids.insert(full(entry).into_owned());
             }
+            _ => {}
         };
         for a in &self.list {
             for entry in &a.rewards.loot {
-                check(&a.id, "loot_table", Some(entry));
+                check(&a.id, "loot_table", entry);
             }
             // ORDER-FREE: Vec, not hash order
             for c in &a.criteria {
                 let (registry, key) = match c.trigger.as_str() {
-                    "minecraft:recipe_unlocked" | "minecraft:recipe_crafted" => {
-                        ("recipe", "recipes")
-                    }
+                    "minecraft:recipe_unlocked"
+                    | "minecraft:recipe_crafted"
+                    | "minecraft:crafter_recipe_crafted" => ("recipe", "recipes"),
                     "minecraft:player_generates_container_loot" => ("loot_table", "loot_tables"),
                     _ => continue,
                 };
-                check(&a.id, registry, c.conditions.read()[key].as_str());
+                match &c.conditions.read()[key] {
+                    Value::String(entry) => check(&a.id, registry, entry),
+                    Value::Array(entries) => {
+                        for entry in entries.iter().filter_map(Value::as_str) {
+                            check(&a.id, registry, entry);
+                        }
+                    }
+                    _ => {}
+                }
             }
+        }
+        for (registry, ids) in unbound {
+            let ids: Vec<_> = ids.into_iter().collect();
+            refused.push(format!(
+                "Unbound values in registry {registry}: [{}]",
+                ids.join(", ")
+            ));
         }
         refused
     }
@@ -976,10 +1003,26 @@ pub trait World {
     fn block_entity_nbt(&self, _pos: [i32; 3]) -> Option<sunrise_core::nbt::Tag> {
         None
     }
+    fn block_entity_components(
+        &self,
+        _pos: [i32; 3],
+        saved: &sunrise_core::nbt::Tag,
+    ) -> sunrise_core::nbt::Compound {
+        crate::block_entity_item::collected_components(saved)
+    }
     /// Read-only contents of a loaded named predicate, when this context
     /// supplies a predicate registry. Other contexts keep references absent.
     fn predicate(&self, _id: &str) -> Option<&Value> {
         None
+    }
+    /// Whether `kind` is a living entity type; a world without the types takes each for one.
+    fn is_living(&self, _kind: &str) -> bool {
+        true
+    }
+    /// `ItemStack.getComponents`; a world without item prototypes answers the patch alone.
+    fn item_components(&self, stack: &crate::items::ItemStack) -> sunrise_core::nbt::Compound {
+        let patch = crate::item_data::component_snapshot(stack);
+        sunrise_world::loot::copy::components_with_patch(None, patch.as_ref())
     }
 }
 /// An item stack as predicates see it.
@@ -987,13 +1030,17 @@ pub trait World {
 pub struct ItemView {
     pub id: String,
     pub count: u32,
-    pub damage: u32,
-    pub enchantments: Vec<(String, u32)>,
-    pub potion: Option<String>,
-    pub custom_name: bool,
-    /// Typed snapshot for supported mob equipment views. `None` leaves this
-    /// family unprojected and unsupported; an empty compound is actual absence.
-    pub custom_data: Option<sunrise_core::nbt::Tag>,
+    /// The stack itself, whose components component tests read; none for an empty one.
+    pub stack: Option<crate::items::ItemStack>,
+}
+impl ItemView {
+    /// `ItemStack.EMPTY`: no air, without components.
+    pub fn empty() -> Self {
+        Self {
+            id: "minecraft:air".into(),
+            ..Self::default()
+        }
+    }
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
@@ -1108,14 +1155,6 @@ pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
         Some(_) => id.into(),
         None => format!("minecraft:{id}").into(),
     }
-}
-/// The entry of a map keyed by registry ids (`Identifier.parse` on the key),
-/// such as an item predicate's `components` or `predicates`.
-fn keyed<'a>(map: &'a Value, id: &str) -> Option<&'a Value> {
-    map.as_object()?
-        .iter()
-        .find(|(k, _)| full(k) == id)
-        .map(|(_, v)| v)
 }
 /// A registry id, `#tag`, or list matched against one id.
 pub fn id_matches(v: &Value, registry: &str, id: &str, w: &dyn World) -> bool {
@@ -1247,62 +1286,75 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
         })
         && range_i(&c["size"], effects.len() as i64)
 }
-/// `ItemPredicate`.
+fn reads_components(v: &Value) -> bool {
+    ["components", "predicates"]
+        .iter()
+        .any(|key| v[*key].as_object().is_some_and(|map| !map.is_empty()))
+}
+/// An `ItemPredicate` as written, over the stacks one criterion looks at: its component tests are
+/// read once, by the reader loot tables use, and only when a stack passed its item and count.
+pub struct ItemTest<'a> {
+    written: &'a Value,
+    /// Whether it was saved as NBT, which writes a flag as a number.
+    typed: bool,
+    /// `None` for tests that do not read; those hold for nothing.
+    matchers: std::cell::OnceCell<Option<ComponentMatchers>>,
+}
+impl<'a> ItemTest<'a> {
+    pub fn new(written: &'a Value) -> Self {
+        Self {
+            written,
+            typed: false,
+            matchers: std::cell::OnceCell::new(),
+        }
+    }
+    /// A predicate a world saved.
+    pub fn saved(written: &'a Value) -> Self {
+        Self {
+            typed: true,
+            ..Self::new(written)
+        }
+    }
+    /// `view` is only built to read a stack's components.
+    pub fn holds<'v>(
+        &self,
+        id: &str,
+        count: u32,
+        view: impl FnOnce() -> &'v ItemView,
+        w: &dyn World,
+    ) -> bool {
+        let v = self.written;
+        if v.is_null() {
+            return true;
+        }
+        if !id_matches(&v["items"], "item", id, w) || !range_i(&v["count"], i64::from(count)) {
+            return false;
+        }
+        if !reads_components(v) {
+            return true;
+        }
+        let matchers = self.matchers.get_or_init(|| {
+            let reader = PredicateReader {
+                registries: &AdmittedNames,
+                typed: self.typed,
+            };
+            reader.matchers(v.as_object()?, "").ok()
+        });
+        matchers.as_ref().is_some_and(|matchers| {
+            // `ItemStack.getComponents`: an empty stack has none, not even air's own.
+            let components = view()
+                .stack
+                .as_ref()
+                .filter(|_| count != 0 && id != "minecraft:air")
+                .map(|stack| w.item_components(stack))
+                .unwrap_or_default();
+            matchers.holds(&components, &MatchedWorld(w))
+        })
+    }
+}
+/// `ItemPredicate` over one stack.
 pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
-    if v.is_null() {
-        return true;
-    }
-    if !id_matches(&v["items"], "item", &it.id, w) {
-        return false;
-    }
-    if !range_i(&v["count"], i64::from(it.count)) {
-        return false;
-    }
-    // Data components: exact matches on the few the data uses.
-    let comps = &v["components"];
-    if let Some(p) = keyed(comps, "minecraft:potion_contents").and_then(Value::as_str)
-        && !it.potion.as_deref().is_some_and(|h| full(h) == full(p))
-    {
-        return false;
-    }
-    if let Some(d) = keyed(comps, "minecraft:damage").and_then(Value::as_u64)
-        && u64::from(it.damage) != d
-    {
-        return false;
-    }
-    let preds = &v["predicates"];
-    if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
-        for e in list {
-            let ok = it.enchantments.iter().any(|(id, lvl)| {
-                id_matches(&e["enchantments"], "enchantment", id, w)
-                    && range_i(&e["levels"], i64::from(*lvl))
-            });
-            if !ok {
-                return false;
-            }
-        }
-    }
-    if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
-        let damage = Value::Object(d.clone());
-        if !range_i(&damage["damage"], i64::from(it.damage)) {
-            return false;
-        }
-    }
-    // `CustomDataPredicate.matches`: typed subset matching of a projected
-    // stack snapshot. Unprojected consumers keep their unsupported behavior.
-    if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
-        && let Some(actual) = it.custom_data.as_ref()
-    {
-        let Ok(pattern @ sunrise_core::nbt::Tag::Compound(_)) =
-            crate::command::snbt::parse_fully(pattern)
-        else {
-            return false;
-        };
-        if !crate::nbt_path::compare_nbt(&pattern, Some(actual)) {
-            return false;
-        }
-    }
-    true
+    ItemTest::new(v).holds(&it.id, it.count, || it, w)
 }
 /// `LockCode.canUnlock`: a spectator opens any container; otherwise the
 /// player's main hand must match the lock's `ItemPredicate`. An empty hand
@@ -1314,8 +1366,9 @@ pub fn can_unlock(
     main_hand: Option<&ItemView>,
     w: &dyn World,
 ) -> bool {
-    let empty = ItemView::default();
-    spectator || item(lock, main_hand.unwrap_or(&empty), w)
+    let empty = ItemView::empty();
+    let held = main_hand.unwrap_or(&empty);
+    spectator || ItemTest::saved(lock).holds(&held.id, held.count, || held, w)
 }
 /// `BlockPredicate.matches(level, pos)`: nothing matches where the level is not loaded.
 pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
@@ -1347,11 +1400,33 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
             let nbt = w.block_entity_nbt(pos);
             let components = || {
                 nbt.as_ref()
-                    .map(crate::block_entity_item::collected_components)
+                    .map(|saved| w.block_entity_components(pos, saved))
             };
-            let tags = |registry: &str, tag: &str, id: &str| w.in_tag(registry, tag, id);
-            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &tags)
+            let world = MatchedWorld(w);
+            sunrise_world::loot::block_entity_matches(v, nbt.as_ref(), components, &world)
         })
+}
+
+/// What a component predicate asks beyond the matched components.
+struct MatchedWorld<'a>(&'a dyn World);
+
+impl sunrise_world::loot::item_predicates::PredicateWorld for MatchedWorld<'_> {
+    fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
+        self.0.in_tag(registry, tag, id)
+    }
+
+    fn stored(
+        &self,
+        id: &str,
+        patch: &[(String, Option<sunrise_core::nbt::Tag>)],
+    ) -> sunrise_core::nbt::Compound {
+        let prototype = self.0.item_components(&crate::items::ItemStack::new(id, 1));
+        sunrise_world::loot::copy::stack_components(Some(&prototype), patch)
+    }
+
+    fn potion_effects(&self, potion: &str) -> Vec<(String, i32, i32)> {
+        sunrise_game_data::potions::effects_of(potion)
+    }
 }
 
 /// `StatePropertiesPredicate` on either the world block or an event's `BLOCK_STATE`.
@@ -1582,12 +1657,15 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                 let slots = [
                     "mainhand", "offhand", "head", "chest", "legs", "feet", "body",
                 ];
-                slots.iter().enumerate().all(|(i, s)| {
-                    p[*s].is_null()
-                        || e.equipment[i]
-                            .as_ref()
-                            .is_some_and(|it| item(&p[*s], it, w))
-                })
+                // Only a living entity has equipment, and a slot without any holds the empty stack.
+                w.is_living(&e.kind)
+                    && slots.iter().enumerate().all(|(i, s)| {
+                        p[*s].is_null()
+                            || match &e.equipment[i] {
+                                Some(it) => item(&p[*s], it, w),
+                                None => item(&p[*s], &ItemView::empty(), w),
+                            }
+                    })
             }
             "minecraft:vehicle" => e
                 .vehicle
@@ -2938,6 +3016,181 @@ mod tests {
         // `unlocksWith(EMPTY)` too.
         let none = serde_json::json!({});
         assert!(can_unlock(&none, false, None, &Flat));
+        // A saved flag is a number.
+        let flag =
+            |on: i32| serde_json::json!({"predicates": {"firework_explosion": {"has_trail": on}}});
+        let star = |trail: bool| {
+            let patch = format!(
+                "{{\"minecraft:firework_explosion\":{{shape:\"star\",has_trail:{trail}}}}}"
+            );
+            let patch = sunrise_core::nbt::parse_snbt(&patch).unwrap().0;
+            let mut stack = crate::items::ItemStack::new("minecraft:firework_star", 1);
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&patch));
+            ItemView {
+                id: "minecraft:firework_star".into(),
+                count: 1,
+                stack: Some(stack),
+            }
+        };
+        for on in [0, 1, 2] {
+            for trail in [false, true] {
+                let opens = can_unlock(&flag(on), false, Some(&star(trail)), &Flat);
+                assert_eq!(opens, trail == (on != 0), "{on} {trail}");
+            }
+        }
+    }
+    /// `custom_data` is written as SNBT or as a JSON object.
+    #[test]
+    fn custom_data_predicate_reads_an_object_pattern() {
+        let view = |snbt: &str| {
+            let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+            let mut stack = crate::items::ItemStack::new("minecraft:stick", 1);
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&patch));
+            ItemView {
+                id: "minecraft:stick".into(),
+                count: 1,
+                stack: Some(stack),
+            }
+        };
+        let predicate = serde_json::json!({"predicates": {"custom_data": {"marked": 1}}});
+        assert!(!item(&predicate, &view("{}"), &Flat));
+        assert!(!item(
+            &predicate,
+            &view(r#"{"minecraft:custom_data":{marked:2b}}"#),
+            &Flat
+        ));
+        assert!(item(
+            &predicate,
+            &view(r#"{"minecraft:custom_data":{marked:1b}}"#),
+            &Flat
+        ));
+    }
+    /// A stack's view is built only for a predicate that reads its components.
+    #[test]
+    fn a_deferred_view_is_built_only_to_read_components() {
+        let held = ItemView {
+            id: "minecraft:stick".into(),
+            count: 2,
+            stack: Some(crate::items::ItemStack::new("minecraft:stick", 2)),
+        };
+        let built = std::cell::Cell::new(0);
+        let test = |predicate: serde_json::Value| {
+            let view = || {
+                built.set(built.get() + 1);
+                &held
+            };
+            ItemTest::new(&predicate).holds("minecraft:stick", 2, view, &Flat)
+        };
+        let reading = serde_json::json!({"components": {"damage": 1}});
+        assert!(test(
+            serde_json::json!({"items": "minecraft:stick", "count": 2})
+        ));
+        assert!(!test(
+            serde_json::json!({"items": "minecraft:apple", "components": {"damage": 1}})
+        ));
+        assert!(!test(
+            serde_json::json!({"count": 3, "components": {"damage": 1}})
+        ));
+        assert_eq!(built.get(), 0);
+        assert!(!test(reading));
+        assert_eq!(built.get(), 1);
+    }
+    /// Every component test counts, with or without its namespace; one that does not read holds for nothing.
+    #[test]
+    fn an_item_test_runs_every_component_test() {
+        let view = |snbt: &str| {
+            let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+            let mut stack = crate::items::ItemStack::new("minecraft:stick", 1);
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&patch));
+            ItemView {
+                id: "minecraft:stick".into(),
+                count: 1,
+                stack: Some(stack),
+            }
+        };
+        let bare = view("{}");
+        for (test, snbt) in [
+            (
+                "jukebox_playable",
+                r#"{"minecraft:jukebox_playable":"minecraft:cat"}"#,
+            ),
+            ("minecraft:unbreakable", r#"{"minecraft:unbreakable":{}}"#),
+            ("dyed_color", r#"{"minecraft:dyed_color":255}"#),
+        ] {
+            let predicate = serde_json::json!({"predicates": {test: {}}});
+            assert!(item(&predicate, &view(snbt), &Flat), "{test}");
+            assert!(!item(&predicate, &bare, &Flat), "{test}");
+        }
+        let unread = serde_json::json!({"predicates": {"damage": 3}});
+        assert!(!item(&unread, &bare, &Flat));
+    }
+    /// An empty slot holds the empty stack: a test may ask for no items.
+    #[test]
+    fn an_empty_equipment_slot_is_the_empty_stack() {
+        let bare = EntityView {
+            kind: "minecraft:zombie".into(),
+            ..Default::default()
+        };
+        let holds = |head: Value| {
+            let predicate = serde_json::json!({"minecraft:equipment": {"head": head}});
+            entity(&predicate, &bare, &Flat, [0.0; 3])
+        };
+        assert!(holds(serde_json::json!({})));
+        assert!(holds(serde_json::json!({"count": 0})));
+        assert!(!holds(serde_json::json!({"items": "minecraft:stone"})));
+        assert!(!holds(
+            serde_json::json!({"predicates": {"dyed_color": {}}})
+        ));
+    }
+    /// `ItemStack.getComponents` of an empty stack: an emptied slot matches no component test.
+    #[test]
+    fn an_empty_stack_has_no_components() {
+        let filter = serde_json::json!({"components": {"minecraft:max_stack_size": 64}});
+        let patch = sunrise_core::nbt::parse_snbt(r#"{"minecraft:max_stack_size":64}"#);
+        let patch = patch.unwrap().0;
+        for (id, count, holds) in [
+            ("minecraft:stone", 1, true),
+            ("minecraft:stone", 0, false),
+            ("minecraft:air", 0, false),
+            ("minecraft:air", 1, false),
+        ] {
+            let mut stack = crate::items::ItemStack::new(id, count);
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&patch));
+            let view = ItemView {
+                id: id.into(),
+                count,
+                stack: Some(stack),
+            };
+            assert_eq!(item(&filter, &view, &Flat), holds, "{count} {id}");
+        }
+    }
+    /// `DamagePredicate`: `durability` is `max_damage` less `damage`.
+    #[test]
+    fn damage_predicate_reads_both_bounds() {
+        let snbt = r#"{"minecraft:damage":3,"minecraft:max_damage":10}"#;
+        let patch = sunrise_core::nbt::parse_snbt(snbt).unwrap().0;
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        (held.damage, held.extra) = crate::item_data::decode_components(Some(&patch));
+        let sword = ItemView {
+            id: "minecraft:iron_sword".into(),
+            count: 1,
+            stack: Some(held),
+        };
+        let patch = sunrise_core::nbt::parse_snbt(r#"{"minecraft:max_damage":10L}"#);
+        let mut wide = sword.clone();
+        let held = wide.stack.as_mut().unwrap();
+        (held.damage, held.extra) = crate::item_data::decode_components(Some(&patch.unwrap().0));
+        held.damage = 3;
+        let seven = serde_json::json!({"predicates": {"damage": {"durability": 7}}});
+        assert!(item(&seven, &wide, &Flat), "a long max_damage is a number");
+        for (bounds, expected) in [
+            (serde_json::json!({"durability": 7, "damage": 3}), true),
+            (serde_json::json!({"durability": 10}), false),
+            (serde_json::json!({"durability": {"max": 6}}), false),
+        ] {
+            let predicate = serde_json::json!({"predicates": {"damage": bounds}});
+            assert_eq!(item(&predicate, &sword, &Flat), expected, "{predicate}");
+        }
     }
     /// `ItemPredicate`'s `components` and `predicates` are keyed by registry
     /// ids, so a key without a namespace is a `minecraft:` one. An unread key
@@ -2947,15 +3200,18 @@ mod tests {
         let potion = ItemView {
             id: "minecraft:potion".into(),
             count: 1,
-            potion: Some("minecraft:swiftness".into()),
-            ..Default::default()
+            stack: Some(
+                crate::items::ItemStack::new("minecraft:potion", 1)
+                    .with_potion("minecraft:swiftness"),
+            ),
         };
+        let mut held = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        held.damage = 3;
+        held.enchant("minecraft:sharpness", 2);
         let sword = ItemView {
             id: "minecraft:iron_sword".into(),
             count: 1,
-            damage: 3,
-            enchantments: vec![("minecraft:sharpness".into(), 2)],
-            ..Default::default()
+            stack: Some(held),
         };
         let cases = [
             (
@@ -4043,9 +4299,9 @@ mod tests {
     }
 
     /// A `#tag` in a reward's loot, a recipe trigger or the loot table trigger that is not bound
-    /// refuses the advancement (`HolderSetCodec.lookupTag`); a bound one and a plain id pass.
+    /// refuses the advancement (`HolderSetCodec.lookupTag`), and an id that is not there the load.
     #[test]
-    fn an_unbound_tag_in_loot_or_recipes_is_reported() {
+    fn an_unbound_tag_or_value_in_loot_or_recipes_is_reported() {
         let a = parse(
             "test:a",
             &serde_json::json!({"criteria": {
@@ -4053,20 +4309,27 @@ mod tests {
                 "crafted": {"trigger": "recipe_crafted", "conditions": {"recipes": "#kept"}},
                 "opened": {"trigger": "player_generates_container_loot",
                     "conditions": {"loot_tables": "#lost"}},
-                "plain": {"trigger": "recipe_unlocked", "conditions": {"recipes": "stick"}}
-            }, "rewards": {"loot": ["#minecraft:missing", "#kept", "test:table"]}}),
+                "plain": {"trigger": "recipe_unlocked", "conditions": {"recipes": "stick"}},
+                "listed": {"trigger": "recipe_crafted",
+                    "conditions": {"recipes": ["stick", "test:none"]}},
+                "by crafter": {"trigger": "crafter_recipe_crafted",
+                    "conditions": {"recipes": "test:nothing"}}
+            }, "rewards": {"loot": ["#minecraft:missing", "#kept", "test:table", "test:empty"],
+                "recipes": ["stick", "none"]}}),
         )
         .unwrap();
         let mut tree = Tree::default();
         tree.list.push(a);
-        let mut refused = tree.unbound_tags(|registry, tag| {
-            registry == "recipe" && tag == "minecraft:kept"
-                || registry == "loot_table" && tag == "minecraft:kept"
-        });
+        let mut refused = tree.unbound(
+            |_, tag| tag == "minecraft:kept",
+            |_, id| matches!(id, "minecraft:stick" | "test:table"),
+        );
         refused.sort();
         assert_eq!(
             refused,
             [
+                "Unbound values in registry loot_table: [test:empty]",
+                "Unbound values in registry recipe: [test:none, test:nothing]",
                 "advancement test:a: Missing tag: 'minecraft:gone' in 'recipe'",
                 "advancement test:a: Missing tag: 'minecraft:lost' in 'loot_table'",
                 "advancement test:a: Missing tag: 'minecraft:missing' in 'loot_table'",

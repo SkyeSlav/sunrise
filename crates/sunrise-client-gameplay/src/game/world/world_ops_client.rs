@@ -206,7 +206,7 @@ impl crate::game::ClientGame<'_> {
         let side = client_game_side!(lp; self, self.client_side_meta(&lp.common, &lp.pl));
 
         let mut scratch_gateways = Default::default();
-        let mut scratch_hoppers = HashMap::new();
+        let mut scratch_hoppers = sunrise_core::fast_hash::FxHashMap::default(); // LOOKUP
         let mut scratch_rand_sequences =
             sunrise_items::random_sequences::RandomSequences::default();
         let mut client_spill = sunrise_gameplay_common::game::spill_common::Spill::default();
@@ -250,6 +250,8 @@ impl crate::game::ClientGame<'_> {
             cake_probe: false,
             cake_requested: std::cell::Cell::new(false),
             cake_answer: None,
+            pending_tick_writes: std::cell::RefCell::new(Vec::new()),
+            dirty_tick_chunks: std::cell::RefCell::new(Vec::new()),
             api_level,
             level_key: sunrise_gameplay_common::game::transactions::LevelKey::of(&lp.common.lv),
             part_state_index: self.common.attachment_indexes.get(&dim),
@@ -571,27 +573,13 @@ impl crate::game::ClientGame<'_> {
                     .filter(|s| s.vanilla == sunrise_sim::entities::ExperienceOrb::DIMENSIONS)
                     .and_then(|s| s.size)
                     .unwrap_or(sunrise_sim::entities::ExperienceOrb::DIMENSIONS);
-                let mut entity: mod_api::EntityRenderState =
-                    mod_api::__private::built::EntityRenderState {
-                        id,
-                        partial,
-                        age: o.age as f32 + partial,
-                        yaw: rotation[0],
-                        pitch: rotation[1],
-                        position: at,
-                        size: [width, height],
-                        eye_height,
-                        distance_to_camera_sq: (glam::DVec3::from_array(at) - camera)
-                            .length_squared(),
-                        living: None,
-                        tnt_fuse: None,
-                        orb_value: Some(o.value),
-                        painting: None,
-                        item_frame: None,
-                        attachments: None,
-                        equipment: None,
-                    }
-                    .into();
+                let mut entity =
+                    mod_api::EntityRenderStateBuilder::new(id, partial, at, camera.to_array())
+                        .age(o.age as f32 + partial)
+                        .rotation(rotation[0], rotation[1])
+                        .size([width, height], eye_height)
+                        .payload(mod_api::EntityRenderPayload::experience_orb(o.value))
+                        .build();
                 self.apply_render_state_modifiers(
                     lp,
                     "minecraft:experience_orb",

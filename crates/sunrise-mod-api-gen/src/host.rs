@@ -2457,6 +2457,9 @@ mod tests {
             assert!(generated.contains(&format!(
                 "{common}::block_state_is_solid(&{common}::of(&self.g.common),state)"
             )));
+            assert!(generated.contains(&format!(
+                "{common}::block_state_can_occlude(&{common}::of(&self.g.common),state)"
+            )));
         }
     }
 

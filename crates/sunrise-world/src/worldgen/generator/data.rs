@@ -94,9 +94,6 @@ pub struct GeneratorData {
     pub(super) settings: BTreeMap<String, String>,   // LOOKUP
     pub(super) presets: BTreeMap<String, String>,    // LOOKUP
     pub(super) world_presets: BTreeMap<String, String>, // LOOKUP
-    /// Data packs' level stems (`dimension/<id>.json`), by dimension id:
-    /// they replace the world preset's.
-    pub(super) dimensions: BTreeMap<String, String>, // LOOKUP
     /// Data packs' dimension types (`dimension_type/<id>.json`), by id:
     /// they replace the vanilla ones' build ranges.
     pub(super) dimension_types: BTreeMap<String, String>, // LOOKUP
@@ -675,7 +672,6 @@ impl GeneratorData {
             rules: read_bundle(dir, ov, "rules")?,
             settings: read_bundle(dir, ov, "settings")?,
             world_presets: read_bundle(dir, ov, "world_presets")?,
-            dimensions: ov.apply(overrides::DIMENSIONS, BTreeMap::new()),
             dimension_types: ov.apply(overrides::DIMENSION_TYPES, BTreeMap::new()),
             warnings,
             presets,

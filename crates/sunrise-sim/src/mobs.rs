@@ -19,6 +19,7 @@ pub mod brain;
 pub mod breeze;
 pub mod camel;
 pub mod caravan;
+pub mod carrier;
 pub mod combat;
 pub mod control;
 pub mod conversion;
@@ -68,7 +69,8 @@ pub use mob_state::{MobFluids, MobGround};
 mod push;
 mod type_attributes;
 pub use neutral_anger::{
-    adopt_anger_end, anger_left, persistent_anger, resume_anger, settle_anger_end,
+    adopt_anger_end, anger_left, loaded_anger_target, name_loaded_target, persistent_anger,
+    resume_anger, settle_anger_end,
 };
 mod hit_attempt;
 mod knockback;
@@ -647,8 +649,8 @@ pub struct Extra {
     pub on_sleeper: bool,
     /// The chest contents of a donkey or mule (15 slots).
     pub items: Vec<Option<crate::items::ItemStack>>,
-    /// Occupied InventoryCarrier stacks: Piglin/trader (8 slots), Pillager (5).
-    pub inventory: Vec<crate::items::ItemStack>,
+    /// The piglin's, pillager's or wandering trader's `InventoryCarrier` slots.
+    pub inventory: carrier::CarrierInventory,
     /// `AbstractHorse.temper` of every equine (horses, llamas, camels).
     /// Loaded signed values are independent of the gameplay modification cap.
     pub equine_temper: i32,
@@ -2299,6 +2301,11 @@ impl Mob {
         let stack = self.equipment_stacks()[6].clone();
         self.extra.set_body_stack(None);
         stack
+    }
+
+    /// How many writes the hands and armour have taken: unequal across a hook means it wrote them.
+    pub fn equipment_writes(&self) -> u64 {
+        self.extra.equipment.writes()
     }
 
     /// Set the complete equipment stack by the protocol slot ordinal.

@@ -53,6 +53,13 @@ impl FluidStack {
             .as_deref()
             .is_some_and(|components| !components.as_nbt().is_empty())
     }
+    /// The ordinary fluid tooltip lines for a mod's own GUI, including edits from
+    /// `fluid_tooltip` listeners. The current advanced-tooltip option and local player are
+    /// passed to those listeners. Returns None when the client has no live world or the lines
+    /// cannot be represented.
+    pub fn tooltip(&self, host: &dyn crate::ClientHost) -> Option<Vec<(crate::Text, u32)>> {
+        crate::backend_of(host)?.fluid_resource_tooltip(self)
+    }
     /// NeoForge's `FluidStack.isSameFluidSameComponents`: the same id and the same components,
     /// an empty patch counting as none. Fills, merges and capacities ask it.
     pub fn same_fluid_same_components(&self, other: &Self) -> bool {
