@@ -1,0 +1,9 @@
+ids = [
+    "type:EntityRenderPayload.EndCrystal",
+    "type:EndCrystalRenderState",
+    "type:EndCrystalRenderState.show_bottom",
+    "type:EndCrystalRenderState.beam_target",
+    "handle:EntityRenderState::end_crystal",
+]
+why = "Adds the end crystal entity renderer route: the tagged EntityRenderPayload gains an EndCrystal variant carrying EndCrystalRenderState (show_bottom and beam_target), and EntityRenderState::end_crystal reads it. With no renderer or modifier registered the route does one relaxed atomic load and draws stock unchanged. A registered renderer draws in place of the crystal body; the respawn beam stays vanilla, and neither renderer nor modifiers run when the crystal assets are missing."
+migrate = "Additive public surface. Rebuild native mods against the new SDK; read the payload with EntityRenderState::end_crystal(). Existing renderers need no changes."
