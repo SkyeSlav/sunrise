@@ -508,10 +508,14 @@ pub trait CommandsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
             shown["count"] = s.count.into();
         }
         // ItemStackTemplate.fromNonEmptyStack keeps the stack's component patch.
-        if let Some(patch) = sunrise_items::item_data::encode_components(s, self.items())
-            && let Ok(components) = sunrise_core::json_nbt::tag_to_json(&patch)
-        {
-            shown["components"] = components;
+        // Server-only entries stay off client-bound hover text.
+        if let Some(mut patch) = sunrise_items::item_data::encode_components(s, self.items()) {
+            sunrise_protocol::item::custom::redact_server_only_patch(&mut patch);
+            if !matches!(&patch, Tag::Compound(entries) if entries.is_empty())
+                && let Ok(components) = sunrise_core::json_nbt::tag_to_json(&patch)
+            {
+                shown["components"] = components;
+            }
         }
         wrapped
             .with_color(self.stack_rarity_color(s))

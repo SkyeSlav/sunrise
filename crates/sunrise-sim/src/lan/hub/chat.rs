@@ -396,7 +396,8 @@ impl Hub {
 
     /// sendChatMessage of a system message: a disguised chat, to players
     /// who show chat.
-    pub fn send_disguised(&self, k: usize, message: Tag, chat_type: play::ChatTypeBound) {
+    pub fn send_disguised(&self, k: usize, mut message: Tag, chat_type: play::ChatTypeBound) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut message);
         let g = &self.guests[k];
         if g.info.chat_visibility == 0 {
             g.send(&C::DisguisedChat(play::DisguisedChat {
@@ -408,7 +409,8 @@ impl Hub {
 
     /// `PlayerList.broadcastSystemMessage` to everyone but `except`, whose
     /// copy travels with its command's captured output (as `/say`'s).
-    pub fn system_message_except(&self, content: Tag, except: u32) {
+    pub fn system_message_except(&self, mut content: Tag, except: u32) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut content);
         self.broadcast_except(
             except,
             &C::SystemChat(play::SystemChat {
@@ -553,7 +555,8 @@ pub(super) fn yellow_names(key: &str, names: Vec<Tag>) -> Tag {
 
 impl Hub {
     /// PlayerList.broadcastSystemMessage.
-    pub fn system_message(&self, content: Tag) {
+    pub fn system_message(&self, mut content: Tag) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut content);
         self.broadcast(&C::SystemChat(play::SystemChat {
             content,
             overlay: false,
@@ -561,7 +564,8 @@ impl Hub {
     }
     /// A system message for the guests `hears` picks by name
     /// (`PlayerList.broadcastSystemToTeam` and its kin).
-    pub fn system_message_to(&self, content: Tag, hears: impl Fn(&str) -> bool) {
+    pub fn system_message_to(&self, mut content: Tag, hears: impl Fn(&str) -> bool) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut content);
         let body = C::SystemChat(play::SystemChat {
             content,
             overlay: false,
@@ -572,7 +576,8 @@ impl Hub {
         }
     }
     /// `ServerPlayer.sendSystemMessage` to the guest with `uuid`, in any dimension.
-    pub fn system_message_to_player(&self, uuid: u128, content: Tag) {
+    pub fn system_message_to_player(&self, uuid: u128, mut content: Tag) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut content);
         let body = C::SystemChat(play::SystemChat {
             content,
             overlay: false,
@@ -583,7 +588,8 @@ impl Hub {
         }
     }
     /// `ServerPlayer.sendOverlayMessage` to every guest (the action bar).
-    pub fn overlay_message(&self, content: Tag) {
+    pub fn overlay_message(&self, mut content: Tag) {
+        sunrise_protocol::item::custom::redact_server_only_text(&mut content);
         self.broadcast(&C::SystemChat(play::SystemChat {
             content,
             overlay: true,

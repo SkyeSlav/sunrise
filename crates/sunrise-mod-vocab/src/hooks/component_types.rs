@@ -9,10 +9,12 @@ pub trait Hooks {
     ///
     /// [`crate::ComponentType::sync`] chooses the sync audience:
     /// [`crate::ComponentSync::Clients`], the default, syncs the value to clients that
-    /// negotiated custom component types; [`crate::ComponentSync::ServerOnly`] persists the
-    /// value but never sends it to a client. Both audiences persist the encoded tag in the
-    /// stack component patch, saved with the stack. Ordinary components take part in stack
-    /// equality and merging type for type, and the
+    /// negotiated custom component types; [`crate::ComponentSync::ServerOnly`] stays in the
+    /// known-component registry so persistence, parse, declared defaults, ingredients and
+    /// loot lookups accept the id, but gets no wire id and is never sent to a client.
+    /// Client-bound text redacts ServerOnly entries from hover and display patches. Both
+    /// audiences persist the encoded tag in the stack component patch, saved with the stack.
+    /// Ordinary components take part in stack equality and merging type for type, and the
     /// [`crate::ComponentType::per_stack_instance_identity`] opt-out is unchanged.
     ///
     /// Invalid and duplicate IDs, including IDs already used by built-in components, are

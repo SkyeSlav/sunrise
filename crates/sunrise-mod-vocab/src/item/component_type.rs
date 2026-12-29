@@ -18,9 +18,12 @@ pub enum ComponentSync {
     /// custom component types.
     #[default]
     Clients,
-    /// The value persists in the stack component patch and takes part in stack equality, but
-    /// the registration freeze gives it no wire id, so it is never sent to a client. A
-    /// client-side registration of the same id reads only values it set locally.
+    /// The value persists in the stack component patch and takes part in stack equality.
+    /// The registration freeze keeps it in the known-component registry so persistence,
+    /// parse, declared defaults, ingredients and loot lookups accept the id, but gives it
+    /// no wire id, so it is never sent to a client. Client-bound text redacts it from
+    /// hover and display patches. A client-side registration of the same id reads only
+    /// values it set locally.
     ServerOnly,
 }
 
@@ -29,8 +32,8 @@ pub enum ComponentSync {
 /// Use [`ComponentType::new`] (or `id.into()`) for an ordinary component type, and
 /// [`ComponentKey::registration`] for a typed registration that ties the id to a codec and a
 /// [`ComponentSync`] audience. The `sync` field picks whether the value syncs to clients that
-/// negotiated custom component types (`Clients`, the default) or persists and compares without
-/// crossing the wire (`ServerOnly`).
+/// negotiated custom component types (`Clients`, the default) or stays known for persistence,
+/// parse, defaults, ingredients and loot without crossing the wire (`ServerOnly`).
 ///
 /// Use [`ComponentType::per_stack_instance_identity`] when the component carries a per-stack
 /// instance identifier that must not prevent stacking or duplicate across split/clone copies.
@@ -70,8 +73,8 @@ impl ComponentType {
         self
     }
 
-    /// Keep this component's value on the server: persist and compare it, but never send it to
-    /// a client.
+    /// Keep this component's value on the server: persist, parse and compare it, but never
+    /// send it to a client.
     pub fn server_only(self) -> Self {
         self.sync(ComponentSync::ServerOnly)
     }
@@ -200,8 +203,8 @@ impl<T> ComponentKey<T> {
         self
     }
 
-    /// Keep this component's value on the server: persist and compare it, but never send it to
-    /// a client.
+    /// Keep this component's value on the server: persist, parse and compare it, but never
+    /// send it to a client.
     pub fn server_only(self) -> Self {
         self.sync(ComponentSync::ServerOnly)
     }

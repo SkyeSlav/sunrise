@@ -322,10 +322,12 @@ impl SidebarContents {
                 nbt::read_network(&bytes, limits).map_err(|_| TextFormError::Malformed)?;
             sunrise_world::component_value::source::text_from_tag(
                 &decoded,
-                &|id| sunrise_protocol::item::custom::id(id).is_some(),
+                &|id| sunrise_protocol::item::custom::known(id),
                 has_item,
             )
             .map_err(|_| TextFormError::Malformed)?;
+            let mut tag = tag;
+            sunrise_protocol::item::custom::redact_server_only_text(&mut tag);
             Ok(tag)
         }
 

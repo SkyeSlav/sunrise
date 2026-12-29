@@ -435,6 +435,8 @@ pub mod item_data_load;
 pub use item_data_load::{LoadRole, load_item_data};
 
 /// The built-in registries' names in ID order, with Sunrise's own data components.
+/// Custom names include both sync audiences so registration and item-data load
+/// treat server-only ids as known. Client registry sync still lists wire ids only.
 pub(in crate::game) fn builtin_registry_names(
     root: &Path,
 ) -> sunrise_game_data::Result<BTreeMap<String, Vec<String>>> {
@@ -444,7 +446,7 @@ pub(in crate::game) fn builtin_registry_names(
         .map(|(name, ids)| (name, ids.names))
         .collect();
     if let Some(types) = registries.get_mut("minecraft:data_component_type") {
-        types.extend(sunrise_protocol::item::custom::entries().map(|(_, name)| name.to_owned()));
+        types.extend(sunrise_protocol::item::custom::known_entries().map(str::to_owned));
     }
     Ok(registries)
 }
@@ -504,19 +506,21 @@ pub(in crate::game) fn builtin_registries(
 ///
 /// Every id is checked against invalid ids, built-in component names and duplicates across
 /// both audiences, in registration order, so one id is registered once whatever its sync.
-/// Returns the client-synced ids that get wire IDs and the ids that carry per-stack instance
-/// identity (either audience). Server-only ids are validated and keep their instance identity
-/// but stay off the wire: they get no wire id and are never sent to a client.
+/// Returns the client-synced ids that get wire IDs, the server-only ids that stay in the
+/// known registry without a wire id, and the ids that carry per-stack instance identity
+/// (either audience). Server-only ids persist, parse, and take part in defaults, ingredients
+/// and loot, but are never sent to a client.
 fn partition_component_registrations(
     entries: Vec<(mod_api::ComponentType, &'static str)>,
     builtin_names: &[String],
-) -> Result<(Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
     let mut seen =
         sunrise_core::fast_hash::FxHashMap::<String, &'static str>::with_capacity_and_hasher(
             entries.len(),
             Default::default(),
         ); // LOOKUP
     let mut wire_names = Vec::with_capacity(entries.len());
+    let mut server_only = Vec::new();
     let mut instance_identity = Vec::new();
     for (reg, mod_id) in entries {
         let id = reg.id;
@@ -540,16 +544,20 @@ fn partition_component_registrations(
         }
         if reg.sync == mod_api::ComponentSync::Clients {
             wire_names.push(id);
+        } else {
+            server_only.push(id);
         }
     }
-    Ok((wire_names, instance_identity))
+    Ok((wire_names, server_only, instance_identity))
 }
 
 /// Freeze native component IDs before reading content or opening a connection.
 /// Client-synced types get wire IDs after the built-in component IDs; server-only
-/// types are validated and persisted but get no wire ID, so they are never sent.
-/// With no mod registering any, nothing is installed, which every reader
-/// treats as no custom components, and `registries.json` isn't read.
+/// types join the known registry without a wire ID, so they persist and parse but
+/// are never sent. With no mod registering any, nothing is installed, which every
+/// reader treats as no custom components, and `registries.json` isn't read.
+/// Server-only registrations alone still install the known registry; client sync
+/// stays off until a Clients type is present.
 pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<()> {
     let mut entries = Vec::new();
     crate::game::native_hooks::native_component_types(&RegistrationContext::new(), &mut entries);
@@ -564,10 +572,10 @@ pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<
         .into_iter()
         .map(|entry| (entry.answer, entry.mod_id))
         .collect();
-    let (names, instance_identity) =
+    let (names, server_only, instance_identity) =
         partition_component_registrations(registrations, &types.names)?;
     let first = i32::try_from(types.names.len())?;
-    sunrise_protocol::item::custom::install(first, names)
+    sunrise_protocol::item::custom::install(first, names, server_only)
         .map_err(|error| format!("invalid native component registration: {error}"))?;
     sunrise_items::item_data::install_instance_identity_components(instance_identity);
     Ok(())
@@ -594,11 +602,15 @@ mod component_partition_tests {
                 "mymod",
             ),
         ];
-        let (wire_names, instance_identity) =
+        let (wire_names, server_only, instance_identity) =
             partition_component_registrations(entries, &[]).unwrap();
         assert_eq!(
             wire_names,
             vec!["mymod:synced".to_owned(), "mymod:client_id".to_owned()]
+        );
+        assert_eq!(
+            server_only,
+            vec!["mymod:secret".to_owned(), "mymod:id".to_owned()]
         );
         assert_eq!(
             instance_identity,

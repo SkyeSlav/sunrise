@@ -569,7 +569,7 @@ impl Codec<Tag> for TrustedCompound {
 /// them (`Hooks::component_types`), so text carrying an item with one (a `show_item` hover)
 /// decodes as vanilla's `DataComponentPatch.CODEC` does through the full component registry.
 fn native_component(id: &str) -> bool {
-    crate::item::custom::id(id).is_some()
+    crate::item::custom::known(id)
 }
 
 /// `ComponentSerialization.TRUSTED_STREAM_CODEC` and `TRUSTED_CONTEXT_FREE_STREAM_CODEC`:
