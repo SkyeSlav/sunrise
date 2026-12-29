@@ -8,20 +8,27 @@ use mod_api::{
     MaterialConditionType, MaterialDecodeContext, MaterialEvalContext, MaterialRule,
     MaterialRuleError, MaterialRuleRef, MaterialRuleType,
 };
+use std::any::Any;
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 use sunrise_world::registry::BlockStateId;
 use sunrise_world::worldgen::material_condition::MaterialCondition as EngineCondition;
+use sunrise_world::worldgen::material_condition::MaterialRule as EngineRule;
 use sunrise_world::worldgen::material_condition::mod_types::{
     ModMaterialCondition, ModMaterialConditionType, ModMaterialConditionTypes, ModMaterialDecode,
-    ModMaterialEvalContext, ModMaterialRule, ModMaterialRuleType, ModMaterialRuleTypes,
+    ModMaterialError, ModMaterialEvalContext, ModMaterialRule, ModMaterialRuleType,
+    ModMaterialRuleTypes,
 };
 
-fn config_to_tag(config: &serde_json::Value) -> Result<Tag, String> {
-    sunrise_core::json_nbt::json_to_tag(config).map_err(|e| e.to_string())
+fn boxed(error: impl std::error::Error + Send + Sync + 'static) -> ModMaterialError {
+    Box::new(error)
 }
 
-fn material_error(message: impl ToString) -> MaterialRuleError {
+fn material_error(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> MaterialRuleError {
+    MaterialRuleError::new(cause)
+}
+
+fn message_error(message: impl ToString) -> MaterialRuleError {
     MaterialRuleError::new(std::io::Error::other(message.to_string()))
 }
 
@@ -32,7 +39,7 @@ struct Decoding<'a> {
 impl Decoding<'_> {
     fn worker(&self) -> Result<&WorkerResources, MaterialRuleError> {
         self.worker
-            .ok_or_else(|| material_error("material block lookup needs prepared worker resources"))
+            .ok_or_else(|| message_error("material block lookup needs prepared worker resources"))
     }
 }
 impl MaterialDecodeContext for Decoding<'_> {
@@ -64,7 +71,7 @@ impl MaterialDecodeContext for Decoding<'_> {
         self.worker()?
             .index
             .to_api(id)
-            .map_err(|e| material_error(format!("invalid block state: {e:?}")))
+            .map_err(|e| message_error(format!("invalid block state: {e:?}")))
     }
     fn condition(&self, config: &Tag) -> Result<MaterialConditionRef, MaterialRuleError> {
         let value = sunrise_core::json_nbt::tag_to_json(config).map_err(material_error)?;
@@ -74,10 +81,13 @@ impl MaterialDecodeContext for Decoding<'_> {
             .map_err(material_error)?;
         Ok(condition_ref(condition))
     }
-    fn rule(&self, _config: &Tag) -> Result<MaterialRuleRef, MaterialRuleError> {
-        Err(material_error(
-            "nested material rule decode is not wired in this slice",
-        ))
+    fn rule(&self, config: &Tag) -> Result<MaterialRuleRef, MaterialRuleError> {
+        let value = sunrise_core::json_nbt::tag_to_json(config).map_err(material_error)?;
+        let rule = self
+            .engine
+            .rule(&value.to_string())
+            .map_err(material_error)?;
+        Ok(rule_ref(rule))
     }
 }
 
@@ -132,16 +142,38 @@ fn worker_for(context: &dyn ModMaterialDecode) -> Option<&WorkerResources> {
 }
 
 fn condition_ref(condition: EngineCondition) -> MaterialConditionRef {
-    let mod_condition = match &condition {
+    let condition = Arc::new(condition);
+    let mod_condition = match condition.as_ref() {
         EngineCondition::Mod { inner, .. } => {
-            let inner: &dyn std::any::Any = &**inner;
+            let inner: &dyn Any = &**inner;
             inner
                 .downcast_ref::<ModCondition>()
                 .map(|c| c.inner.clone())
         }
         _ => None,
     };
-    mod_api::__private::material_condition_ref(Arc::new(condition), mod_condition)
+    let payload: Arc<dyn Any + Send + Sync> = Arc::new(condition);
+    mod_api::__private::material_condition_ref(payload, mod_condition)
+}
+
+fn rule_ref(rule: EngineRule) -> MaterialRuleRef {
+    let rule = Arc::new(rule);
+    let mod_rule = match rule.as_ref() {
+        EngineRule::Mod { inner, .. } => {
+            let inner: &dyn Any = &**inner;
+            inner.downcast_ref::<ModRule>().map(|r| r.inner.clone())
+        }
+        EngineRule::Deferred(cell) => cell.filled().and_then(|filled| match filled {
+            EngineRule::Mod { inner, .. } => {
+                let inner: &dyn Any = &**inner;
+                inner.downcast_ref::<ModRule>().map(|r| r.inner.clone())
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    let payload: Arc<dyn Any + Send + Sync> = Arc::new(rule);
+    mod_api::__private::material_rule_ref(payload, mod_rule)
 }
 
 struct ConditionType {
@@ -152,17 +184,18 @@ impl ModMaterialConditionType for ConditionType {
         &self,
         config: &serde_json::Value,
         context: &dyn ModMaterialDecode,
-    ) -> Result<Arc<dyn ModMaterialCondition>, String> {
-        let tag = config_to_tag(config)?;
+    ) -> Result<Arc<dyn ModMaterialCondition>, ModMaterialError> {
+        let tag = sunrise_core::json_nbt::json_to_tag(config).map_err(boxed)?;
+        let worker = worker_for(context);
         let decoding = Decoding {
             engine: context,
-            worker: worker_for(context),
+            worker,
         };
-        let inner = self
-            .inner
-            .decode(&decoding, &tag)
-            .map_err(|e| e.to_string())?;
-        Ok(Arc::new(ModCondition { inner }))
+        let inner = self.inner.decode(&decoding, &tag).map_err(boxed)?;
+        Ok(Arc::new(ModCondition {
+            inner,
+            index: worker.map(|worker| worker.index.clone()),
+        }))
     }
 }
 
@@ -174,17 +207,14 @@ impl ModMaterialRuleType for RuleType {
         &self,
         config: &serde_json::Value,
         context: &dyn ModMaterialDecode,
-    ) -> Result<Arc<dyn ModMaterialRule>, String> {
-        let tag = config_to_tag(config)?;
+    ) -> Result<Arc<dyn ModMaterialRule>, ModMaterialError> {
+        let tag = sunrise_core::json_nbt::json_to_tag(config).map_err(boxed)?;
         let worker = worker_for(context);
         let decoding = Decoding {
             engine: context,
             worker,
         };
-        let inner = self
-            .inner
-            .decode(&decoding, &tag)
-            .map_err(|e| e.to_string())?;
+        let inner = self.inner.decode(&decoding, &tag).map_err(boxed)?;
         Ok(Arc::new(ModRule {
             inner,
             index: worker.map(|worker| worker.index.clone()),
@@ -192,14 +222,24 @@ impl ModMaterialRuleType for RuleType {
     }
 }
 
-#[derive(Debug)]
 struct ModCondition {
     inner: Arc<dyn MaterialCondition>,
+    index: Option<Arc<Index>>,
+}
+impl std::fmt::Debug for ModCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModCondition")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 impl ModMaterialCondition for ModCondition {
-    fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, String> {
-        let mut view = EvalView { inner: context };
-        self.inner.test(&mut view).map_err(|e| e.to_string())
+    fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+        let mut view = EvalView {
+            inner: context,
+            index: self.index.as_deref(),
+        };
+        self.inner.test(&mut view).map_err(boxed)
     }
 }
 
@@ -218,25 +258,29 @@ impl ModMaterialRule for ModRule {
     fn apply(
         &self,
         context: &mut dyn ModMaterialEvalContext,
-    ) -> Result<Option<BlockStateId>, String> {
-        let mut view = EvalView { inner: context };
-        let Some(state) = self.inner.apply(&mut view).map_err(|e| e.to_string())? else {
+    ) -> Result<Option<BlockStateId>, ModMaterialError> {
+        let mut view = EvalView {
+            inner: context,
+            index: self.index.as_deref(),
+        };
+        let Some(state) = self.inner.apply(&mut view).map_err(boxed)? else {
             return Ok(None);
         };
         let Some(index) = &self.index else {
-            return Err(
-                "mod material rule answered a block state without prepared worker resources".into(),
-            );
+            return Err(boxed(std::io::Error::other(
+                "mod material rule answered a block state without prepared worker resources",
+            )));
         };
         index
             .to_engine(state)
             .map(Some)
-            .map_err(|e| format!("invalid block state: {e:?}"))
+            .map_err(|e| boxed(std::io::Error::other(format!("invalid block state: {e:?}"))))
     }
 }
 
 struct EvalView<'a> {
     inner: &'a mut dyn ModMaterialEvalContext,
+    index: Option<&'a Index>,
 }
 impl MaterialEvalContext for EvalView<'_> {
     fn position(&self) -> [i32; 3] {
@@ -264,19 +308,36 @@ impl MaterialEvalContext for EvalView<'_> {
     }
     fn test_condition(
         &mut self,
-        _condition: &MaterialConditionRef,
+        condition: &MaterialConditionRef,
     ) -> Result<bool, MaterialRuleError> {
-        Err(material_error(
-            "nested material condition evaluation is not wired in this slice",
-        ))
+        let payload = mod_api::__private::material_condition_payload(condition);
+        let condition = payload
+            .downcast_ref::<Arc<EngineCondition>>()
+            .ok_or_else(|| {
+                message_error("nested material condition payload is not an engine condition")
+            })?;
+        self.inner.test_condition(condition).map_err(material_error)
     }
     fn apply_rule(
         &mut self,
-        _rule: &MaterialRuleRef,
+        rule: &MaterialRuleRef,
     ) -> Result<Option<BlockState>, MaterialRuleError> {
-        Err(material_error(
-            "nested material rule evaluation is not wired in this slice",
-        ))
+        let payload = mod_api::__private::material_rule_payload(rule);
+        let rule = payload
+            .downcast_ref::<Arc<EngineRule>>()
+            .ok_or_else(|| message_error("nested material rule payload is not an engine rule"))?;
+        let Some(state) = self.inner.apply_rule(rule).map_err(material_error)? else {
+            return Ok(None);
+        };
+        let Some(index) = self.index else {
+            return Err(message_error(
+                "nested material rule answered a block state without prepared worker resources",
+            ));
+        };
+        index
+            .to_api(state)
+            .map(Some)
+            .map_err(|e| message_error(format!("invalid block state: {e:?}")))
     }
 }
 

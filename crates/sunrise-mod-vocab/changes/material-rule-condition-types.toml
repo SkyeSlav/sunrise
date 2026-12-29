@@ -1,0 +1,14 @@
+ids = [
+    "trait:MaterialConditionType",
+    "trait:MaterialCondition",
+    "trait:MaterialRuleType",
+    "trait:MaterialRule",
+    "trait:MaterialDecodeContext",
+    "trait:MaterialEvalContext",
+    "type:MaterialConditionRef",
+    "type:MaterialRuleRef",
+    "type:MaterialRuleError",
+    "trait:MaterialRulesRegistrar",
+]
+why = "Adds mod material condition and rule types (#8731): Registrar::register_material_condition_type and register_material_rule_type register a MaterialConditionType or MaterialRuleType. Noise settings whose \"type\" names one decode through MaterialDecodeContext, which binds nested conditions and, from a rule type, nested rules of every vanilla kind, a named definition, and other mod types. A decoded MaterialCondition or MaterialRule then runs on the worldgen workers through MaterialEvalContext, including test_condition and apply_rule on a stored MaterialConditionRef or MaterialRuleRef. Mods that wrap vanilla surface kinds, or that decide a block from a nested sequence, needed it; data packs could only name vanilla's material types."
+migrate = "Additive: nothing to change."

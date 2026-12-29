@@ -20,7 +20,7 @@ pub use library::MaterialRuleLibrary;
 pub use noise::MaterialNoiseSources;
 use rule::CompiledRule;
 pub use rule::{BandRule, CeilingDepthBound, CompiledSurfaceRule, SurfaceFill, SurfaceVariants};
-pub use rule::{MaterialRule, MaterialRuleError};
+pub use rule::{DeferredMaterialRule, MaterialRule, MaterialRuleError};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -219,12 +219,14 @@ pub enum MaterialCondition {
         id: Box<str>,
         /// Decoded condition.
         inner: Arc<dyn mod_types::ModMaterialCondition>,
+        /// Original JSON entry, with `type` canonicalised to `id`.
+        config: Arc<serde_json::Value>,
     },
 }
 
 /// A fresh worker's revisions; conditions compiled before its first update hold the one before, which no update reaches.
 const FIRST_REVISION: i64 = i64::MIN + 1;
-struct Context<S> {
+struct Context<R: RandomSource, S> {
     surface: S,
     generation: WorldGenerationContext,
     column_revision: i64,
@@ -244,6 +246,9 @@ struct Context<S> {
     possible_biomes: Option<BTreeSet<String>>,      // LOOKUP
     biome: Option<Arc<str>>,
     biome_id: Option<u32>,
+    nested_conditions: BTreeMap<usize, (Arc<MaterialCondition>, Compiled<R>)>, // LOOKUP
+    nested_rules: BTreeMap<usize, (Arc<MaterialRule>, CompiledRule<R>)>,       // LOOKUP
+    nested_depth: usize,
 }
 struct CachedNoise {
     sampler: Arc<dyn Noise>,
@@ -251,7 +256,7 @@ struct CachedNoise {
     revision: i64,
     value: f64,
 }
-impl<S: MaterialSurfaceQueries> Context<S> {
+impl<R: RandomSource, S: MaterialSurfaceQueries> Context<R, S> {
     fn minimum_surface_level(&mut self) -> Result<i32, MaterialRuleError> {
         if self.minimum_revision != self.column_revision {
             // Vanilla stamps before sampling, including when sampling fails.
@@ -329,6 +334,80 @@ impl<S: MaterialSurfaceQueries> Context<S> {
                 .surface_secondary(self.position.x, self.position.z);
         }
         self.secondary
+    }
+    fn with_nested<T>(
+        &mut self,
+        eval: impl FnOnce(&mut Self) -> Result<T, MaterialRuleError>,
+    ) -> Result<T, MaterialRuleError> {
+        if self.nested_depth >= 256 {
+            return Err(MaterialRuleError::from_mod(std::io::Error::other(
+                "nested material evaluation depth",
+            )));
+        }
+        self.nested_depth += 1;
+        match eval(self) {
+            Ok(value) => {
+                self.nested_depth -= 1;
+                Ok(value)
+            }
+            Err(error) => {
+                self.nested_depth -= 1;
+                Err(error)
+            }
+        }
+    }
+    pub(super) fn test_nested_condition(
+        &mut self,
+        condition: &Arc<MaterialCondition>,
+        root: &R::Positional,
+    ) -> Result<bool, MaterialRuleError> {
+        self.with_nested(|context| {
+            let key = Arc::as_ptr(condition) as usize;
+            let hit = context
+                .nested_conditions
+                .get(&key)
+                .is_some_and(|(held, _)| Arc::ptr_eq(held, condition));
+            if !hit {
+                let compiled = Compiled::compile((**condition).clone(), root, context, 0)
+                    .map_err(MaterialRuleError::from_mod)?;
+                context
+                    .nested_conditions
+                    .insert(key, (condition.clone(), compiled));
+            }
+            let (held, mut compiled) = context
+                .nested_conditions
+                .remove(&key)
+                .expect("nested condition compiled above");
+            let result = compiled.test(context, root);
+            context.nested_conditions.insert(key, (held, compiled));
+            result
+        })
+    }
+    pub(super) fn apply_nested_rule(
+        &mut self,
+        rule: &Arc<MaterialRule>,
+        root: &R::Positional,
+    ) -> Result<Option<BlockStateId>, MaterialRuleError> {
+        self.with_nested(|context| {
+            let key = Arc::as_ptr(rule) as usize;
+            let hit = context
+                .nested_rules
+                .get(&key)
+                .is_some_and(|(held, _)| Arc::ptr_eq(held, rule));
+            if !hit {
+                let compiled = CompiledRule::compile((**rule).clone(), root, context, 0, &mut 0)
+                    .map_err(MaterialRuleError::from_mod)?;
+                context.nested_rules.insert(key, (rule.clone(), compiled));
+            }
+            let position = context.position;
+            let (held, mut compiled) = context
+                .nested_rules
+                .remove(&key)
+                .expect("nested rule compiled above");
+            let result = compiled.apply(position, context, root);
+            context.nested_rules.insert(key, (held, compiled));
+            result
+        })
     }
 }
 struct Compiled<R: RandomSource> {
@@ -507,7 +586,7 @@ impl<R: RandomSource> Compiled<R> {
     fn compile<S: MaterialSurfaceQueries>(
         condition: MaterialCondition,
         root: &R::Positional,
-        context: &mut Context<S>,
+        context: &mut Context<R, S>,
         depth: usize,
     ) -> Result<Self, DecodeError> {
         if depth >= 256 {
@@ -575,7 +654,7 @@ impl<R: RandomSource> Compiled<R> {
     /// bound `BiomeTag` both compile it.
     fn bind_biomes<S: MaterialSurfaceQueries>(
         names: Vec<String>,
-        context: &mut Context<S>,
+        context: &mut Context<R, S>,
     ) -> Result<Self, DecodeError> {
         let names = names
             .iter()
@@ -615,7 +694,8 @@ impl<R: RandomSource> Compiled<R> {
     }
     fn test<S: MaterialSurfaceQueries>(
         &mut self,
-        context: &mut Context<S>,
+        context: &mut Context<R, S>,
+        root: &R::Positional,
     ) -> Result<bool, MaterialRuleError> {
         if let Kind::Constant(value) = self.kind {
             return Ok(value);
@@ -639,7 +719,7 @@ impl<R: RandomSource> Compiled<R> {
             return Ok(value >= *min && value <= *max);
         }
         if let Kind::Not(child) = &mut self.kind {
-            return child.test(context).map(|value| !value);
+            return child.test(context, root).map(|value| !value);
         }
         let column = matches!(
             self.kind,
@@ -726,7 +806,7 @@ impl<R: RandomSource> Compiled<R> {
                         .wrapping_add(secondary)
             }
             Kind::Simple(MaterialCondition::Mod { inner, .. }) => {
-                mod_types::test_mod_condition(inner.as_ref(), context)?
+                mod_types::test_mod_condition(inner.as_ref(), context, root)?
             }
             Kind::Gradient { low, high, random } => {
                 let y = context.position.y;
@@ -752,7 +832,7 @@ impl<R: RandomSource> Compiled<R> {
 /// owned together; updates invalidate exactly the corresponding vanilla caches.
 pub struct MaterialConditions<R: RandomSource, S: MaterialSurfaceQueries> {
     root: R::Positional,
-    context: Context<S>,
+    context: Context<R, S>,
     conditions: Vec<Compiled<R>>,
     rules: Vec<CompiledRule<R>>,
     /// The rule `add_shared_rule` lent from its `CompiledSurfaceRule`, until `finish_shared` returns it.
@@ -794,6 +874,9 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
                 possible_biomes,
                 biome: None,
                 biome_id: None,
+                nested_conditions: BTreeMap::new(),
+                nested_rules: BTreeMap::new(),
+                nested_depth: 0,
             },
             conditions: Vec::new(),
             rules: Vec::new(),
@@ -832,7 +915,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         self.conditions
             .get_mut(index)
             .ok_or(MaterialRuleError::UnknownCondition)?
-            .test(&mut self.context)
+            .test(&mut self.context, &self.root)
     }
     /// Direct biome lookup for the outer column scan, independent of condition caching.
     pub fn biome_at(&mut self, position: BlockPos) -> Result<Option<Arc<str>>, MaterialRuleError> {

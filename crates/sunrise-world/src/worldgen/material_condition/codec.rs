@@ -6,6 +6,7 @@ use crate::worldgen::{
 use serde_json::{Value, value::RawValue};
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -108,13 +109,17 @@ impl MaterialConditionRegistry {
         if definitions.len() > 8192 {
             return Err(DecodeError::Field("material registry size"));
         }
-        let mut loader = Loader {
-            biomes,
-            ..Loader::default()
+        let session = ConditionSession {
+            loader: RefCell::new(Loader {
+                biomes,
+                ..Loader::default()
+            }),
         };
         // ORDER-FREE: sorted keys
         for (name, json) in definitions {
-            if loader
+            if session
+                .loader
+                .borrow_mut()
                 .definitions
                 .insert(identifier(name)?, serde_json::from_str(json)?)
                 .is_some()
@@ -122,11 +127,18 @@ impl MaterialConditionRegistry {
                 return Err(DecodeError::Field("duplicate material condition"));
             }
         }
-        let names: Vec<_> = loader.definitions.keys().cloned().collect(); // ORDER-FREE: sorted keys
+        let names: Vec<_> = session
+            .loader
+            .borrow()
+            .definitions
+            .keys()
+            .cloned()
+            .collect(); // ORDER-FREE: sorted keys
         // ORDER-FREE: sorted keys
         for name in names {
-            loader.resolve(&name, 0)?;
+            session.resolve(&name, 0)?;
         }
+        let loader = session.loader.into_inner();
         Ok(Self {
             values: loader.values.into_owned(),
             biomes: loader.biomes,
@@ -136,10 +148,12 @@ impl MaterialConditionRegistry {
         let raw: Box<RawValue> = serde_json::from_str(json)?;
         // Borrowed: an inline condition only reads the accepted registry, and a decode has no
         // definitions of its own to resolve into it.
-        Loader {
-            values: Cow::Borrowed(&self.values),
-            biomes: self.biomes.clone(),
-            ..Loader::default()
+        ConditionSession {
+            loader: RefCell::new(Loader {
+                values: Cow::Borrowed(&self.values),
+                biomes: self.biomes.clone(),
+                ..Loader::default()
+            }),
         }
         .node(&raw, 0)
     }
@@ -170,34 +184,50 @@ struct Loader<'a> {
     biomes: Option<Arc<BiomeCatalog>>,
     nodes: usize,
 }
-impl Loader<'_> {
-    fn resolve(&mut self, name: &str, depth: usize) -> Result<Arc<MaterialCondition>, DecodeError> {
+pub(super) struct ConditionSession<'a> {
+    loader: RefCell<Loader<'a>>,
+}
+impl ConditionSession<'_> {
+    fn resolve(&self, name: &str, depth: usize) -> Result<Arc<MaterialCondition>, DecodeError> {
         if depth >= 256 {
             return Err(DecodeError::Field("material condition depth"));
         }
-        if let Some(value) = self.values.get(name) {
-            return Ok(value.clone());
+        let existing = self.loader.borrow().values.get(name).cloned();
+        if let Some(value) = existing {
+            return Ok(value);
         }
-        if !self.active.insert(name.to_owned()) {
-            return Err(DecodeError::Field("cyclic material condition"));
+        {
+            let mut loader = self.loader.borrow_mut();
+            if !loader.active.insert(name.to_owned()) {
+                return Err(DecodeError::Field("cyclic material condition"));
+            }
         }
-        let json = self
-            .definitions
-            .get(name)
-            .ok_or(DecodeError::Field("missing material condition"))?
-            .clone();
+        let json = self.loader.borrow().definitions.get(name).cloned();
+        let Some(json) = json else {
+            self.loader.borrow_mut().active.remove(name);
+            return Err(DecodeError::Field("missing material condition"));
+        };
         if !json.get().starts_with('{') {
+            self.loader.borrow_mut().active.remove(name);
             return Err(DecodeError::Field("material definition must be direct"));
         }
-        let value = Arc::new(self.node(&json, depth + 1)?);
-        self.active.remove(name);
-        self.values.to_mut().insert(name.to_owned(), value.clone());
+        let decoded = self.node(&json, depth + 1);
+        let mut loader = self.loader.borrow_mut();
+        loader.active.remove(name);
+        let value = Arc::new(decoded?);
+        loader
+            .values
+            .to_mut()
+            .insert(name.to_owned(), value.clone());
         Ok(value)
     }
-    fn node(&mut self, raw: &RawValue, depth: usize) -> Result<MaterialCondition, DecodeError> {
-        self.nodes += 1;
-        if depth >= 256 || self.nodes > 65536 {
-            return Err(DecodeError::Field("material condition size"));
+    fn node(&self, raw: &RawValue, depth: usize) -> Result<MaterialCondition, DecodeError> {
+        {
+            let mut loader = self.loader.borrow_mut();
+            loader.nodes += 1;
+            if depth >= 256 || loader.nodes > 65536 {
+                return Err(DecodeError::Field("material condition size"));
+            }
         }
         if raw.get().starts_with('"') {
             let name = identifier(&serde_json::from_str::<String>(raw.get())?)?;
@@ -240,8 +270,10 @@ impl Loader<'_> {
             "minecraft:above_preliminary_surface" => MaterialCondition::AbovePreliminarySurface,
             "minecraft:biome" => {
                 let catalog = self
+                    .loader
+                    .borrow()
                     .biomes
-                    .as_ref()
+                    .clone()
                     .ok_or(DecodeError::Field("missing biome catalog"))?;
                 let raw = required(&object, "biome_is")?;
                 let names: Vec<String> = if raw.get().starts_with('"') {
@@ -315,9 +347,16 @@ impl Loader<'_> {
             )),
             other => {
                 let value: serde_json::Value = serde_json::from_str(raw.get())?;
-                return super::mod_types::decode_mod_condition(other, &value, None);
+                let scope = super::mod_types::MaterialDecodeScope::new(None, Some(self), None);
+                return super::mod_types::decode_mod_condition(other, &value, &scope);
             }
         })
+    }
+}
+impl super::mod_types::NestedConditionDecode for ConditionSession<'_> {
+    fn decode_nested_condition(&self, json: &str) -> Result<MaterialCondition, DecodeError> {
+        let raw: Box<RawValue> = serde_json::from_str(json)?;
+        self.node(&raw, 0)
     }
 }
 impl MaterialCondition {
@@ -435,7 +474,13 @@ impl MaterialCondition {
                 return Err(DecodeError::Field("condition requires direct encoding"));
             }
             Self::Reference(reference) => Value::String(reference.name.clone()),
-            Self::Mod { id, .. } => serde_json::json!({"type": id.as_ref()}),
+            Self::Mod { id, config, .. } => {
+                let mut value = (**config).clone();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("type".into(), serde_json::Value::String(id.to_string()));
+                }
+                value
+            }
         })
     }
 }

@@ -30,10 +30,11 @@ pub struct MaterialRuleError {
 }
 impl MaterialRuleError {
     /// Preserve the original error for [`std::error::Error::source`].
+    /// A boxed cause is stored as-is so its source chain stays intact.
     /// For a standalone message, use `std::io::Error::other(message)`.
-    pub fn new(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+    pub fn new(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
-            source: Box::new(cause),
+            source: cause.into(),
         }
     }
 }
@@ -87,6 +88,15 @@ pub trait MaterialRuleType: Send + Sync + 'static {
 /// every block a loaded mod declared. An id no such block has is refused. The
 /// decode context does not keep a separate "declared by this mod" list: an
 /// undeclared id is unknown to the registry and refuses the same way.
+///
+/// A condition type's decode context has nested [`Self::condition`] against
+/// the condition definitions being loaded, including forward references, and
+/// [`Self::rule`] for rule kinds that need neither block lookup nor the rule
+/// library (`minecraft:bandlands`, `minecraft:sequence`, `minecraft:condition`,
+/// and mod rules whose own decode needs no blocks). Kinds that need a missing
+/// lookup refuse, naming what is unavailable. A rule type's decode context
+/// keeps full nested decode, including named rule definitions and
+/// `minecraft:ore_vein`.
 pub trait MaterialDecodeContext {
     /// Immutable, load-owned block metadata.
     fn metadata(&self) -> &dyn BlockMetadata;
@@ -100,8 +110,13 @@ pub trait MaterialDecodeContext {
     /// Returns `Err` for a missing or unknown block ID.
     fn decode_block_state(&self, config: &Tag) -> Result<BlockState, MaterialRuleError>;
     /// Decode a nested material condition of any type, vanilla's or a mod's.
+    /// Named condition references resolve against the definitions being loaded,
+    /// including forward references. A cycle through a mod condition refuses.
     fn condition(&self, config: &Tag) -> Result<MaterialConditionRef, MaterialRuleError>;
-    /// Decode a nested material rule of any type, vanilla's or a mod's.
+    /// Decode a nested material rule. A rule type's context accepts every
+    /// vanilla kind, a named rule definition, and mod rules. A condition
+    /// type's context accepts kinds that need neither block lookup nor the
+    /// rule library, and refuses the rest, naming what is unavailable.
     fn rule(&self, config: &Tag) -> Result<MaterialRuleRef, MaterialRuleError>;
 }
 
@@ -128,12 +143,18 @@ pub trait MaterialEvalContext {
     fn noise(&mut self, name: &str, is_3d: bool) -> Option<f64>;
     /// Vanilla's `surface_depth` of the current column.
     fn surface_depth(&mut self) -> i32;
-    /// Evaluate a decoded nested condition.
+    /// Evaluate a decoded nested condition at the current position. The
+    /// nested form compiles on first use against this worker and reuses that
+    /// compiled form later, including vertical-gradient randomness from the
+    /// worker's root positional random. Returning `Err` fails this evaluation.
     fn test_condition(
         &mut self,
         condition: &MaterialConditionRef,
     ) -> Result<bool, MaterialRuleError>;
-    /// Evaluate a decoded nested rule. `None` falls through.
+    /// Evaluate a decoded nested rule at the current position. `None` falls
+    /// through. Nested `minecraft:ore_vein` binds its densities on first use
+    /// through the same surface queries a top-level vein uses. Returning `Err`
+    /// fails this evaluation.
     fn apply_rule(
         &mut self,
         rule: &MaterialRuleRef,

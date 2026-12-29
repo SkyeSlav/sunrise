@@ -13,6 +13,28 @@ use sunrise_core::{
     random::{PositionalRandom, RandomSource},
 };
 
+/// A nested rule decoded while [`super::MaterialRuleLibrary`] is still loading.
+/// The library fills `rule` once density roots compile. Compiling or applying
+/// an unfilled cell is an error.
+#[derive(Debug, Default)]
+pub struct DeferredMaterialRule {
+    rule: std::sync::OnceLock<MaterialRule>,
+}
+impl DeferredMaterialRule {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rule: std::sync::OnceLock::new(),
+        })
+    }
+    pub(crate) fn fill(&self, rule: MaterialRule) {
+        let _ = self.rule.set(rule);
+    }
+    /// The compiled rule, once the library has filled this cell.
+    pub fn filled(&self) -> Option<&MaterialRule> {
+        self.rule.get()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum MaterialRule {
     Block(BlockStateId),
@@ -45,13 +67,15 @@ pub enum MaterialRule {
         /// Decoded rule.
         inner: Arc<dyn super::mod_types::ModMaterialRule>,
     },
+    /// Nested decode during library load; filled once densities compile.
+    Deferred(Arc<DeferredMaterialRule>),
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum MaterialRuleError {
     UnknownRule,
     UnknownCondition,
     /// A mod material condition or rule failed.
-    Mod,
+    Mod(Arc<dyn std::error::Error + Send + Sync>),
     MissingBiomeProvider,
     BiomeQueryFailed,
     MissingBiome,
@@ -61,27 +85,75 @@ pub enum MaterialRuleError {
     Density(sunrise_core::density::SampleError),
     InvalidBandIndex,
 }
-impl std::fmt::Display for MaterialRuleError {
+impl std::fmt::Debug for MaterialRuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Self::Density(error) = self {
-            return error.fmt(f);
+        match self {
+            Self::UnknownRule => f.write_str("UnknownRule"),
+            Self::UnknownCondition => f.write_str("UnknownCondition"),
+            Self::Mod(cause) => f.debug_tuple("Mod").field(&cause.to_string()).finish(),
+            Self::MissingBiomeProvider => f.write_str("MissingBiomeProvider"),
+            Self::BiomeQueryFailed => f.write_str("BiomeQueryFailed"),
+            Self::MissingBiome => f.write_str("MissingBiome"),
+            Self::CachedConditionUnavailable => f.write_str("CachedConditionUnavailable"),
+            Self::MissingBandProvider => f.write_str("MissingBandProvider"),
+            Self::MissingDensityProvider => f.write_str("MissingDensityProvider"),
+            Self::Density(error) => f.debug_tuple("Density").field(error).finish(),
+            Self::InvalidBandIndex => f.write_str("InvalidBandIndex"),
         }
-        f.write_str(match self {
-            Self::Density(_) => unreachable!(),
-            Self::MissingDensityProvider => "missing material density provider",
-            Self::UnknownRule => "unknown material rule",
-            Self::UnknownCondition => "unknown material condition",
-            Self::Mod => "mod material condition or rule failed",
-            Self::MissingBiomeProvider => "missing material biome provider",
-            Self::BiomeQueryFailed => "material biome lookup failed",
-            Self::MissingBiome => "material position has no biome",
-            Self::CachedConditionUnavailable => "condition was updated without a cached result",
-            Self::MissingBandProvider => "missing material band provider",
-            Self::InvalidBandIndex => "negative material band index",
-        })
     }
 }
-impl std::error::Error for MaterialRuleError {}
+impl PartialEq for MaterialRuleError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UnknownRule, Self::UnknownRule)
+            | (Self::UnknownCondition, Self::UnknownCondition)
+            | (Self::MissingBiomeProvider, Self::MissingBiomeProvider)
+            | (Self::BiomeQueryFailed, Self::BiomeQueryFailed)
+            | (Self::MissingBiome, Self::MissingBiome)
+            | (Self::CachedConditionUnavailable, Self::CachedConditionUnavailable)
+            | (Self::MissingBandProvider, Self::MissingBandProvider)
+            | (Self::MissingDensityProvider, Self::MissingDensityProvider)
+            | (Self::InvalidBandIndex, Self::InvalidBandIndex) => true,
+            (Self::Density(left), Self::Density(right)) => left == right,
+            (Self::Mod(left), Self::Mod(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+impl Eq for MaterialRuleError {}
+impl std::fmt::Display for MaterialRuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Density(error) => error.fmt(f),
+            Self::Mod(cause) => write!(f, "mod material condition or rule failed: {cause}"),
+            Self::MissingDensityProvider => f.write_str("missing material density provider"),
+            Self::UnknownRule => f.write_str("unknown material rule"),
+            Self::UnknownCondition => f.write_str("unknown material condition"),
+            Self::MissingBiomeProvider => f.write_str("missing material biome provider"),
+            Self::BiomeQueryFailed => f.write_str("material biome lookup failed"),
+            Self::MissingBiome => f.write_str("material position has no biome"),
+            Self::CachedConditionUnavailable => {
+                f.write_str("condition was updated without a cached result")
+            }
+            Self::MissingBandProvider => f.write_str("missing material band provider"),
+            Self::InvalidBandIndex => f.write_str("negative material band index"),
+        }
+    }
+}
+impl std::error::Error for MaterialRuleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Density(error) => Some(error),
+            Self::Mod(cause) => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
+impl MaterialRuleError {
+    pub(crate) fn from_mod(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Mod(Arc::new(cause))
+    }
+}
 impl From<sunrise_core::density::SampleError> for MaterialRuleError {
     fn from(error: sunrise_core::density::SampleError) -> Self {
         Self::Density(error)
@@ -107,10 +179,10 @@ pub(super) enum CompiledRule<R: RandomSource> {
     Mod(Arc<dyn super::mod_types::ModMaterialRule>),
 }
 impl<R: RandomSource> CompiledRule<R> {
-    fn compile<S: MaterialSurfaceQueries>(
+    pub(super) fn compile<S: MaterialSurfaceQueries>(
         rule: MaterialRule,
         root: &R::Positional,
-        context: &mut Context<S>,
+        context: &mut Context<R, S>,
         depth: usize,
         nodes: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -122,6 +194,12 @@ impl<R: RandomSource> CompiledRule<R> {
             MaterialRule::Block(block) => Self::Block(block),
             MaterialRule::Reference(value) => {
                 return Self::compile((*value).clone(), root, context, depth + 1, nodes);
+            }
+            MaterialRule::Deferred(cell) => {
+                let filled = cell
+                    .filled()
+                    .ok_or(DecodeError::Field("unfilled nested material rule"))?;
+                return Self::compile(filled.clone(), root, context, depth + 1, nodes);
             }
             MaterialRule::OreVein {
                 ore,
@@ -179,10 +257,11 @@ impl<R: RandomSource> CompiledRule<R> {
             }
         })
     }
-    fn apply<S: MaterialSurfaceQueries>(
+    pub(super) fn apply<S: MaterialSurfaceQueries>(
         &mut self,
         position: BlockPos,
-        context: &mut Context<S>,
+        context: &mut Context<R, S>,
+        root: &R::Positional,
     ) -> Result<Option<BlockStateId>, MaterialRuleError> {
         match self {
             Self::Empty => Ok(None),
@@ -221,10 +300,10 @@ impl<R: RandomSource> CompiledRule<R> {
                 }
             }
             Self::Bandlands => context.surface.band(position).map(Some),
-            Self::Mod(inner) => super::mod_types::apply_mod_rule(inner.as_ref(), context),
+            Self::Mod(inner) => super::mod_types::apply_mod_rule(inner.as_ref(), context, root),
             Self::Condition { condition, rule } => {
-                if condition.test(context)? {
-                    rule.apply(position, context)
+                if condition.test(context, root)? {
+                    rule.apply(position, context, root)
                 } else {
                     Ok(None)
                 }
@@ -235,14 +314,14 @@ impl<R: RandomSource> CompiledRule<R> {
                     // condition, so this saves a call and a dispatch each.
                     let child = match child {
                         Self::Condition { condition, rule } => {
-                            if !condition.test(context)? {
+                            if !condition.test(context, root)? {
                                 continue;
                             }
                             &mut **rule
                         }
                         child => child,
                     };
-                    if let Some(block) = child.apply(position, context)? {
+                    if let Some(block) = child.apply(position, context, root)? {
                         return Ok(Some(block));
                     }
                 }
@@ -469,6 +548,10 @@ impl MaterialRule {
         }
         match self {
             Self::Block(_) | Self::Bandlands | Self::Mod { .. } => i32::MIN,
+            Self::Deferred(cell) => match cell.filled() {
+                Some(rule) => rule.ore_vein_top_within(depth + 1, nodes),
+                None => i32::MAX,
+            },
             Self::Reference(rule) => rule.ore_vein_top_within(depth + 1, nodes),
             Self::OreVein {
                 positive_y: [low, high],
@@ -528,6 +611,16 @@ impl MaterialRule {
         }
         match self {
             Self::Block(_) | Self::Bandlands | Self::OreVein { .. } | Self::Mod { .. } => true,
+            Self::Deferred(cell) => match cell.filled() {
+                Some(rule) => rule.collect_ceiling_bound(
+                    depth + 1,
+                    nodes,
+                    has_ceiling,
+                    max_fixed,
+                    max_with_depth,
+                ),
+                None => false,
+            },
             Self::Reference(rule) => {
                 rule.collect_ceiling_bound(depth + 1, nodes, has_ceiling, max_fixed, max_with_depth)
             }
@@ -834,6 +927,11 @@ type DensityBinding = (Arc<dyn DensitySampler>, bool, [i32; 2]);
 fn density_bindings(rule: &MaterialRule, out: &mut Vec<DensityBinding>) {
     match rule {
         MaterialRule::Reference(value) => density_bindings(value, out),
+        MaterialRule::Deferred(cell) => {
+            if let Some(rule) = cell.filled() {
+                density_bindings(rule, out);
+            }
+        }
         MaterialRule::OreVein {
             density,
             richness,
@@ -1024,7 +1122,7 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         self.rules
             .get_mut(index)
             .ok_or(MaterialRuleError::UnknownRule)?
-            .apply(position, &mut self.context)
+            .apply(position, &mut self.context, &self.root)
     }
 }
 
