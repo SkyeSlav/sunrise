@@ -373,7 +373,8 @@ impl ModsScreen {
                 }),
                 status,
                 note,
-                udp_socket_declared: info.is_some_and(|i| i.udp_socket_declared),
+                udp_socket_declared: crate::options_ui::sunrise_extras()
+                    && info.is_some_and(|i| i.udp_socket_declared),
                 udp_socket_permission: mods.udp_socket_permission(&installed.id),
             });
         }
@@ -481,6 +482,7 @@ impl ModsScreen {
     }
     /// The selected mod's UDP permission button, when it declared the capability.
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
     pub(crate) fn udp_permission_button_rect(&self, m: &Measure) -> Option<[i32; 4]> {
         let e = self.current()?;
         if !e.udp_socket_declared {
@@ -494,6 +496,7 @@ impl ModsScreen {
         Some([g.panel[0], g.panel[1] + placed.y, width, CONTROL_H])
     }
     #[cfg(test)]
+    #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
     pub(crate) fn current_udp_permission(&self) -> Option<Option<bool>> {
         self.current().map(|e| e.udp_socket_permission)
     }
@@ -1447,6 +1450,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sunrise-extras")]
     #[test]
     fn a_declared_mod_shows_the_udp_permission_button() {
         let language = crate::lang::Language::of(

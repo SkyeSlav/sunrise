@@ -4,9 +4,10 @@
 //! One datagram per send, no stream framing and no payload inspection: the mod owns its protocol.
 //! A send larger than [`MAX_UDP_DATAGRAM`] is refused, [`poll`](UdpSocketRef::poll) returns at most
 //! [`MAX_UDP_POLL`] datagrams per call, one owner holds at most [`MAX_UDP_SOCKETS_PER_MOD`] open
-//! sockets, and the registry holds at most [`MAX_UDP_SOCKETS_TOTAL`] open sockets and
-//! [`MAX_UDP_SENDS_PER_SECOND`] sends per second. Sockets are tracked weakly per owner by
-//! [`UdpSocketRegistry`], so leaving can close every socket of every owner.
+//! sockets, and the registry holds at most [`MAX_UDP_SOCKETS_TOTAL`] open sockets,
+//! [`MAX_UDP_SENDS_PER_SECOND`] sends per second, and [`MAX_UDP_RESOLVE_THREADS`] hostname lookups
+//! in flight. Sockets are tracked weakly per owner by [`UdpSocketRegistry`], so leaving can close
+//! every socket of every owner.
 //! A vanilla build without `sunrise-extras` compiles no socket implementation: open refuses
 //! [`UdpRefusal::Unavailable`].
 use std::{
@@ -14,7 +15,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,7 +23,7 @@ use std::{
 #[cfg(feature = "sunrise-extras")]
 use std::{
     io,
-    net::{IpAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket},
 };
 
 /// The largest datagram payload, in bytes, that [`UdpSocketRef::send_to`] accepts and [`UdpSocketRef::poll`] returns.
@@ -35,19 +36,22 @@ pub const MAX_UDP_SOCKETS_PER_MOD: usize = 4;
 pub const MAX_UDP_SOCKETS_TOTAL: usize = 16;
 /// The most datagrams the registry may send in one second, across every owner.
 pub const MAX_UDP_SENDS_PER_SECOND: usize = 1024;
+/// The most hostname lookups the registry may run at once, across every owner.
+pub const MAX_UDP_RESOLVE_THREADS: usize = 16;
 
 /// How long a failed hostname lookup stays cached before the next send starts another lookup.
 #[cfg(feature = "sunrise-extras")]
 const RESOLVE_FAILURE_TTL: Duration = Duration::from_secs(1);
-/// Receive buffer one byte larger than [`MAX_UDP_DATAGRAM`], enough to detect truncation; the OS discards the remainder.
+/// Receive buffer sized for a full UDP datagram: Windows fails the receive when the buffer is smaller than the datagram, so poll reads into this and truncates to [`MAX_UDP_DATAGRAM`] in code.
 #[cfg(feature = "sunrise-extras")]
-const RECV_BUF: usize = MAX_UDP_DATAGRAM + 1;
+const RECV_BUF: usize = 65536;
 
 /// One datagram received by [`UdpSocketRef::poll`], with the address it came from.
 // no wire: received datagrams are read locally by the owning client mod
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UdpDatagram {
-    /// The source address the datagram was received from.
+    /// The source address the datagram was received from, with an IPv4-mapped IPv6 address reported as IPv4.
     pub source: SocketAddr,
     /// The datagram payload, at most [`MAX_UDP_DATAGRAM`] bytes.
     pub payload: Vec<u8>,
@@ -82,7 +86,7 @@ pub enum UdpRefusal {
     Unresolvable,
     /// A hostname lookup is in flight; retry the send later.
     Resolving,
-    /// The registry already sent [`MAX_UDP_SENDS_PER_SECOND`] datagrams in the current second.
+    /// The registry already sent [`MAX_UDP_SENDS_PER_SECOND`] datagrams in the current second, or already has [`MAX_UDP_RESOLVE_THREADS`] hostname lookups in flight.
     RateLimited,
     /// The operating system refused the send or the receive.
     Io,
@@ -148,6 +152,33 @@ enum ResolveState {
     Failed { until: Instant },
 }
 
+/// Releases one in-flight resolver slot when the lookup thread ends, including early returns.
+#[cfg(feature = "sunrise-extras")]
+struct ResolveSlot(Arc<AtomicUsize>);
+
+#[cfg(feature = "sunrise-extras")]
+impl Drop for ResolveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "sunrise-extras")]
+fn try_acquire_resolver(resolvers: &AtomicUsize) -> bool {
+    loop {
+        let current = resolvers.load(Ordering::SeqCst);
+        if current >= MAX_UDP_RESOLVE_THREADS {
+            return false;
+        }
+        if resolvers
+            .compare_exchange_weak(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 struct UdpSocketInner {
     #[cfg(feature = "sunrise-extras")]
     socket: Mutex<Option<UdpSocket>>,
@@ -176,11 +207,14 @@ impl UdpSocketInner {
 
 /// Tracks open UDP sockets weakly per owner, enforcing per-owner and total caps, counting only open sockets, and closing every socket on leaving until [`finish_leaving`](Self::finish_leaving) or [`session_started`](Self::session_started).
 // no wire: the registry is client-local bookkeeping behind the host
+// exhaustive: its fields are private, the game holds it, and mods cannot build or destructure it
 pub struct UdpSocketRegistry {
     sockets: Mutex<HashMap<String, Vec<Weak<UdpSocketInner>>>>,
     leaving: AtomicBool,
     #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
     limiter: Arc<Mutex<SendLimiter>>,
+    #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
+    resolvers: Arc<AtomicUsize>,
 }
 
 impl Default for UdpSocketRegistry {
@@ -189,6 +223,7 @@ impl Default for UdpSocketRegistry {
             sockets: Mutex::new(HashMap::new()),
             leaving: AtomicBool::new(false),
             limiter: Arc::new(Mutex::new(SendLimiter::new())),
+            resolvers: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -244,6 +279,7 @@ impl UdpSocketRegistry {
             Ok(UdpSocketRef {
                 inner,
                 limiter: Arc::clone(&self.limiter),
+                resolvers: Arc::clone(&self.resolvers),
             })
         }
     }
@@ -293,6 +329,8 @@ pub struct UdpSocketRef {
     inner: Arc<UdpSocketInner>,
     #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
     limiter: Arc<Mutex<SendLimiter>>,
+    #[cfg_attr(not(feature = "sunrise-extras"), allow(dead_code))]
+    resolvers: Arc<AtomicUsize>,
 }
 
 impl UdpSocketRef {
@@ -301,7 +339,7 @@ impl UdpSocketRef {
         self.inner.is_open().then_some(self.inner.bound)
     }
 
-    /// Sends `payload` as one datagram to `host:port`: IP literals send immediately; a hostname's first send starts a background lookup and returns [`UdpRefusal::Resolving`]; a failed lookup is cached for one second then [`UdpRefusal::Unresolvable`]; addresses are tried in resolver order, skipping unreachable families and falling through on send error.
+    /// Sends `payload` as one datagram to `host:port`: IP literals send immediately; a hostname's first send starts a background lookup and returns [`UdpRefusal::Resolving`]; a failed lookup is cached for one second then [`UdpRefusal::Unresolvable`]; a new lookup is refused with [`UdpRefusal::RateLimited`] when the registry already has [`MAX_UDP_RESOLVE_THREADS`] lookups in flight; addresses are tried in resolver order, skipping unreachable families and falling through on send error.
     pub fn send_to(&self, host: &str, port: u16, payload: &[u8]) -> Result<(), UdpRefusal> {
         if payload.len() > MAX_UDP_DATAGRAM {
             return Err(UdpRefusal::Oversized);
@@ -316,13 +354,13 @@ impl UdpSocketRef {
         }
         #[cfg(feature = "sunrise-extras")]
         {
-            let addrs = resolve_destination(&self.inner, host, port)?;
+            let addrs = resolve_destination(&self.inner, &self.resolvers, host, port)?;
             self.limiter.lock().unwrap().take()?;
             send_candidates(&self.inner, payload, &addrs)
         }
     }
 
-    /// Returns up to [`MAX_UDP_POLL`] waiting datagrams without blocking: `WouldBlock` is `Ok` of those collected so far, a closed socket is [`UdpRefusal::Closed`], any other OS error is [`UdpRefusal::Io`], and an oversized datagram is truncated to [`MAX_UDP_DATAGRAM`] with [`UdpDatagram::truncated`] set.
+    /// Returns up to [`MAX_UDP_POLL`] waiting datagrams without blocking, after at most [`MAX_UDP_POLL`] receive attempts so ICMP resets cannot spin: `WouldBlock` is `Ok` of those collected so far, a connection reset is skipped and receiving continues, a closed socket is [`UdpRefusal::Closed`], any other OS error is [`UdpRefusal::Io`], the source address is canonicalized so an IPv4-mapped IPv6 address is reported as IPv4, and an oversized datagram is truncated to [`MAX_UDP_DATAGRAM`] with [`UdpDatagram::truncated`] set.
     pub fn poll(&self) -> Result<Vec<UdpDatagram>, UdpRefusal> {
         if !self.inner.is_open() {
             return Err(UdpRefusal::Closed);
@@ -338,19 +376,22 @@ impl UdpSocketRef {
             let Some(socket) = socket.as_ref() else {
                 return Err(UdpRefusal::Closed);
             };
-            let mut buf = [0u8; RECV_BUF];
-            while out.len() < MAX_UDP_POLL {
+            let mut buf = vec![0u8; RECV_BUF];
+            let mut attempts = 0usize;
+            while out.len() < MAX_UDP_POLL && attempts < MAX_UDP_POLL {
+                attempts += 1;
                 match socket.recv_from(&mut buf) {
                     Ok((len, source)) => {
                         let truncated = len > MAX_UDP_DATAGRAM;
                         let take = len.min(MAX_UDP_DATAGRAM);
                         out.push(UdpDatagram {
-                            source,
+                            source: SocketAddr::new(source.ip().to_canonical(), source.port()),
                             payload: buf[..take].to_vec(),
                             truncated,
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     Err(_) => {
                         if out.is_empty() {
                             return Err(UdpRefusal::Io);
@@ -390,16 +431,33 @@ impl Drop for UdpSocketRef {
 
 #[cfg(feature = "sunrise-extras")]
 fn bind_ephemeral() -> Result<(UdpSocket, bool), UdpRefusal> {
-    if let Ok(socket) = UdpSocket::bind("[::]:0") {
-        return Ok((socket, true));
+    match bind_dual_stack() {
+        Ok(socket) => Ok((socket, true)),
+        Err(error) => {
+            log::warn!("dual-stack UDP bind failed, falling back to IPv4: {error}");
+            let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| UdpRefusal::BindFailed)?;
+            Ok((socket, false))
+        }
     }
-    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|_| UdpRefusal::BindFailed)?;
-    Ok((socket, false))
+}
+
+#[cfg(feature = "sunrise-extras")]
+fn bind_dual_stack() -> io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_only_v6(false)?;
+    let addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }
 
 #[cfg(feature = "sunrise-extras")]
 fn resolve_destination(
     inner: &Arc<UdpSocketInner>,
+    resolvers: &Arc<AtomicUsize>,
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, UdpRefusal> {
@@ -416,13 +474,19 @@ fn resolve_destination(
                 return Err(UdpRefusal::Unresolvable);
             }
             Some(ResolveState::Failed { .. }) | None => {
+                if !try_acquire_resolver(resolvers) {
+                    return Err(UdpRefusal::RateLimited);
+                }
                 cache.insert(key.clone(), ResolveState::InFlight);
             }
         }
     }
     let weak = Arc::downgrade(inner);
     let host_owned = host.to_owned();
-    std::thread::spawn(move || {
+    let rollback_key = key.clone();
+    let slot = ResolveSlot(Arc::clone(resolvers));
+    match std::thread::Builder::new().spawn(move || {
+        let _slot = slot;
         let result = (host_owned.as_str(), port)
             .to_socket_addrs()
             .map(|iter| iter.collect::<Vec<_>>());
@@ -446,8 +510,17 @@ fn resolve_destination(
                 );
             }
         }
-    });
-    Err(UdpRefusal::Resolving)
+    }) {
+        Ok(_) => Err(UdpRefusal::Resolving),
+        Err(_) => {
+            // The failed spawn drops the closure, so [`ResolveSlot`] already released the counter.
+            let mut cache = inner.resolved.lock().unwrap();
+            if matches!(cache.get(&rollback_key), Some(ResolveState::InFlight)) {
+                cache.remove(&rollback_key);
+            }
+            Err(UdpRefusal::RateLimited)
+        }
+    }
 }
 
 #[cfg(feature = "sunrise-extras")]
@@ -808,5 +881,63 @@ mod tests {
         );
         registry.session_started();
         assert!(registry.open(Some("mod-a")).is_ok());
+    }
+
+    #[cfg(feature = "sunrise-extras")]
+    #[test]
+    fn resolver_cap_refuses_new_lookup_without_spawning() {
+        let registry = UdpSocketRegistry::new();
+        registry
+            .resolvers
+            .store(MAX_UDP_RESOLVE_THREADS, Ordering::SeqCst);
+        let inner = Arc::new(UdpSocketInner {
+            socket: Mutex::new(None),
+            bound: "127.0.0.1:0".parse().unwrap(),
+            ipv6: false,
+            open: AtomicBool::new(true),
+            resolved: Mutex::new(HashMap::new()),
+        });
+        inner.resolved.lock().unwrap().insert(
+            ("cached.invalid".to_owned(), 9),
+            ResolveState::Ready(vec!["127.0.0.1:9".parse().unwrap()]),
+        );
+        inner
+            .resolved
+            .lock()
+            .unwrap()
+            .insert(("pending.invalid".to_owned(), 9), ResolveState::InFlight);
+        inner.resolved.lock().unwrap().insert(
+            ("failed.invalid".to_owned(), 9),
+            ResolveState::Failed {
+                until: Instant::now() + RESOLVE_FAILURE_TTL,
+            },
+        );
+        assert_eq!(
+            resolve_destination(&inner, &registry.resolvers, "cached.invalid", 9).unwrap(),
+            vec!["127.0.0.1:9".parse().unwrap()]
+        );
+        assert_eq!(
+            resolve_destination(&inner, &registry.resolvers, "pending.invalid", 9).unwrap_err(),
+            UdpRefusal::Resolving
+        );
+        assert_eq!(
+            resolve_destination(&inner, &registry.resolvers, "failed.invalid", 9).unwrap_err(),
+            UdpRefusal::Unresolvable
+        );
+        assert_eq!(
+            resolve_destination(&inner, &registry.resolvers, "example.invalid", 9).unwrap_err(),
+            UdpRefusal::RateLimited
+        );
+        assert!(
+            !inner
+                .resolved
+                .lock()
+                .unwrap()
+                .contains_key(&("example.invalid".to_owned(), 9))
+        );
+        assert_eq!(
+            registry.resolvers.load(Ordering::SeqCst),
+            MAX_UDP_RESOLVE_THREADS
+        );
     }
 }
