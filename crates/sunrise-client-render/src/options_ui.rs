@@ -5579,6 +5579,7 @@ mod tests {
         assert_eq!(ui.page(), Page::Mods);
     }
 
+    #[cfg(feature = "sunrise-extras")]
     #[test]
     fn the_mods_page_toggles_udp_permission_and_saves() {
         let atlas = atlas();
