@@ -118,7 +118,10 @@ impl ClientGame<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{close_denied_udp_sockets, first_udp_permission_notices};
+    use super::first_udp_permission_notices;
+    #[cfg(feature = "sunrise-extras")]
+    use super::close_denied_udp_sockets;
+    #[cfg(feature = "sunrise-extras")]
     use sunrise_client::mod_list::ModList;
 
     #[test]
