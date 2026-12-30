@@ -174,18 +174,25 @@ map on its face.
 ### A boat's frame
 
 A boat, chest boat or raft's payload holds a `BoatRenderState`. `yaw` is the interpolated
-heading, `pitch` the boat's pitch, and `age` the tick count plus the partial tick. The pose
-stack starts at the boat's interpolated position, not turned. Replacement only: redraw the hull
+heading, `pitch` the boat's pitch, and `age` the client tick count plus the partial tick. The draw
+light is read at the interpolated eye position (`y + 0.5625`), with block light 15 while burning.
+The pose stack starts at the boat's interpolated position, not turned. Replacement only: redraw the hull
 under your own pose. Vanilla turns it by `180 - yaw` about Y, lifts it 0.375, rocks it about X
 by `sin(hurt) * hurt * damage / 10 * hurt_dir` degrees while `hurt` is positive, wobbles it
 about the axis (1, 0, 1) by `bubble_angle` degrees when not under water, then scales (-1, -1, 1)
 and turns 90 degrees about Y; the paddles pose from `rowing_time`.
 
-The water patch that hides the water inside the hull is route finishing and still draws after a
-replacement hull (never for a raft or under water), with the stock pose and conditions. Its mask
-is fixed for replacement hulls too: one texel of `sunrise/white`, or the stock hull texture's
-opaque UV rectangle when that sprite is missing, never a zero UV. Passengers and the blob shadow
-are not part of the draw.
+The replacement owns the water patch that hides the water inside the hull, as vanilla's replacement
+renderer replaces `BoatRenderer.submitTypeAdditions` too. The vanilla patch draws only when the
+renderer calls `draw.boat_water_patch()` in `submit`: it is submitted after the renderer's geometry,
+once, and rolled back on an `Err` or panic. The call answers false for a raft, while the boat is
+under water, when the patch model or an opaque mask source is missing, or when the draw is not a
+boat replacement's. A renderer that never calls it hides the patch and may draw its own mask. A
+registered renderer is still asked when the stock boat model or texture is missing, receiving
+unmodified state because render-state modifiers do not run then, and it may still invoke the
+vanilla patch. An unregistered boat or a failed replacement with missing stock assets draws no hull
+and no patch and runs no modifiers; a failed replacement with the assets present falls back to the
+vanilla hull and patch for that frame. Passengers and the blob shadow are not part of the draw.
 
 | `BoatRenderState` | Meaning |
 | --- | --- |
@@ -274,9 +281,10 @@ Registered renderers draw these routes:
 - boats, chest boats and rafts (the 22 `minecraft:<wood>_boat`, `minecraft:<wood>_chest_boat`,
   `minecraft:bamboo_raft` and `minecraft:bamboo_chest_raft` types): the renderer draws instead of
   the hull and reads `boat()`. `yaw`, `pitch`, `age` and the payload are interpolated to the
-  partial tick. The water patch stays route finishing with the stock pose and a fixed opaque mask
-  source; without a renderer, the hull and patch are unchanged. Passengers and the blob shadow are
-  not part of the draw.
+  partial tick. The replacement owns the water patch and calls `draw.boat_water_patch()` to keep
+  the vanilla one; without a renderer the hull and patch are unchanged; a renderer is still asked
+  when the stock model or texture is missing (modifiers do not run then). Passengers and the blob
+  shadow are not part of the draw.
 
 Registrations for other known entity families, including displays, vanilla projectiles, the
 player (whose model goes by its skin), the armour stand and the ender dragon (which draw through

@@ -1,8 +1,12 @@
 //! `register_entity_renderers` for boats, chest boats and rafts (#1296).
+//! A replacement renderer owns the water patch and requests it with `draw.boat_water_patch()`,
+//! rolled back on `Err`; age is the client tick count plus partial and light is read at the eye
+//! position (block light 15 while burning). Replacements still run without vanilla boat assets,
+//! while render-state modifiers do not.
 use super::native_entity_renderers::{EntityRendererTable, RegisteredEntityRenderer};
 use mod_api::{
     BlockEntityDrawContext, EntityRenderState, EntityRenderer, Hooks, RegisterEntityRenderersEvent,
-    RegistrationContext,
+    RegisterRenderStateModifiersEvent, RegistrationContext,
 };
 use std::sync::{
     Arc, Mutex,
@@ -26,21 +30,31 @@ fn raised_quad(draw: &mut dyn BlockEntityDrawContext, height: f32) {
     draw.quad("block/stone", corners, [0.0, 0.0, 16.0, 16.0], 0xFF_FFFF);
 }
 
-/// What the boat renderer last read, and whether it was asked.
+/// What the boat renderer last read, and what its `boat_water_patch` calls returned.
 #[derive(Default)]
 struct Heard {
     state: Option<EntityRenderState>,
+    patch_returns: Vec<bool>,
 }
 
 /// Draws a quad 100 blocks up and records the frame it read.
-struct Hull(Arc<Mutex<Heard>>);
+struct Hull(Arc<Mutex<Heard>>, Arc<AtomicU32>);
 impl EntityRenderer for Hull {
     fn submit(
         &self,
         entity: &EntityRenderState,
         draw: &mut dyn BlockEntityDrawContext,
     ) -> Result<(), String> {
-        self.0.lock().unwrap().state = Some(entity.clone());
+        let mode = self.1.load(Ordering::Relaxed);
+        let mut heard = self.0.lock().unwrap();
+        heard.state = Some(entity.clone());
+        if mode >= 1 {
+            heard.patch_returns.push(draw.boat_water_patch());
+        }
+        if mode == 1 {
+            heard.patch_returns.push(draw.boat_water_patch());
+        }
+        drop(heard);
         raised_quad(draw, 100.0);
         Ok(())
     }
@@ -63,6 +77,7 @@ impl EntityRenderer for Flaky {
         draw: &mut dyn BlockEntityDrawContext,
     ) -> Result<(), String> {
         let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
+        let _patch = draw.boat_water_patch();
         raised_quad(draw, 400.0);
         if first {
             return Err("refused its first frame".into());
@@ -153,6 +168,40 @@ fn admit_boat(
     key
 }
 
+/// Sets a replica boat's base tick count and fire ticks through the replica store.
+fn set_replica(
+    game: &mut crate::game::ClientGame<'_>,
+    key: EntityKey,
+    tick_count: u32,
+    fire_ticks: i32,
+) {
+    let mut edit = game.client.replica_store.edit();
+    if let Some((mut live, _)) = edit.turn_view(key) {
+        *live.tick_count_mut() = tick_count;
+        live.set_fire_ticks(fire_ticks);
+    }
+    edit.commit();
+}
+
+/// The vertices one frame of boats draws for a single configured entity with replica base fields.
+fn boat_frame_full(
+    game: &mut crate::game::ClientGame<'_>,
+    lp: &mut crate::game::ClientTurn,
+    id: u32,
+    wood: &str,
+    chest: bool,
+    tick_count: u32,
+    fire_ticks: i32,
+    configure: impl FnOnce(&mut Boat),
+) -> Vec<Vertex> {
+    lp.common.lv.bodies.clear();
+    let key = admit_boat(game, lp, id, wood, chest, configure);
+    set_replica(game, key, tick_count, fire_ticks);
+    let mut out = Vec::new();
+    game.boat_geometry(lp, CAMERA, ALPHA, &mut out, &[key]);
+    out
+}
+
 /// The vertices one frame of boats draws for a single configured entity.
 fn boat_frame_with(
     game: &mut crate::game::ClientGame<'_>,
@@ -162,11 +211,7 @@ fn boat_frame_with(
     chest: bool,
     configure: impl FnOnce(&mut Boat),
 ) -> Vec<Vertex> {
-    lp.common.lv.bodies.clear();
-    let key = admit_boat(game, lp, id, wood, chest, configure);
-    let mut out = Vec::new();
-    game.boat_geometry(lp, CAMERA, ALPHA, &mut out, &[key]);
-    out
+    boat_frame_full(game, lp, id, wood, chest, 0, 0, configure)
 }
 
 /// The vertices one frame of boats draws for a single default-state entity.
@@ -349,6 +394,8 @@ fn in_scene(
         &mut crate::game::ClientTurn,
         &Arc<Mutex<Heard>>,
         &Flaky,
+        &Arc<AtomicU32>,
+        &Arc<AtomicU32>,
     ),
 ) {
     if super::native_entity_refs::tests::run_fresh_cases(
@@ -360,7 +407,20 @@ fn in_scene(
     }
     let heard = Arc::new(Mutex::new(Heard::default()));
     let flaky = Arc::new(Flaky::default());
-    struct CallScene(Arc<Mutex<Heard>>);
+    let patch_mode = Arc::new(AtomicU32::new(0));
+    let modifier_calls = Arc::new(AtomicU32::new(0));
+    struct CountingModifier(Arc<AtomicU32>);
+    impl mod_api::EntityRenderStateModifier for CountingModifier {
+        fn modify(
+            &self,
+            _: &dyn mod_api::ClientHost,
+            _: Option<mod_api::EntityRef>,
+            _: &mut EntityRenderState,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    struct CallScene(Arc<Mutex<Heard>>, Arc<AtomicU32>, Arc<AtomicU32>);
     #[mod_api::__subscriptions]
     impl Hooks for CallScene {
         fn register_entity_renderers(
@@ -368,12 +428,26 @@ fn in_scene(
             _: &RegistrationContext,
             event: &mut RegisterEntityRenderersEvent<'_>,
         ) {
+            event.renderers.register(
+                "minecraft:oak_boat".into(),
+                Arc::new(Hull(self.0.clone(), self.1.clone())),
+            );
+        }
+        fn register_render_state_modifiers(
+            &self,
+            _: &RegistrationContext,
+            event: &mut RegisterRenderStateModifiersEvent<'_>,
+        ) {
             event
-                .renderers
-                .register("minecraft:oak_boat".into(), Arc::new(Hull(self.0.clone())));
+                .modifiers
+                .register(
+                    mod_api::LayerTarget::Entity("minecraft:oak_boat".into()),
+                    Arc::new(CountingModifier(self.2.clone())),
+                )
+                .unwrap();
         }
     }
-    struct RefuseScene(Arc<Flaky>);
+    struct RefuseScene(Arc<Flaky>, Arc<AtomicU32>);
     #[mod_api::__subscriptions]
     impl Hooks for RefuseScene {
         fn register_entity_renderers(
@@ -385,17 +459,34 @@ fn in_scene(
                 .renderers
                 .register("minecraft:oak_boat".into(), self.0.clone());
         }
+        fn register_render_state_modifiers(
+            &self,
+            _: &RegistrationContext,
+            event: &mut RegisterRenderStateModifiersEvent<'_>,
+        ) {
+            event
+                .modifiers
+                .register(
+                    mod_api::LayerTarget::Entity("minecraft:oak_boat".into()),
+                    Arc::new(CountingModifier(self.1.clone())),
+                )
+                .unwrap();
+        }
     }
     let mods = if test.starts_with("a_failed") {
         vec![mod_api::ModEntry::new(
             "scene",
-            Box::new(RefuseScene(flaky.clone())),
+            Box::new(RefuseScene(flaky.clone(), modifier_calls.clone())),
         )]
         .into()
     } else {
         vec![mod_api::ModEntry::new(
             "scene",
-            Box::new(CallScene(heard.clone())),
+            Box::new(CallScene(
+                heard.clone(),
+                patch_mode.clone(),
+                modifier_calls.clone(),
+            )),
         )]
         .into()
     };
@@ -403,10 +494,13 @@ fn in_scene(
         crate::game::client_side::mods_client::register_entity_renderers(
             sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
         );
+        crate::game::client_side::mods_client::register_render_state_modifiers(
+            sunrise_gameplay_common::game::execution_role::ExecutionRole::Client,
+        );
         super::native_entity_refs::tests::with_client_game(|game| {
             game.with_here(|game, lp| {
                 game.resolve_entity_renderers(lp);
-                check(game, lp, &heard, &flaky);
+                check(game, lp, &heard, &flaky, &patch_mode, &modifier_calls);
             })
         });
     });
@@ -431,9 +525,9 @@ fn assert_raised_quad(drawn: &[Vertex], height: f32) {
 fn a_registered_boat_draws_its_renderer_in_place_of_the_hull() {
     in_scene(
         "a_registered_boat_draws_its_renderer_in_place_of_the_hull",
-        |game, lp, heard, _| {
-            let drawn = boat_frame_with(game, lp, 91, "oak", false, |boat| {
-                boat.age = 6;
+        |game, lp, heard, _, patch_mode, modifier_calls| {
+            let drawn = boat_frame_full(game, lp, 91, "oak", false, 6, 0, |boat| {
+                boat.age = 99;
                 boat.hurt_time = 3;
                 boat.damage = 2.0;
                 boat.hurt_dir = -1;
@@ -445,12 +539,13 @@ fn a_registered_boat_draws_its_renderer_in_place_of_the_hull() {
             });
             assert_raised_quad(&drawn, 100.0);
             assert!(
-                !mask_verts(&drawn).is_empty(),
-                "the water patch is route finishing: {drawn:?}"
+                mask_verts(&drawn).is_empty(),
+                "the replacement owns and hides the water patch: {drawn:?}"
             );
-            assert!(
-                mask_verts(&drawn).iter().all(|v| above_fields(v) < 2.0),
-                "the water patch still draws near the boat: {drawn:?}"
+            assert_eq!(
+                modifier_calls.load(Ordering::Relaxed),
+                1,
+                "the oak boat render-state modifier runs once"
             );
             let state = heard
                 .lock()
@@ -479,9 +574,41 @@ fn a_registered_boat_draws_its_renderer_in_place_of_the_hull() {
             assert_eq!(boat.rowing_time[1], 0.0);
             assert!(!boat.under_water);
 
+            patch_mode.store(1, Ordering::Relaxed);
+            let with_patch = boat_frame_with(game, lp, 95, "oak", false, |boat| {
+                boat.age = 99;
+            });
+            assert_raised_quad(&with_patch, 100.0);
+            assert_eq!(
+                heard.lock().unwrap().patch_returns,
+                vec![true, true],
+                "both patch requests succeed"
+            );
+            assert_eq!(modifier_calls.load(Ordering::Relaxed), 2);
+            let mask = mask_verts(&with_patch);
+            assert!(
+                !mask.is_empty(),
+                "the requested water patch draws: {with_patch:?}"
+            );
+            assert!(
+                mask.iter().all(|v| above_fields(v) < 2.0),
+                "the water patch still draws near the boat: {with_patch:?}"
+            );
+            heard.lock().unwrap().state = None;
+
             // Another boat type with no renderer stays on the stock route and never asks it.
             let spruce = boat_frame(game, lp, 92, "spruce", false);
             assert_stock_hull(game, lp, "spruce", false, &spruce);
+            assert_eq!(
+                mask.len(),
+                mask_verts(&spruce).len(),
+                "the replacement draws exactly one water patch"
+            );
+            assert_eq!(
+                modifier_calls.load(Ordering::Relaxed),
+                2,
+                "the unregistered spruce boat does not bump the oak modifier counter"
+            );
             assert!(
                 heard.lock().unwrap().state.is_none(),
                 "an unregistered variant does not dispatch to the oak renderer"
@@ -495,7 +622,8 @@ fn a_registered_boat_draws_its_renderer_in_place_of_the_hull() {
 fn a_submerged_boat_reads_its_state_and_skips_the_water_patch() {
     in_scene(
         "a_submerged_boat_reads_its_state_and_skips_the_water_patch",
-        |game, lp, heard, _| {
+        |game, lp, heard, _, patch_mode, _| {
+            patch_mode.store(2, Ordering::Relaxed);
             let drawn = boat_frame_with(game, lp, 94, "oak", false, |boat| {
                 boat.status = Status::UnderWater;
                 boat.bubble_angle_old = 1.0;
@@ -509,12 +637,18 @@ fn a_submerged_boat_reads_its_state_and_skips_the_water_patch() {
                 mask_verts(&drawn).is_empty(),
                 "no water patch under water: {drawn:?}"
             );
-            let state = heard
-                .lock()
-                .unwrap()
-                .state
-                .take()
-                .expect("the renderer was asked");
+            let (state, patch_returns) = {
+                let mut heard = heard.lock().unwrap();
+                (
+                    heard.state.take().expect("the renderer was asked"),
+                    heard.patch_returns.clone(),
+                )
+            };
+            assert_eq!(
+                patch_returns,
+                vec![false],
+                "under water the patch is unavailable"
+            );
             let boat = state.boat().expect("boat state");
             assert_eq!(boat.bubble_angle, 2.0);
             assert_eq!(boat.rowing_time[0], 0.0);
@@ -560,13 +694,15 @@ fn an_unregistered_boat_is_byte_identical_to_the_vanilla_route() {
 fn a_failed_boat_renderer_falls_back_to_the_hull_for_that_frame_only() {
     in_scene(
         "a_failed_boat_renderer_falls_back_to_the_hull_for_that_frame_only",
-        |game, lp, _, flaky| {
+        |game, lp, _, flaky, _, modifier_calls| {
             let drawn = boat_frame(game, lp, 93, "oak", false);
             assert_stock_hull(game, lp, "oak", false, &drawn);
             assert_eq!(flaky.calls(), 1);
+            assert_eq!(modifier_calls.load(Ordering::Relaxed), 1);
 
             let drawn = boat_frame(game, lp, 93, "oak", false);
             assert_eq!(flaky.calls(), 2, "asked again on the next frame");
+            assert_eq!(modifier_calls.load(Ordering::Relaxed), 2);
             assert_raised_quad(&drawn, 400.0);
             assert!(
                 !mask_verts(&drawn).is_empty(),
@@ -580,10 +716,85 @@ fn a_failed_boat_renderer_falls_back_to_the_hull_for_that_frame_only() {
             crate::game::client_side::model_baking_completed_tests::reload(game, lp);
             let drawn = boat_frame(game, lp, 93, "oak", false);
             assert_eq!(flaky.calls(), 3, "the reload resolved it again");
+            assert_eq!(modifier_calls.load(Ordering::Relaxed), 3);
             assert_raised_quad(&drawn, 400.0);
             assert!(
                 !mask_verts(&drawn).is_empty(),
                 "the water patch still draws after the reload: {drawn:?}"
+            );
+        },
+    );
+}
+
+/// A replacement renderer is still asked when the vanilla boat model or water patch is missing.
+#[test]
+#[ignore = "daily"]
+fn a_boat_renderer_is_asked_without_vanilla_assets() {
+    in_scene(
+        "a_boat_renderer_is_asked_without_vanilla_assets",
+        |game, lp, heard, _, patch_mode, modifier_calls| {
+            patch_mode.store(2, Ordering::Relaxed);
+            game.client.boat_models.models.remove("oak");
+            let drawn = boat_frame(game, lp, 96, "oak", false);
+            assert_raised_quad(&drawn, 100.0);
+            assert_eq!(heard.lock().unwrap().patch_returns, vec![true]);
+            assert!(
+                !mask_verts(&drawn).is_empty(),
+                "the water patch still draws without the oak model: {drawn:?}"
+            );
+            assert_eq!(
+                modifier_calls.load(Ordering::Relaxed),
+                0,
+                "render-state modifiers do not run without vanilla assets"
+            );
+
+            heard.lock().unwrap().patch_returns.clear();
+            heard.lock().unwrap().state = None;
+            game.client.boat_models.water_patch = None;
+            let drawn = boat_frame(game, lp, 97, "oak", false);
+            assert_raised_quad(&drawn, 100.0);
+            {
+                let heard = heard.lock().unwrap();
+                assert_eq!(heard.patch_returns, vec![false]);
+                assert_eq!(heard.state.as_ref().expect("the renderer was asked").id, 97);
+            }
+            assert!(
+                mask_verts(&drawn).is_empty(),
+                "no water patch without the patch model: {drawn:?}"
+            );
+            assert_eq!(
+                modifier_calls.load(Ordering::Relaxed),
+                0,
+                "render-state modifiers stay off without assets"
+            );
+        },
+    );
+}
+
+/// A burning boat reads block light 15 at the eye; an unlit boat reads the eye cell's level light.
+#[test]
+#[ignore = "daily"]
+fn a_burning_boat_is_lit_at_block_light_15() {
+    in_scene(
+        "a_burning_boat_is_lit_at_block_light_15",
+        |game, lp, _, _, patch_mode, _| {
+            patch_mode.store(0, Ordering::Relaxed);
+            let burning = boat_frame_full(game, lp, 98, "oak", false, 0, 100, |_| {});
+            let hull = hull_verts(&burning);
+            assert!(!hull.is_empty(), "the renderer drew a hull: {burning:?}");
+            assert!(
+                hull.iter().all(|v| (v.4 >> 8) & 0xff == 15 * 16),
+                "a burning boat uses block light 15: {burning:?}"
+            );
+
+            let level = lp.common.lv.world.light(0, 64, 0);
+            let expected_block = u32::from(level & 15) * 16;
+            let unlit = boat_frame_full(game, lp, 99, "oak", false, 0, 0, |_| {});
+            let hull = hull_verts(&unlit);
+            assert!(!hull.is_empty(), "the renderer drew a hull: {unlit:?}");
+            assert!(
+                hull.iter().all(|v| (v.4 >> 8) & 0xff == expected_block),
+                "an unlit boat reads block light {expected_block} at the eye: {unlit:?}"
             );
         },
     );
