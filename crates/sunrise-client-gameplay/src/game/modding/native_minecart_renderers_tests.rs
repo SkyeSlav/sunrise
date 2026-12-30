@@ -236,6 +236,7 @@ fn minecart_renderers_draw_distinct_kinds_and_read_payloads() {
 
                 let drawn = cart_frame(game, lp, 91, CartKind::Tnt, |cart| {
                     cart.fuse = 4;
+                    cart.tick_count = 7;
                     cart.hurt_time = 3;
                     cart.damage = 2.0;
                     cart.hurt_dir = -1;
@@ -249,7 +250,10 @@ fn minecart_renderers_draw_distinct_kinds_and_read_payloads() {
                 let (_, state) = hear(&heard);
                 assert_eq!(state.id, 91);
                 assert_eq!(state.partial, ALPHA);
-                assert_eq!(state.age, ALPHA);
+                assert_eq!(state.age, 7.0 + ALPHA);
+                assert_eq!(state.position, FEET);
+                assert_eq!(state.yaw, 0.0);
+                assert_eq!(state.pitch, 0.0);
                 assert!(state.living().is_none());
                 let minecart = state.minecart().expect("minecart payload");
                 assert_eq!(minecart.hurt, 3.0 - ALPHA);
@@ -259,8 +263,10 @@ fn minecart_renderers_draw_distinct_kinds_and_read_payloads() {
                 assert_eq!(minecart.display_block, Some(tnt.try_into_api().unwrap()));
                 assert_eq!(minecart.display_offset, 6);
                 assert_eq!(minecart.fuse, Some(4.0 - ALPHA + 1.0));
-                assert_eq!(minecart.rail_yaw, 0.0);
-                assert_eq!(minecart.rail_lift, 0.0);
+                assert_eq!(minecart.pos_on_rail, None);
+                assert_eq!(minecart.front, None);
+                assert_eq!(minecart.back, None);
+                assert!(!minecart.is_new_render);
 
                 let drawn = cart_frame(game, lp, 92, CartKind::Chest, |cart| {
                     cart.custom_display =
@@ -294,9 +300,8 @@ fn minecart_renderers_draw_distinct_kinds_and_read_payloads() {
 
 #[test]
 #[ignore = "daily"]
-fn a_minecart_on_a_sloped_rail_reads_the_rail_pose() {
-    const NAME: &str =
-        "game::native_minecart_renderers_tests::a_minecart_on_a_sloped_rail_reads_the_rail_pose";
+fn a_minecart_on_a_sloped_rail_reads_plain_base_and_rail_data() {
+    const NAME: &str = "game::native_minecart_renderers_tests::a_minecart_on_a_sloped_rail_reads_plain_base_and_rail_data";
     if run_fresh_cases(NAME, SCENE_FLAG, &["scene"]) {
         return;
     }
@@ -326,14 +331,19 @@ fn a_minecart_on_a_sloped_rail_reads_the_rail_pose() {
                 assert!(drawn.iter().all(|v| (100.0..=101.0).contains(&above(v))));
                 let (king, state) = hear(&heard);
                 assert_eq!(king, CartKind::Rideable);
-                assert_eq!(state.position[0], 0.5);
-                assert!((state.position[1] - 64.5625).abs() < 1e-4);
-                assert_eq!(state.position[2], 0.5);
-                assert!((state.yaw - 180.0).abs() < 1e-3);
-                assert!(state.pitch < -40.0 && state.pitch > -50.0);
+                assert_eq!(state.position, FEET);
+                assert_eq!(state.yaw, 0.0);
+                assert_eq!(state.pitch, 0.0);
                 let minecart = state.minecart().expect("minecart payload");
-                assert!((minecart.rail_yaw - 180.0).abs() < 1e-3);
-                assert!((minecart.rail_lift - 0.5625).abs() < 1e-4);
+                assert!(!minecart.is_new_render);
+                let pos = minecart.pos_on_rail.expect("pos_on_rail");
+                assert_eq!(pos[0], 0.5);
+                assert_eq!(pos[2], 0.5);
+                assert!((pos[1] - 64.5625).abs() < 1e-4);
+                let front = minecart.front.expect("front");
+                let back = minecart.back.expect("back");
+                assert!(front[0] > back[0]);
+                assert!(((front[1] + back[1]) / 2.0 - 64.5625).abs() < 1e-4);
             })
         });
     });
@@ -521,7 +531,7 @@ fn expected_stock_tnt(
     };
     let light = lp.common.lv.world.light(
         FEET[0].floor() as i32,
-        (FEET[1] + 0.35).floor() as i32,
+        (FEET[1] + 0.595).floor() as i32,
         FEET[2].floor() as i32,
     );
     let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);

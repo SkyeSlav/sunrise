@@ -176,9 +176,10 @@ map on its face.
 A minecart's payload holds a `MinecartRenderState`. Register a renderer for any of the seven minecart
 types: `minecraft:minecart`, `minecraft:chest_minecart`, `minecraft:hopper_minecart`,
 `minecraft:furnace_minecart`, `minecraft:tnt_minecart`, `minecraft:command_block_minecart` or
-`minecraft:spawner_minecart`. `age` is the partial tick alone. `yaw` and `pitch` are the effective
-turn after vanilla's rail-following branch, `position` includes the rail lift, and `rail_yaw` and
-`rail_lift` expose that rail pose directly (0 off a rail). `display_block` is the custom display
+`minecraft:spawner_minecart`. `age` is the cart's `tickCount` plus the partial tick. `position`, `yaw` and `pitch` stay plain
+interpolated, as vanilla's extract leaves them; the rail transform is yours to apply from the
+payload's rail data, as vanilla's renderer does. The pose stack still starts at the rail-adjusted
+draw position in the old rotation mode. `display_block` is the custom display
 state when the cart has one, else the kind's default (a furnace cart's `lit` property follows its
 fuel); `display_offset` is its lift in sixteenths before the -8 shift.
 
@@ -190,8 +191,10 @@ fuel); `display_offset` is its lift in sixteenths before the -8 shift.
 | `display_block` | The display block state (custom display state wins, else the kind's default); none when the cart shows no block or the state cannot be converted. |
 | `display_offset` | `getDisplayBlockOffset`: the display block's lift in sixteenths, before the -8 shift. |
 | `fuse` | A primed TNT cart's remaining fuse, `fuse - partial + 1`; none when unprimed or the cart is not a TNT cart. |
-| `rail_yaw` | The effective rail-following yaw, in degrees, vanilla draws the cart with; falls back to the entity yaw off a rail. |
-| `rail_lift` | The effective rail-following lift in blocks; 0 off a slope. |
+| `pos_on_rail` | `posOnRail`: the position snapped onto the rail in the old rotation mode; none in the new rotation mode or off a rail. |
+| `front` | `front`: the rail position 0.3 blocks ahead of the cart; none with `pos_on_rail`. |
+| `back` | `back`: the rail position 0.3 blocks behind the cart; none with `pos_on_rail`. Vanilla turns the cart from `back` toward `front` and lifts it to their mean height. |
+| `is_new_render` | `isNewRender`: the new rotation mode is active, so the cart turns by the base `yaw` and `pitch` and the rail positions are none. |
 
 The renderer replaces the cart and its display block. Redraw the display block with `draw.block`
 under its own pose: at 0.75 scale, lifted by `(display_offset - 8) / 16` blocks, and turned 90
@@ -279,9 +282,10 @@ Registered renderers draw these routes:
 - minecarts (`minecraft:minecart`, `minecraft:chest_minecart`, `minecraft:hopper_minecart`,
   `minecraft:furnace_minecart`, `minecraft:tnt_minecart`, `minecraft:command_block_minecart`,
   `minecraft:spawner_minecart`): the renderer draws instead of the cart and its display block, and
-  reads `minecart()`. `age` is the partial tick alone. `yaw` and `pitch` are the effective
-  rail-following turn and `position` includes the rail lift; `rail_yaw` and `rail_lift` expose
-  them. Without a renderer, the cart and its display block are unchanged.
+  reads `minecart()`. `age` is `tickCount` plus the partial tick. `position`, `yaw` and `pitch`
+  are plain interpolated; the payload's `pos_on_rail`, `front`, `back` and `is_new_render` carry
+  the rail data vanilla's renderer applies. Without a renderer, the cart and its display block are
+  unchanged.
 
 Registrations for other known entity families, including boats, displays, vanilla projectiles, the
 player (whose model goes by its skin), the armour stand and the ender dragon (which draw through

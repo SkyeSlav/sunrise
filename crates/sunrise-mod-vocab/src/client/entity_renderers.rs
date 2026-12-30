@@ -71,8 +71,9 @@ pub enum EntityRenderPayload {
     Painting(PaintingRenderState),
     /// An item frame or glow item frame's frame.
     ItemFrame(ItemFrameRenderState),
-    /// A minecart's frame.
-    Minecart(MinecartRenderState),
+    /// A minecart's frame. Boxed: its three rail positions would otherwise push every
+    /// entity's state past the size budget below; only a cart frame allocates.
+    Minecart(Box<MinecartRenderState>),
     /// A general entity's immutable synced fields, including changes and removals received
     /// since pairing. The snapshot stays fixed for this frame.
     General(crate::EntityRenderAttachments),
@@ -134,7 +135,7 @@ impl EntityRenderState {
     /// A minecart's own frame ([`MinecartRenderState`]); none for any other entity.
     pub fn minecart(&self) -> Option<&MinecartRenderState> {
         match &self.payload {
-            EntityRenderPayload::Minecart(state) => Some(state),
+            EntityRenderPayload::Minecart(state) => Some(state.as_ref()),
             _ => None,
         }
     }
@@ -381,7 +382,7 @@ pub struct ItemFrameRenderState {
     pub has_map: bool,
 }
 
-/// What a minecart frame adds to [`EntityRenderState`]: hurt rock, display block, fuse, and rail pose.
+/// What a minecart frame adds to [`EntityRenderState`]: hurt rock, display block, fuse, and the rail data vanilla's minecart renderer extracts. The base state stays plain interpolated position, yaw and pitch; the rail transform is the renderer's to apply, as in vanilla.
 // no wire: lives in the native entity render state.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
@@ -398,10 +399,14 @@ pub struct MinecartRenderState {
     pub display_offset: i32,
     /// A primed TNT cart's remaining fuse, `fuse - partial + 1`; none when unprimed or the cart is not a TNT cart.
     pub fuse: Option<f32>,
-    /// The effective rail-following yaw, in degrees, vanilla draws the cart with; falls back to the entity yaw off a rail.
-    pub rail_yaw: f32,
-    /// The effective rail-following lift in blocks, vanilla raises the cart by on a slope; 0 off a slope.
-    pub rail_lift: f32,
+    /// `posOnRail`: the cart's position snapped onto its rail in the old rotation mode; none in the new rotation mode or off a rail.
+    pub pos_on_rail: Option<[f64; 3]>,
+    /// `front`: the rail position 0.3 blocks ahead of the cart in the old rotation mode; none with `pos_on_rail`.
+    pub front: Option<[f64; 3]>,
+    /// `back`: the rail position 0.3 blocks behind the cart in the old rotation mode; none with `pos_on_rail`. Vanilla turns the cart from `back` toward `front` and lifts it to their mean height.
+    pub back: Option<[f64; 3]>,
+    /// `isNewRender`: the new rotation mode is active (minecart improvements on, or the cart is interpolating on a remote server), so the cart turns by the base state's yaw and pitch and the rail positions are none. When false, vanilla applies the rail transform from `front` and `back` instead.
+    pub is_new_render: bool,
 }
 
 /// A mod's entity renderer: NeoForge's `EntityRenderer`, held by the game for every entity of the

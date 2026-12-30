@@ -558,8 +558,10 @@ pub struct MinecartRenderState {
     pub display_block: Option<crate::BlockState>,
     pub display_offset: i32,
     pub fuse: Option<f32>,
-    pub rail_yaw: f32,
-    pub rail_lift: f32,
+    pub pos_on_rail: Option<[f64; 3]>,
+    pub front: Option<[f64; 3]>,
+    pub back: Option<[f64; 3]>,
+    pub is_new_render: bool,
 }
 impl From<MinecartRenderState> for super::MinecartRenderState {
     fn from(v: MinecartRenderState) -> Self {
@@ -570,8 +572,10 @@ impl From<MinecartRenderState> for super::MinecartRenderState {
             display_block,
             display_offset,
             fuse,
-            rail_yaw,
-            rail_lift,
+            pos_on_rail,
+            front,
+            back,
+            is_new_render,
         } = v;
         Self {
             hurt,
@@ -580,8 +584,10 @@ impl From<MinecartRenderState> for super::MinecartRenderState {
             display_block,
             display_offset,
             fuse,
-            rail_yaw,
-            rail_lift,
+            pos_on_rail,
+            front,
+            back,
+            is_new_render,
         }
     }
 }
