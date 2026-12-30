@@ -71,6 +71,8 @@ pub enum EntityRenderPayload {
     Painting(PaintingRenderState),
     /// An item frame or glow item frame's frame.
     ItemFrame(ItemFrameRenderState),
+    /// A fishing bobber's frame.
+    Bobber(BobberRenderState),
     /// A general entity's immutable synced fields, including changes and removals received
     /// since pairing. The snapshot stays fixed for this frame.
     General(crate::EntityRenderAttachments),
@@ -125,6 +127,14 @@ impl EntityRenderState {
     pub fn item_frame(&self) -> Option<&ItemFrameRenderState> {
         match &self.payload {
             EntityRenderPayload::ItemFrame(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// A fishing bobber's own frame ([`BobberRenderState`]); none for any other entity.
+    pub fn bobber(&self) -> Option<&BobberRenderState> {
+        match &self.payload {
+            EntityRenderPayload::Bobber(state) => Some(state),
             _ => None,
         }
     }
@@ -369,6 +379,22 @@ pub struct ItemFrameRenderState {
     pub has_item: bool,
     /// Whether that item is a filled map (vanilla draws the map on the face).
     pub has_map: bool,
+}
+
+/// What a fishing bobber's frame adds to [`EntityRenderState`]: who cast it and what it
+/// holds. Replacement only: a renderer redraws the bobber under its own pose at the base
+/// state's position; vanilla draws a camera-facing half-block quad there. The fishing line
+/// is not part of this draw and stays vanilla under a replacement. The base `age` is ticks
+/// lived plus the partial tick; yaw and pitch are interpolated from the maintained replica.
+// no wire: lives in the native entity render state.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BobberRenderState {
+    /// The casting player's network id (`FishingHook.getPlayerOwner`); none when the owner
+    /// is not known on this client. A negative Java `int` wire id keeps its 32 bits.
+    pub owner: Option<u32>,
+    /// The hooked entity's network id (`FishingHook.hookedIn`); none when nothing is hooked.
+    pub hooked_entity: Option<u32>,
 }
 
 /// A mod's entity renderer: NeoForge's `EntityRenderer`, held by the game for every entity of the
