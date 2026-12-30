@@ -2,8 +2,8 @@
 //! `minecraft:trident` draws in place of the trident model and its emissive overlay, reading
 //! the thrown stack, authoritative foil glint and stuck state; with no renderer the family's own
 //! geometry is unchanged; modifiers run once per live extraction feeding replacement and stock
-//! fallback; a failing renderer leaves that geometry for that frame only; a picked-up trident is
-//! a pickup particle that never asks the table.
+//! fallback; a failing renderer leaves that geometry for that frame only; a picked-up trident
+//! submits its captured state through the registered renderer.
 use super::native_entity_renderers::{EntityRendererTable, RegisteredEntityRenderer};
 use mod_api::__private::entity_types as vt;
 use mod_api::{
@@ -108,8 +108,11 @@ const CAMERA: glam::DVec3 = glam::DVec3::new(0.5, 64.0, -4.5);
 const FEET: [f64; 3] = [0.5, 64.0, 0.5];
 /// The frame's partial tick, passed through to `EntityRenderState`.
 const ALPHA: f32 = 0.5;
-/// `AbstractArrow.life`, the base of the life-derived age.
+/// `AbstractArrow.life`, kept distinct from the client tick count so age assertions
+/// prove age does not derive from it.
 const LIFE: i32 = 12;
+/// The client `Entity.tickCount` the admitted replica carries; age is this plus partial.
+const TICK_COUNT: i32 = 7;
 /// The yaw at the frame.
 const YAW: f32 = 90.0;
 /// The pitch at the frame.
@@ -151,6 +154,9 @@ fn admit_trident(
     );
     let key = game.admit_object_replica(lp, id, vt::TRIDENT, at, [YAW, PITCH], bounds);
     lp.common.lv.bodies.tridents.insert(key, t);
+    if let Some(pose) = game.client.replicas.live_pose_mut(key) {
+        pose.tick_count = TICK_COUNT;
+    }
     key
 }
 
@@ -387,7 +393,7 @@ fn a_registered_trident_draws_its_renderer_and_reads_the_payload() {
             let state = state.expect("the renderer was asked");
             assert_eq!(state.id, 91);
             assert_eq!(state.partial, ALPHA);
-            assert_eq!(state.age, LIFE as f32 + ALPHA);
+            assert_eq!(state.age, TICK_COUNT as f32 + ALPHA);
             assert_eq!(state.yaw, YAW);
             assert_eq!(state.pitch, PITCH);
             assert_eq!(state.size, [0.5, 0.5]);
@@ -519,13 +525,13 @@ fn modifier_only_trident_runs_once_and_keeps_the_stock_model() {
     );
 }
 
-/// A picked-up trident flying to its collector never asks the registered renderer; its separate
-/// dispatch runs the modifier once and draws the stock model.
+/// A picked-up trident flying to its collector submits the state captured at pick-up through
+/// the registered renderer; modifiers ran once at extraction and are not rerun per frame.
 #[test]
 #[ignore = "daily"]
-fn a_pickup_trident_never_asks_the_registered_renderer() {
+fn a_pickup_trident_asks_the_registered_renderer_with_captured_state() {
     in_scene(
-        "a_pickup_trident_never_asks_the_registered_renderer",
+        "a_pickup_trident_asks_the_registered_renderer_with_captured_state",
         |game, lp, scene| {
             let key = admit_trident(game, lp, 95, trident_at(true));
             let pose = game
@@ -549,26 +555,48 @@ fn a_pickup_trident_never_asks_the_registered_renderer() {
             game.tick_pickups(lp);
             let mut out = Vec::new();
             game.pickup_trident_geometry(lp, CAMERA, f64::from(ALPHA), &mut out);
-            assert!(!out.is_empty(), "the pickup draws the stock trident model");
+            assert_eq!(out.len(), 4, "one renderer quad and no model: {out:?}");
             assert!(
-                out.iter().all(|v| !(99.0..=101.0).contains(&above(v))),
-                "no renderer quad on the pickup: {out:?}"
+                out.iter().all(|v| (100.0..=101.0).contains(&above(v))),
+                "renderer quad on the pickup: {out:?}"
             );
-            let heard = scene.heard.lock().unwrap();
-            assert_eq!(heard.calls, 0, "the pickup never asks the renderer table");
-            assert!(heard.state.is_none());
-            drop(heard);
+            {
+                let heard = scene.heard.lock().unwrap();
+                assert_eq!(heard.calls, 1, "the pickup asks the registered renderer");
+                assert_eq!(heard.tag, Some(95), "the modifier ran at extraction");
+                let state = heard.state.as_ref().expect("the captured state");
+                assert_eq!(state.partial, 1.0, "extracted at partial 1.0");
+                assert_eq!(
+                    state.age,
+                    TICK_COUNT as f32 + 1.0,
+                    "captured age is tickCount plus 1.0, not life"
+                );
+            }
             assert_eq!(
                 scene.modifier_calls.load(Ordering::Relaxed),
                 1,
-                "the pickup keeps its separate modifier dispatch"
+                "the modifier ran once at extraction"
+            );
+            let mut second = Vec::new();
+            game.pickup_trident_geometry(lp, CAMERA, f64::from(ALPHA), &mut second);
+            assert_eq!(
+                second.len(),
+                4,
+                "the captured state draws again: {second:?}"
+            );
+            assert_eq!(scene.heard.lock().unwrap().calls, 2);
+            assert_eq!(
+                scene.modifier_calls.load(Ordering::Relaxed),
+                1,
+                "modifiers are not rerun for the captured state"
             );
         },
     );
 }
 
 /// A remote trident carries the synced `ID_FOIL` glint through the replica data path; its stack is
-/// only the placeholder plain trident, not authoritative, and age is derived from `life`.
+/// only the placeholder plain trident, not authoritative, and its age is client tickCount plus
+/// partial, not life.
 #[test]
 #[ignore = "daily"]
 fn a_remote_trident_carries_synced_foil_not_a_full_stack() {
@@ -604,7 +632,11 @@ fn a_remote_trident_carries_synced_foil_not_a_full_stack() {
                 .state
                 .clone()
                 .expect("the renderer was asked");
-            assert_eq!(state.age, LIFE as f32 + ALPHA, "life-derived age");
+            assert_eq!(
+                state.age,
+                TICK_COUNT as f32 + ALPHA,
+                "tickCount plus partial, not life"
+            );
             let trident = state.trident().expect("the trident frame");
             assert!(trident.foil, "the authoritative synced foil bit");
             let stack = trident

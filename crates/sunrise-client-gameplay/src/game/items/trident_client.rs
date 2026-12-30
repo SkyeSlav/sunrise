@@ -1,6 +1,6 @@
 use crate::game::ClientGame;
 use crate::game::client_side::replica_effects::{VisualState, display_fire_animation};
-use crate::game::client_side::replicas::LivePose;
+use crate::game::client_side::replicas::{LivePose, OwnedPose};
 #[allow(unused_imports)]
 use sunrise_client::mesher::Vertex;
 use sunrise_core::{
@@ -20,13 +20,15 @@ use sunrise_sim::{
 
 struct TridentDraw<'a> {
     wire: u32,
-    position: Vec3,
     yaw: f32,
     pitch: f32,
     flame: Option<Vec3>,
     partial: f32,
     trident: &'a ThrownTrident,
     at: [f64; 3],
+    tick_count: i32,
+    burning: bool,
+    captured: Option<&'a super::pickups::TridentPickupRender>,
 }
 
 impl ClientGame<'_> {
@@ -83,16 +85,22 @@ impl ClientGame<'_> {
             let flame = display_fire_animation(base.kind, &state).then(|| state.flame_at(alpha));
             Some(TridentDraw {
                 wire,
-                position,
                 yaw,
                 pitch,
                 flame,
                 partial,
                 trident: t,
                 at,
+                tick_count: self
+                    .client
+                    .replicas
+                    .live_pose(key)
+                    .map_or(base.tick_count as i32, |pose| pose.tick_count),
+                burning: state.fire_ticks > 0 || state.shared_on_fire,
+                captured: None,
             })
         });
-        self.draw_tridents(lp, camera, live, out, true);
+        self.draw_tridents(lp, camera, live, out);
     }
     fn draw_tridents<'a>(
         &self,
@@ -100,7 +108,6 @@ impl ClientGame<'_> {
         camera: glam::DVec3,
         tridents: impl Iterator<Item = TridentDraw<'a>>,
         out: &mut Vec<Vertex>,
-        consult: bool,
     ) {
         let model = &self.client.trident_model;
         let uv = self
@@ -121,11 +128,19 @@ impl ClientGame<'_> {
             .and_then(|e| self.client.gui.atlas.sprites.get(e))
             .map(|r| [r.u0, r.v0, r.u1, r.v1]);
         for draw in tridents {
-            let l = lp.common.lv.world.light(
-                draw.position.x.floor() as i32,
-                draw.position.y.floor() as i32,
-                draw.position.z.floor() as i32,
-            );
+            // `EntityRenderer.getPackedLightCoords`: sampled at the interpolated eye
+            // position, block light 15 while burning. A pickup keeps the light and fire
+            // flag extracted when it was taken.
+            let l = match draw.captured {
+                Some(captured) => captured.scene_light,
+                None => lp.common.lv.world.light(
+                    draw.at[0].floor() as i32,
+                    (draw.at[1] + 0.13).floor() as i32,
+                    draw.at[2].floor() as i32,
+                ),
+            };
+            let block_light = if draw.burning { 15 } else { l & 15 };
+            let packed = (u32::from(l >> 4) * 16) | ((u32::from(block_light) * 16) << 8);
             if let Some(flame) = draw.flame {
                 // The flames face the camera, turned round in the front view.
                 let fire_yaw = if self.client.camera_type
@@ -146,55 +161,84 @@ impl ClientGame<'_> {
                     out,
                 );
             }
-            let resolved = if consult {
-                super::native_entity_renderers::trident_renderer()
-            } else {
-                None
-            };
-            if consult {
-                if resolved.is_some()
-                    || super::native_render_state_modifiers::has_render_state_modifiers(
-                        "minecraft:trident",
-                    )
-                {
-                    let mut entity = trident_render_state(&draw, camera);
-                    self.apply_render_state_modifiers(
+            let resolved = super::native_entity_renderers::trident_renderer();
+            if let Some(captured_state) = draw.captured.and_then(|c| c.state.as_ref()) {
+                // The pickup particle submits the state captured at pick-up through the
+                // registered renderer; modifiers already ran at extraction.
+                if let Some(resolved) = resolved {
+                    let mut entity = captured_state.clone();
+                    entity.position = draw.at;
+                    let dx = draw.at[0] - camera.x;
+                    let dy = draw.at[1] - camera.y;
+                    let dz = draw.at[2] - camera.z;
+                    entity.distance_to_camera_sq = dx * dx + dy * dy + dz * dz;
+                    let block = [
+                        draw.at[0].floor() as i32,
+                        draw.at[1].floor() as i32,
+                        draw.at[2].floor() as i32,
+                    ];
+                    if self.mod_entity_renderer_geometry_prepared(
                         lp,
+                        &resolved,
+                        &entity,
                         "minecraft:trident",
+                        glam::DVec3::from_array(draw.at) - camera,
                         None,
-                        (draw.wire != 0).then_some(draw.wire),
-                        &mut entity,
-                    );
-                    if let Some(resolved) = resolved {
-                        let at_vec = glam::DVec3::from_array(draw.at);
-                        let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
-                        let block = [
-                            draw.at[0].floor() as i32,
-                            draw.at[1].floor() as i32,
-                            draw.at[2].floor() as i32,
-                        ];
-                        if self.mod_entity_renderer_geometry_prepared(
-                            lp,
-                            &resolved,
-                            &entity,
-                            "minecraft:trident",
-                            at_vec - camera,
-                            Some(at_vec),
-                            camera,
-                            None,
-                            block,
-                            packed,
-                            out,
-                        ) {
-                            continue;
-                        }
+                        camera,
+                        None,
+                        block,
+                        packed,
+                        out,
+                    ) {
+                        continue;
                     }
                 }
-            } else {
-                // Pickup particles keep a separate modifier dispatch and never consult the renderer table.
-                self.run_stock_render_state_modifiers(lp, "minecraft:trident", draw.wire, || {
-                    trident_render_state(&draw, camera)
-                });
+            } else if draw.captured.is_none()
+                && (resolved.is_some()
+                    || super::native_render_state_modifiers::has_render_state_modifiers(
+                        "minecraft:trident",
+                    ))
+            {
+                let mut entity = trident_render_state(
+                    draw.wire,
+                    draw.partial,
+                    draw.at,
+                    draw.yaw,
+                    draw.pitch,
+                    draw.tick_count,
+                    draw.trident,
+                    camera,
+                );
+                self.apply_render_state_modifiers(
+                    lp,
+                    "minecraft:trident",
+                    None,
+                    (draw.wire != 0).then_some(draw.wire),
+                    &mut entity,
+                );
+                if let Some(resolved) = resolved {
+                    let at_vec = glam::DVec3::from_array(draw.at);
+                    let block = [
+                        draw.at[0].floor() as i32,
+                        draw.at[1].floor() as i32,
+                        draw.at[2].floor() as i32,
+                    ];
+                    if self.mod_entity_renderer_geometry_prepared(
+                        lp,
+                        &resolved,
+                        &entity,
+                        "minecraft:trident",
+                        at_vec - camera,
+                        Some(at_vec),
+                        camera,
+                        None,
+                        block,
+                        packed,
+                        out,
+                    ) {
+                        continue;
+                    }
+                }
             }
             let (Some(model), Some(uv)) = (model, uv) else {
                 continue;
@@ -203,7 +247,6 @@ impl ClientGame<'_> {
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_rotation_y((draw.yaw - 90.0) * DEG_TO_RAD)
                 * glam::Mat4::from_rotation_z((draw.pitch + 90.0) * DEG_TO_RAD);
-            let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
             let poses = Poses::new(model);
             sunrise_client::mobs::render::draw(
                 model,
@@ -249,7 +292,6 @@ impl ClientGame<'_> {
             .filter_map(|p| match &p.taken {
                 super::pickups::Taken::Trident(t) => Some(TridentDraw {
                     wire: p.wire,
-                    position: p.pose.pos,
                     yaw: sunrise_core::mth::rot_lerp_f32(partial, p.pose.old_yaw, p.pose.yaw),
                     pitch: sunrise_core::mth::rot_lerp_f32(partial, p.pose.old_pitch, p.pose.pitch),
                     flame: display_fire_animation(
@@ -276,11 +318,84 @@ impl ClientGame<'_> {
                     partial,
                     trident: t,
                     at: super::pickups::position(p, alpha),
+                    tick_count: 0,
+                    burning: p.trident_render.as_ref().is_some_and(|c| c.on_fire),
+                    captured: p.trident_render.as_ref(),
                 }),
                 _ => None,
             });
-        // Pickup particles never consult the renderer table.
-        self.draw_tridents(lp, camera, taken, out, false);
+        self.draw_tridents(lp, camera, taken, out);
+    }
+    /// Extract the render state, eye light, and fire flag at `handleTakeItemEntity`
+    /// (`extractEntity(from, 1.0F)`), so the pickup particle submits through the
+    /// registered renderer with modifiers already applied once.
+    pub(in crate::game::client_side) fn extract_trident_pickup(
+        &self,
+        lp: &crate::game::ClientTurn,
+        wire: u32,
+        pose: &OwnedPose,
+        t: &ThrownTrident,
+    ) -> super::pickups::TridentPickupRender {
+        let at = [pose.pos.x, pose.pos.y, pose.pos.z];
+        let key = self.client.replicas.key_by_wire_i32(wire as i32);
+        let tick_count = key
+            .and_then(|key| self.client.replicas.live_pose(key))
+            .map(|pose| pose.tick_count)
+            .or_else(|| {
+                key.and_then(|key| self.client.replica_store.base(key))
+                    .map(|base| base.tick_count as i32)
+            })
+            .unwrap_or(0);
+        let on_fire = display_fire_animation(
+            mod_api::__private::entity_types::TRIDENT,
+            &VisualState {
+                fire_ticks: t.fire_ticks,
+                shared_on_fire: self.tracked_entity_on_fire(wire),
+                ..VisualState::detached(
+                    pose.pos,
+                    OldLiving {
+                        pos: pose.old_pos,
+                        yaw: pose.old_yaw,
+                        pitch: pose.old_pitch,
+                        head_yaw: 0.0,
+                        body_yaw: 0.0,
+                    },
+                )
+            },
+        );
+        let state = if super::native_entity_renderers::trident_renderer().is_some()
+            || super::native_render_state_modifiers::has_render_state_modifiers("minecraft:trident")
+        {
+            let mut state = trident_render_state(
+                wire,
+                1.0,
+                at,
+                pose.yaw,
+                pose.pitch,
+                tick_count,
+                t,
+                glam::DVec3::from_array(at),
+            );
+            self.apply_render_state_modifiers(
+                lp,
+                "minecraft:trident",
+                None,
+                (wire != 0).then_some(wire),
+                &mut state,
+            );
+            Some(state)
+        } else {
+            None
+        };
+        super::pickups::TridentPickupRender {
+            state,
+            scene_light: lp.common.lv.world.light(
+                at[0].floor() as i32,
+                (at[1] + 0.13).floor() as i32,
+                at[2].floor() as i32,
+            ),
+            on_fire,
+        }
     }
     pub(in crate::game) fn client_in_rain(
         &self,
@@ -360,11 +475,21 @@ impl ClientGame<'_> {
 const WATER_INERTIA: f32 = 0.99;
 
 /// Extracts a thrown trident's frame with its family payload using the shared builder.
-fn trident_render_state(draw: &TridentDraw<'_>, camera: glam::DVec3) -> mod_api::EntityRenderState {
-    let t = draw.trident;
-    mod_api::EntityRenderStateBuilder::new(draw.wire, draw.partial, draw.at, camera.to_array())
-        .age(t.life as f32 + draw.partial)
-        .rotation(draw.yaw, draw.pitch)
+/// `age` is the client `Entity.tickCount` plus the partial tick.
+#[allow(clippy::too_many_arguments)]
+fn trident_render_state(
+    wire: u32,
+    partial: f32,
+    at: [f64; 3],
+    yaw: f32,
+    pitch: f32,
+    tick_count: i32,
+    t: &ThrownTrident,
+    camera: glam::DVec3,
+) -> mod_api::EntityRenderState {
+    mod_api::EntityRenderStateBuilder::new(wire, partial, at, camera.to_array())
+        .age(tick_count as f32 + partial)
+        .rotation(yaw, pitch)
         .size([2.0 * HALF as f32, 2.0 * HALF as f32], 0.13)
         .payload(mod_api::EntityRenderPayload::Trident(
             mod_api::__private::built::TridentRenderState {
