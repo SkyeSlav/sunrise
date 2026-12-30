@@ -2717,6 +2717,7 @@ impl crate::game::ClientGame<'_> {
                 crumbling_stage: None,
                 crumbled: Vec::new(),
                 lit: Vec::new(),
+                lines: Vec::new(),
                 prepared: prepared_route(
                     self.client.pack_ids.is_some(),
                     !self.client.native_shaders.picked.is_empty(),
