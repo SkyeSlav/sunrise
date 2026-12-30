@@ -1537,80 +1537,107 @@ pub struct DeferredSettlement {
 }
 
 impl DeferredSettlement {
-    /// Forces each affected region file and folder once with the publisher lock released, then verifies every prepared entry.
+    /// Forces each affected region file and folder once per attempt with the publisher lock released, verifies every prepared entry, and reinstalls a failed entry's wanted generation before the next attempt, as single-record reconciliation does.
     pub fn force(&mut self) {
-        let mut files = BTreeMap::<PathBuf, Option<io::Error>>::new(); // LOOKUP
-        let mut folders = BTreeMap::<PathBuf, Option<io::Error>>::new(); // LOOKUP
-        for entry in &self.entries {
-            if entry.stage != SettlementStage::Installed {
-                continue;
-            }
-            let Some(canonical) = &entry.canonical else {
-                continue;
-            };
-            match canonical {
-                Canonical::Region { path, .. } => {
-                    files.entry(path.clone()).or_default();
-                    folders.entry(parent_folder(path)).or_default();
-                }
-                Canonical::File { path } => {
-                    folders.entry(parent_folder(path)).or_default();
-                }
-            }
-        }
-        #[cfg(test)]
-        let gate = self.gate.clone();
-        // ORDER-FREE: sorted keys
-        for (path, failed) in &mut files {
-            #[cfg(test)]
-            let gated = gate_pass(&gate, GatePoint::RecordForce).err();
-            #[cfg(not(test))]
-            let gated: Option<io::Error> = None;
-            *failed = gated.or_else(|| region::sync_file(path).err());
-        }
-        // ORDER-FREE: sorted keys
-        for (folder, failed) in &mut folders {
-            *failed = region::sync_dir(folder).err();
-        }
         let mut failed_files = BTreeMap::<SaveFile, usize>::new(); // LOOKUP
-        for i in 0..self.entries.len() {
-            if self.entries[i].stage != SettlementStage::Installed {
-                continue;
-            }
-            let outcome = {
-                let entry = &self.entries[i];
-                if entry.file.is_none() {
+        for attempt in 0..FORCE_ATTEMPTS {
+            let mut files = BTreeMap::<PathBuf, Option<io::Error>>::new(); // LOOKUP
+            let mut folders = BTreeMap::<PathBuf, Option<io::Error>>::new(); // LOOKUP
+            for entry in &self.entries {
+                if entry.stage != SettlementStage::Installed {
                     continue;
                 }
                 let Some(canonical) = &entry.canonical else {
                     continue;
                 };
-                let path = canonical.path();
-                let forced = match canonical {
-                    Canonical::Region { .. } => files.get(path).and_then(Option::as_ref),
-                    Canonical::File { .. } => None,
-                }
-                .or_else(|| folders.get(&parent_folder(path)).and_then(Option::as_ref));
-                if let Some(error) = forced {
-                    Err(copied(error))
-                } else {
-                    match &entry.wanted {
-                        Some(wanted) => match canonical.matches(wanted) {
-                            Ok(true) => Ok(()),
-                            Ok(false) => {
-                                Err(io::Error::other("the prepared generation did not verify"))
-                            }
-                            Err(error) => Err(error),
-                        },
-                        None => Err(io::Error::other(
-                            "a settlement entry has no wanted generation",
-                        )),
+                match canonical {
+                    Canonical::Region { path, .. } => {
+                        files.entry(path.clone()).or_default();
+                        folders.entry(parent_folder(path)).or_default();
+                    }
+                    Canonical::File { path } => {
+                        folders.entry(parent_folder(path)).or_default();
                     }
                 }
-            };
-            match outcome {
-                Ok(()) => self.entries[i].stage = SettlementStage::Ready,
-                Err(error) => {
+            }
+            if files.is_empty() && folders.is_empty() {
+                break;
+            }
+            #[cfg(test)]
+            let gate = self.gate.clone();
+            // ORDER-FREE: sorted keys
+            for (path, failed) in &mut files {
+                #[cfg(test)]
+                let gated = gate_pass(&gate, GatePoint::RecordForce).err();
+                #[cfg(not(test))]
+                let gated: Option<io::Error> = None;
+                *failed = gated.or_else(|| region::sync_file(path).err());
+            }
+            // ORDER-FREE: sorted keys
+            for (folder, failed) in &mut folders {
+                *failed = region::sync_dir(folder).err();
+            }
+            let mut failures: Vec<(usize, io::Error)> = Vec::new();
+            for i in 0..self.entries.len() {
+                if self.entries[i].stage != SettlementStage::Installed {
+                    continue;
+                }
+                let outcome = {
+                    let entry = &self.entries[i];
+                    if entry.file.is_none() {
+                        continue;
+                    }
+                    let Some(canonical) = &entry.canonical else {
+                        continue;
+                    };
+                    let path = canonical.path();
+                    let forced = match canonical {
+                        Canonical::Region { .. } => files.get(path).and_then(Option::as_ref),
+                        Canonical::File { .. } => None,
+                    }
+                    .or_else(|| folders.get(&parent_folder(path)).and_then(Option::as_ref));
+                    if let Some(error) = forced {
+                        Err(copied(error))
+                    } else {
+                        match &entry.wanted {
+                            Some(wanted) => match canonical.matches(wanted) {
+                                Ok(true) => Ok(()),
+                                Ok(false) => Err(io::Error::other(
+                                    "the prepared generation did not verify",
+                                )),
+                                Err(error) => Err(error),
+                            },
+                            None => Err(io::Error::other(
+                                "a settlement entry has no wanted generation",
+                            )),
+                        }
+                    }
+                };
+                match outcome {
+                    Ok(()) => self.entries[i].stage = SettlementStage::Ready,
+                    Err(error) => failures.push((i, error)),
+                }
+            }
+            if failures.is_empty() {
+                break;
+            }
+            if attempt + 1 == FORCE_ATTEMPTS {
+                for (i, error) in failures {
+                    fail_entry(&mut self.entries, &mut failed_files, i, error);
+                }
+                break;
+            }
+            for (i, error) in failures {
+                let reinstalled = {
+                    let entry = &self.entries[i];
+                    match (&entry.canonical, &entry.wanted) {
+                        (Some(canonical), Some(wanted)) => {
+                            canonical.install(wanted, entry.id, attempt + 1, None)
+                        }
+                        _ => Err(error),
+                    }
+                };
+                if let Err(error) = reinstalled {
                     fail_entry(&mut self.entries, &mut failed_files, i, error);
                 }
             }
