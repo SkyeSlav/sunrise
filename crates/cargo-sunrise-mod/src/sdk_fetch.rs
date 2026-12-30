@@ -822,6 +822,27 @@ pub(crate) fn fetch_slices(
     Ok(package)
 }
 
+/// Fetches and verifies the SDK's `api-source.tar.xz` into the per-user SDK cache when a command
+/// (such as a fresh `run`) has not unpacked `.sunrise/sdk/api` in the project directory.
+pub(crate) fn fetch_api_source(
+    base: &Base,
+    index: &Index,
+    dir: &Path,
+    stamp: &CacheStamp,
+) -> Result<PathBuf, String> {
+    let _lock = cache_lock(dir, &["api-source", stamp.as_str()])?;
+    let into = dir.join("api-source");
+    let api = into.join("api");
+    if stamp.matches(&into) && api.is_dir() {
+        return Ok(api);
+    }
+    remove_dir_if_exists(&into)?;
+    fs::create_dir_all(&into).map_err(|e| io_err(&into, e))?;
+    unpack(base, index, API_SOURCE, &into, "api", API_LIMIT)?;
+    stamp.write(&into)?;
+    Ok(api)
+}
+
 /// Unpacks the verified tool asset into a fresh temp directory so no stale copy runs.
 pub(crate) fn fetch_tool(
     base: &Base,

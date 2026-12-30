@@ -394,6 +394,8 @@ pub struct Guest {
     pub(super) inventory_carried_sent: Option<ItemStack>,
     /// `remoteCarried` for the open window, including menus run by Game rather than Hub.
     pub(super) open_carried_sent: Option<(i32, Option<ItemStack>)>,
+    /// `ServerPlayer.containerSynchronizer`'s hash cache, new with each body.
+    pub(super) component_hashes: sunrise_items::item_data::encoder_cache::ComponentHashes,
     pub menu_state: i32,
     /// `lastSentHealth`, `lastSentFood` and `lastFoodSaturationZero`.
     pub sent_health: Option<(f32, i32, bool)>,
@@ -925,6 +927,7 @@ impl Guest {
             removed_server_only: Vec::new(),
             inventory_carried_sent: None,
             open_carried_sent: None,
+            component_hashes: Default::default(),
             menu_state: 0,
             sent_health: None,
             sent_xp: None,
@@ -1640,7 +1643,7 @@ mod tests {
         let mut inner = ItemStack::new("minecraft:diamond", 2);
         inner.data_mut().custom_name = Some(name);
         let mut boxed = ItemStack::new("minecraft:shulker_box", 1);
-        boxed.data_mut().container = vec![(0, inner)];
+        boxed.data_mut().container = vec![(0, inner)].into();
         let id = |name: &str| if name.ends_with(":diamond") { 22 } else { 7 };
 
         let sent = stack_to_network(id, |_, _| None, &Some(boxed));

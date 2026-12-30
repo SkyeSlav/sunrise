@@ -2615,6 +2615,12 @@ kind = "shared_trait"
 lp = "mutable"
 owner = "::sunrise_gameplay_common::game::payload_transport::PayloadTransportGameExt1<'_>"
 
+[host.server."PayloadsBackendMut::player_send_presentation"]
+borrow = "mutable"
+kind = "shared_trait"
+lp = "mutable"
+owner = "::sunrise_gameplay_common::game::payload_transport::PayloadTransportGameExt1<'_>"
+
 [host.server."PayloadsBackendMut::player_send_payload"]
 borrow = "mutable"
 kind = "shared_trait"
@@ -3590,6 +3596,7 @@ client = [
     "ClientViewClientHost::camera",
     "ClientViewClientHost::camera_entity",
     "ClientViewClientHost::crosshair_target",
+    "ClientViewClientHost::current_contextual_bar",
     "ClientViewClientHost::jump_riding_scale",
     "ClientViewClientHost::jumpable_vehicle",
     "ClientViewClientHost::local_item_use",

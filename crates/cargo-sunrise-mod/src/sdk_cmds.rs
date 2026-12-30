@@ -258,7 +258,7 @@ fn nightly_hint(pin: &str, restriction: Result<(), String>, check: &str) -> Stri
         Err(reason) => {
             let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
             format!(
-                "Nightly rebuild: portability beyond pinned build {pin} cannot be established ({reason}). Native binaries must be rebuilt for the target SDK."
+                "Nightly rebuild: portability beyond pinned build {pin} is unknown ({reason}). Native binaries must be rebuilt for the target SDK."
             )
         }
     }
@@ -281,16 +281,10 @@ fn package_rebuild_hint(path: &Path, manifest: &Manifest) -> Option<String> {
                 table.made_for
             ));
         }
-        if game_uses::declared(manifest)
-            && !table
-                .entries
-                .iter()
-                .any(|entry| entry.id.starts_with(game_uses::PREFIX))
-        {
-            return Err(format!(
-                "{USES_FILE} has no fingerprints for declared game code"
-            ));
-        }
+        check_fingerprints(
+            manifest,
+            table.entries.iter().map(|entry| entry.id.as_str()),
+        )?;
         let bytes = Package::entry(
             path,
             "Cargo.toml",
@@ -306,6 +300,39 @@ fn package_rebuild_hint(path: &Path, manifest: &Manifest) -> Option<String> {
         Ok(())
     };
     Some(nightly_hint(pin, validate(), CHECK_ARCHIVE))
+}
+
+fn check_fingerprints<'a>(
+    manifest: &Manifest,
+    recorded: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let missing = game_uses::missing_fingerprints(manifest, recorded);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "missing pinned fingerprints for {}",
+        missing.join(", ")
+    ))
+}
+
+fn project_fingerprints(
+    manifest: &Manifest,
+    pin: &str,
+    package: &sunrise_native_build::prebuilt::Package,
+) -> Result<(), String> {
+    if !game_uses::declared(manifest) {
+        return Ok(());
+    }
+    let data = game_uses::Data::read_slices(&package.api, &package.engine, pin)
+        .map_err(|error| error.to_string())?;
+    let entries = data.entries(manifest);
+    check_fingerprints(
+        manifest,
+        entries.iter().filter_map(|(id, value)| {
+            matches!(value, game_uses::Now::Is { .. }).then_some(id.as_str())
+        }),
+    )
 }
 
 fn exact_rebuild_hint(pin: &str, reason: &str) -> String {
@@ -894,28 +921,31 @@ fn check_mod_with_fetch(
             true,
             sunrise_native_build::BuildDiagnostics::default(),
         )
-        .map(|_| ())
+        .map(|built| built.sdk_package().clone())
     } else {
         crate::dev::check(&cargo, &package, with)
     };
-    if let Err(error) = built {
-        // The compiler's error stands; the notes of the changes that may explain it follow it.
-        let Ok(Ok(sources)) = uses_table::read(root, &package.manifest) else {
-            return Err(error);
-        };
-        // The notes since the build the mod last compiled against; with none recorded, only the
-        // pinned build's own, and the line after them says how to read older ones.
-        let last = sdk_notes::last_built(root);
-        let chain = sdk_notes::chain(&sdk, last.as_deref(), |build| match &last {
-            Some(_) => fetch_index_only(root, build),
-            None => Err(format!(
-                "no build this mod compiled against is recorded; `cargo sunrise-mod sdk diff <build> {}` lists the notes since one",
-                sdk.build()
-            )),
-        });
-        let explained = sdk_notes::explaining(&chain.notes, surface, &sources);
-        return Err(sdk_notes::with_notes(error, &explained, &chain));
-    }
+    let checked_sdk = match built {
+        Ok(sdk) => sdk,
+        Err(error) => {
+            // The compiler's error stands; the notes of the changes that may explain it follow it.
+            let Ok(Ok(sources)) = uses_table::read(root, &package.manifest) else {
+                return Err(error);
+            };
+            // The notes since the build the mod last compiled against; with none recorded, only the
+            // pinned build's own, and the line after them says how to read older ones.
+            let last = sdk_notes::last_built(root);
+            let chain = sdk_notes::chain(&sdk, last.as_deref(), |build| match &last {
+                Some(_) => fetch_index_only(root, build),
+                None => Err(format!(
+                    "no build this mod compiled against is recorded; `cargo sunrise-mod sdk diff <build> {}` lists the notes since one",
+                    sdk.build()
+                )),
+            });
+            let explained = sdk_notes::explaining(&chain.notes, surface, &sources);
+            return Err(sdk_notes::with_notes(error, &explained, &chain));
+        }
+    };
     sdk_notes::record_built(root, sdk.build())?;
     match uses_table::scan(entry, root, &package.manifest, surface)? {
         Scanned::Uses(uses) => {
@@ -928,7 +958,11 @@ fn check_mod_with_fetch(
             }
             eprintln!(
                 "note: {}",
-                nightly_hint(&native.sunrise, Ok(()), CHECK_PROJECT)
+                nightly_hint(
+                    &native.sunrise,
+                    project_fingerprints(&package.manifest, &native.sunrise, &checked_sdk),
+                    CHECK_PROJECT,
+                )
             );
         }
         Scanned::Exact(reason) => {
@@ -1021,6 +1055,122 @@ mod tests {
 
     const BUILD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_BUILD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn project_and_archive_hints_name_the_missing_game_code_fingerprint() {
+        const FIRST: &str = "sunrise_client::game::first";
+        const SECOND: &str = "sunrise_client::game::second";
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = format!(
+            "id='greeter'\nname='Greeter'\nversion='0.1.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='26.3'\nsunrise='{BUILD}'\n\
+            [[native.mixin]]\nid='one'\ntarget='{FIRST}'\nkind='HEAD'\nhelper='src/one.rs'\n\
+            [[native.mixin]]\nid='two'\ntarget='{SECOND}'\nkind='HEAD'\nhelper='src/two.rs'\n"
+        );
+        let parsed = Manifest::parse(&manifest).unwrap();
+        let slices = sunrise_native_build::prebuilt::Package::at(dir.path());
+        std::fs::create_dir_all(&slices.api).unwrap();
+        std::fs::create_dir_all(&slices.engine).unwrap();
+        let write = |path: std::path::PathBuf, fields: serde_json::Value| {
+            let mut doc = serde_json::json!({"schema": 1, "build": {"commit": BUILD}});
+            doc.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            std::fs::write(path, doc.to_string()).unwrap();
+        };
+        write(
+            slices.engine.join("functions.json"),
+            serde_json::json!({
+                "crates": {"sunrise_client": {"library": "sunrise_client", "modules": {"sunrise_client::game": []}}},
+                "functions": {(FIRST): {"module": "sunrise_client::game", "file": "crates/sunrise-client/src/game.rs",
+                    "span": [0, 1], "signature_hash": "sig", "sha256": "body"}},
+                "refused": {},
+            }),
+        );
+        write(
+            slices.api.join("internals.json"),
+            serde_json::json!({"internals": []}),
+        );
+        write(
+            slices.api.join("loops.json"),
+            serde_json::json!({"loops": []}),
+        );
+        let project = nightly_hint(
+            BUILD,
+            project_fingerprints(&parsed, BUILD, &slices),
+            CHECK_PROJECT,
+        );
+        let table = UsesTable {
+            schema: mod_surface::uses::USES_SCHEMA,
+            made_for: BUILD.into(),
+            entries: vec![mod_surface::uses::Entry::plain(
+                format!("game:fn:{FIRST}"),
+                "sig:body".into(),
+            )],
+        }
+        .to_json();
+        let cargo = "[package]\nname='greeter'\n[dependencies]\nsunrise-mod-api={path='.sunrise/sdk/api/crates/sunrise-mod-api'}\n";
+        let archive = dir.path().join("greeter.smod");
+        std::fs::write(
+            &archive,
+            Package::write_files(
+                &manifest,
+                &[
+                    ("Cargo.toml", cargo.as_bytes()),
+                    ("src/one.rs", &[]),
+                    ("src/two.rs", &[]),
+                    (USES_FILE, table.as_bytes()),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let archived = archived_rebuild_hint(&archive).unwrap();
+        for hint in [project, archived] {
+            assert!(
+                hint.contains("is unknown") && hint.contains(SECOND),
+                "{hint}"
+            );
+            assert!(!hint.contains(FIRST), "{hint}");
+        }
+        let loops = slices.api.join("loops.json");
+        std::fs::write(&loops, b"{broken json").unwrap();
+        let corrupt = nightly_hint(
+            BUILD,
+            project_fingerprints(&parsed, BUILD, &slices),
+            CHECK_PROJECT,
+        );
+        assert!(
+            corrupt.contains("is unknown") && corrupt.contains("loops.json"),
+            "{corrupt}"
+        );
+        assert!(
+            !corrupt.contains(FIRST) && !corrupt.contains(SECOND),
+            "{corrupt}"
+        );
+
+        let other_build = "b".repeat(40);
+        std::fs::write(
+            &loops,
+            serde_json::json!({"schema": 1, "build": {"commit": other_build}, "loops": []})
+                .to_string(),
+        )
+        .unwrap();
+        let wrong_build = nightly_hint(
+            BUILD,
+            project_fingerprints(&parsed, BUILD, &slices),
+            CHECK_PROJECT,
+        );
+        assert!(
+            wrong_build.contains("loops.json")
+                && wrong_build.contains(&other_build)
+                && wrong_build.contains("fetch the SDK again"),
+            "{wrong_build}"
+        );
+        assert!(
+            !wrong_build.contains(FIRST) && !wrong_build.contains(SECOND),
+            "{wrong_build}"
+        );
+    }
 
     #[test]
     fn package_hint_uses_pinned_metadata_and_validates_sdk_dependency_paths() {

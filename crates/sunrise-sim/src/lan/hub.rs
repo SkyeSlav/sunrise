@@ -1783,17 +1783,16 @@ impl Hub {
         id
     }
     pub fn stack(&mut self, s: &Option<ItemStack>) -> Option<sunrise_protocol::item::Stack> {
-        self.stack_projecting(s, &|_| ())
+        Some(self.stack_projecting(s.as_ref()?, &|_| ()))
     }
 
     pub(super) fn stack_projecting(
         &mut self,
-        s: &Option<ItemStack>,
+        source: &ItemStack,
         projected: &dyn Fn(&sunrise_world::component_value::consume_effects::Admitted),
-    ) -> Option<sunrise_protocol::item::Stack> {
-        let source = s.as_ref()?;
+    ) -> sunrise_protocol::item::Stack {
         self.item_id(&source.item);
-        Some(self.stack_encoder().encode(source, projected))
+        self.stack_encoder().encode(source, projected)
     }
 
     fn stack_encoder(&self) -> StackEncoder<'_> {
@@ -4868,6 +4867,7 @@ pub(super) mod tests {
     mod pending_move_bound_tests;
     mod pending_move_scope_tests;
     mod pending_move_tests;
+    mod shared_component_tests;
     mod skin_parts_tests;
     mod sound_tests;
     use super::*;

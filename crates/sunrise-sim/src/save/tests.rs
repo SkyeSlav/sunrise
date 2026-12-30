@@ -5687,6 +5687,65 @@ fn a_legacy_top_level_inventory_migrates_to_the_declared_path_through_a_chunk_sa
     );
 }
 
+/// A slot's cached component whose key stays the same is saved with its new value, not with the one the chunk was loaded with.
+#[test]
+fn a_chunk_save_writes_a_changed_value_of_an_equal_encoder_cache_key() {
+    use crate::{containers::BlockEntity, items::Items};
+    use mod_api::EncodingKey;
+    use sunrise_items::item_data::encoder_cache::with_cached_encodings_for_tests;
+    const ENGINE: &str = "test:engine";
+    let _declared = DeclaredContainer::new(9, &[]);
+    let (reg, biomes) = loot_tests::fixture();
+    let chest = reg.default_state("minecraft:chest").unwrap();
+    let source = sunrise_core::nbt::parse_snbt(
+        r#"{id:"test:machine",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:1,components:{"test:engine":{serial:1,energy:10}}}]}"#,
+    )
+    .unwrap()
+    .0;
+    // A chunk as loading it leaves it, with its saved block entity as the source.
+    let open = |saved: Tag| {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(1, 64, 2, chest.0);
+        let (pos, entity) = decode_block_entity(&saved, &Default::default()).unwrap();
+        chunk.block_entities.push((pos, entity));
+        chunk.saved = Some(Arc::new(ChunkExtras {
+            block_entity_sources: vec![(pos, saved)],
+            ..ChunkExtras::default()
+        }));
+        chunk
+    };
+    // Each opened world has an encoder cache of its own.
+    let save_and_reopen = |chunk: &Chunk| {
+        let items = Items::default();
+        let shape = LevelShape::OVERWORLD;
+        let saved = encode_with(chunk, &reg, &biomes, None, shape, &items);
+        let Some(Tag::List(list)) = saved.tag.get("block_entities") else {
+            panic!("no block entities");
+        };
+        open(list[0].clone())
+    };
+    fn slot(chunk: &mut Chunk) -> &mut Option<crate::items::ItemStack> {
+        match &mut chunk.block_entities[0].1 {
+            BlockEntity::Mod(machine) => machine.item_slot_mut(0),
+            _ => panic!("not a mod's"),
+        }
+    }
+    let energy = |chunk: &mut Chunk| {
+        let stack = slot(chunk).as_ref().unwrap();
+        let value = stack.data().unwrap().value(ENGINE).unwrap();
+        value.get("energy").cloned()
+    };
+    let by_serial = [(ENGINE, EncodingKey::fields(["serial"]))];
+    with_cached_encodings_for_tests(&by_serial, || {
+        let mut reopened = save_and_reopen(&open(source));
+        assert_eq!(energy(&mut reopened), Some(Tag::Int(10)));
+        let engine = Tag::compound([("serial", Tag::Int(1)), ("energy", Tag::Int(30))]);
+        let stack = slot(&mut reopened).as_mut().unwrap();
+        stack.data_mut().set_other(ENGINE, Some(engine));
+        assert_eq!(energy(&mut save_and_reopen(&reopened)), Some(Tag::Int(30)));
+    });
+}
+
 #[test]
 fn a_nested_list_wins_over_a_stale_top_level_list_on_load() {
     use crate::items::ItemStack;

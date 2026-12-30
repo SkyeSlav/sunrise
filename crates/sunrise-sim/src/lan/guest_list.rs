@@ -250,6 +250,7 @@ impl GuestList {
     /// `ServerLevel.removePlayerImmediately` for a respawn: the listener keeps the old body and the row starts a fresh one.
     pub fn retain_body(&mut self, index: usize, pose: BodyPose) -> PlayerBodyId {
         let id = self.bodies.retain(&mut self.rows[index], pose);
+        self.rows[index].component_hashes = Default::default();
         self.reindex();
         id
     }
@@ -523,6 +524,36 @@ mod tests {
         assert_eq!(list.body_index(new), Some(1));
         list.remove(1, &mut ThreadSlab);
         assert_eq!(list.body_index(new), None);
+    }
+
+    #[test]
+    fn a_respawn_forgets_the_component_hashes_kept_of_the_old_body() {
+        let mut list = GuestList::default();
+        list.push(guest(1), &mut ThreadSlab);
+        let mut stack = sunrise_items::items::ItemStack::new("minecraft:stone", 1);
+        let named = sunrise_core::nbt::Tag::String("named".into());
+        stack.data_mut().custom_name = Some(named);
+        let compared = |list: &mut GuestList, mut hash: i32| {
+            let items = sunrise_items::items::Items::default();
+            let hashes = [("minecraft:custom_name", &mut hash)];
+            let known = list.update(0, |g| {
+                (g.component_hashes).kept(&stack, &items, hashes, |_, _| None)
+            });
+            assert!(known);
+            hash
+        };
+        assert_eq!(compared(&mut list, 7), 7);
+        assert_eq!(compared(&mut list, 8), 7);
+        let position = [0.0, 64.0, 0.0];
+        let pose = BodyPose {
+            position,
+            previous_position: position,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        list.retain_body(0, pose);
+        list.adopt_body(0);
+        assert_eq!(compared(&mut list, 8), 8);
     }
 
     #[test]

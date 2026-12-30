@@ -165,7 +165,7 @@ impl ParticleStreamCodec<crate::ItemStack> {
                 }
                 if let Some(components) = components {
                     stack
-                        .set_components(components.into_nbt())
+                        .set_components(components.into())
                         .map_err(|_| "invalid item components".to_owned())?;
                 }
                 Ok(stack)

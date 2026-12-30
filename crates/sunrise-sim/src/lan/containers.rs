@@ -15,8 +15,12 @@ use crate::{
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 use sunrise_core::random::RandomSource;
+use sunrise_items::item_data::encoder_cache::EncoderCache;
 use sunrise_protocol::{
-    item::{Hashed, Stack},
+    item::{
+        Hashed, Stack,
+        persistent::{component_id, component_name},
+    },
     menu_extra,
     packets::{
         configuration::CustomPayload,
@@ -1059,40 +1063,66 @@ impl Hub {
         Some(closed_menu)
     }
 
-    /// Project one live stack for a click claim. Reuse its admissions for the hash and
-    /// the projected bytes for a correction if the client guessed wrong.
+    /// `RemoteSlot.Synchronized.matches` for a slot the client claims to see as `predicted`, with
+    /// the projected bytes for a correction if it guessed wrong. The components are compared by
+    /// the hashes guest `i`'s player keeps, so by those of the cached codec.
     fn stack_against_claim(
         &mut self,
+        i: usize,
         source: &Option<ItemStack>,
         predicted: &Option<Hashed>,
     ) -> (Option<Stack>, bool) {
-        let Some(predicted) = predicted else {
-            return (self.stack(source), source.is_none());
+        let (Some(predicted), Some(source)) = (predicted, source) else {
+            return (self.stack(source), predicted.is_none() && source.is_none());
         };
+        let (wire, hashed) = self.hashed_stack(source);
+        let wire = Some(wire);
+        let Some(mut expected) = hashed.filter(|hashed| {
+            hashed.item == predicted.item
+                && hashed.count == predicted.count
+                && hashed.added.len() == predicted.added.len()
+        }) else {
+            return (wire, false);
+        };
+        let mut known = true;
+        if EncoderCache::takes_part() {
+            let mut kept = (self.guests).update(i, |g| std::mem::take(&mut g.component_hashes));
+            let items = self.encoder.items.clone();
+            let hashes = (expected.added.iter_mut())
+                .filter_map(|(id, hash)| Some((component_name(*id)?, hash)));
+            known = kept.kept(source, &items, hashes, |form, id| {
+                let hashed = self.hashed_stack(form).1?;
+                let id = component_id(id)?;
+                Some(hashed.added.iter().find(|(known, _)| *known == id)?.1)
+            });
+            (self.guests).update(i, |g| g.component_hashes = kept);
+        }
+        (wire, known && predicted.agrees_with(&expected))
+    }
+
+    /// One stack as it is sent and the hashes of its components, which reuse its admissions.
+    fn hashed_stack(&mut self, source: &ItemStack) -> (Stack, Option<Hashed>) {
         let projected = std::cell::RefCell::new(Vec::new());
         let wire = self.stack_projecting(source, &|effect| {
             projected.borrow_mut().push(effect.clone())
         });
         let projected = projected.into_inner();
-        let agreed = wire.as_ref().is_some_and(|wire| {
-            let names = SyncedNames {
-                builtin: &self.sync.builtin,
-                dynamic: &self.sync.dynamic,
-            };
-            if let Some(data) = source.as_ref().and_then(ItemStack::data) {
-                predicted.matches_with_admitted(wire, &names, &|name, bytes| {
-                    let matches =
-                        |effect: &sunrise_world::component_value::consume_effects::Admitted| {
-                            &effect.name == name && effect.wire.as_ref() == bytes
-                        };
-                    data.find_admitted_consume_effect(&matches)
-                        .or_else(|| projected.iter().find(|effect| matches(effect)).cloned())
-                })
-            } else {
-                predicted.matches(wire, &names)
-            }
-        });
-        (wire, agreed)
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let hashed = match source.data() {
+            None => Hashed::create(&wire, &names),
+            Some(data) => Hashed::create_with_admitted(&wire, &names, &|name, bytes| {
+                let matches =
+                    |effect: &sunrise_world::component_value::consume_effects::Admitted| {
+                        &effect.name == name && effect.wire.as_ref() == bytes
+                    };
+                data.find_admitted_consume_effect(&matches)
+                    .or_else(|| projected.iter().find(|effect| matches(effect)).cloned())
+            }),
+        };
+        (wire, hashed.ok())
     }
 
     /// `AbstractContainerMenu.synchronizeCarriedToRemote`: send only the cursor change.
@@ -1119,7 +1149,7 @@ impl Hub {
         }
         let carried = record.items.carried.clone();
         let (item, agreed) = match prediction {
-            Some(p) => self.stack_against_claim(&carried, &p.carried),
+            Some(p) => self.stack_against_claim(i, &carried, &p.carried),
             None => (self.stack(&carried), false),
         };
         self.guests.update(i, |g| {
@@ -1633,7 +1663,7 @@ impl Hub {
         for (slot, item) in items.iter().enumerate() {
             let net = match claimed.get(&slot) {
                 Some(predicted) => {
-                    let (net, agreed) = self.stack_against_claim(item, predicted);
+                    let (net, agreed) = self.stack_against_claim(i, item, predicted);
                     if agreed {
                         continue;
                     }

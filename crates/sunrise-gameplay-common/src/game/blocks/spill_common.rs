@@ -6,6 +6,7 @@ use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::position::BlockPos;
 use sunrise_core::random::RandomSource;
 use sunrise_game_data::block_entity_nbt;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_items::items::{ItemStack, Items};
 use sunrise_level::containers::BlockEntity;
 use sunrise_sim::{block_entity_item, furnace::FurnaceCooking};
@@ -30,6 +31,7 @@ pub fn source_snapshot(
     name: Option<Tag>,
     lock: Option<&Tag>,
     state: BlockStateId,
+    dimension: Option<mod_api::DimensionKey>,
 ) -> sunrise_world::loot::copy::BlockSource {
     if let Tag::Compound(fields) = &mut saved {
         if let Some(name) = name {
@@ -44,12 +46,22 @@ pub fn source_snapshot(
     if let Tag::Compound(fields) = &mut nbt {
         fields.remove_str("keepPacked");
     }
-    let collected = crate::game::block_items::mod_collected(&nbt, state);
+    let collected = crate::game::block_items::mod_collected(&nbt, state, dimension);
     let components = block_entity_item::collected_components_with_hooks(&nbt, collected.as_ref());
-    sunrise_world::loot::copy::BlockSource { nbt, components }
+    let shared = collected
+        .as_ref()
+        .map(mod_api::__private::output_shared_components)
+        .cloned()
+        .unwrap_or_default();
+    sunrise_world::loot::copy::BlockSource {
+        nbt,
+        components,
+        shared,
+    }
 }
 
-/// Captures the live, saved or empty block entity for a loot roll.
+/// Captures the live, saved or empty block entity for a loot roll, which Java hands over without
+/// saving it.
 pub fn world_source(
     world: &sunrise_level::world::World,
     pos: [i32; 3],
@@ -57,12 +69,13 @@ pub fn world_source(
     items: &Items,
     encode: impl FnOnce((i32, i32, i32), &BlockEntity, &str) -> Tag,
     state: BlockStateId,
+    dimension: Option<mod_api::DimensionKey>,
 ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
     let key = (pos[0], pos[1], pos[2]);
     let saved = match world.block_entities.get(&key) {
-        Some(entity) => {
+        Some(entity) => encoding_live(|| {
             live_full_metadata(world, key, entity, block, items, encode(key, entity, block))
-        }
+        }),
         None => saved_entity(world, pos).or_else(|| {
             // Sparse storage can omit an empty block entity, but its type's
             // implicit components still belong to the loot source. Use the
@@ -84,6 +97,7 @@ pub fn world_source(
         world.block_names.get(&key).cloned(),
         world.block_lock(key),
         state,
+        dimension,
     )))
 }
 
@@ -125,12 +139,13 @@ impl Pending {
         pos: [i32; 3],
         saved: Tag,
         state: BlockStateId,
+        dimension: Option<mod_api::DimensionKey>,
     ) {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
         self.record_source(
             pos,
-            source_snapshot(saved, name, world.block_lock(key), state),
+            source_snapshot(saved, name, world.block_lock(key), state, dimension),
             &world.item_catalog,
         );
     }
@@ -139,9 +154,11 @@ impl Pending {
         pos: [i32; 3],
         tag: &sunrise_core::nbt::Tag,
         state: BlockStateId,
+        dimension: Option<mod_api::DimensionKey>,
         items: &sunrise_items::items::Items,
     ) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None, state), items);
+        let source = source_snapshot(tag.clone(), None, None, state, dimension);
+        self.record_source(pos, source, items);
     }
     pub fn record_source(
         &mut self,
@@ -1001,6 +1018,7 @@ impl GameLevel<'_> {
             self.items,
             |key, entity, block| self.encode_live_block_entity(key, entity, block),
             state,
+            mod_api::LevelHost::dimension(self),
         );
         let tool = self.interacting_tool.clone();
         let drops = self.roll_block_table(BlockTableRoll {
@@ -1038,15 +1056,19 @@ impl GameLevel<'_> {
         let key = (pos.x, pos.y, pos.z);
         let at = [pos.x, pos.y, pos.z];
         self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
+        let dimension = mod_api::LevelHost::dimension(self);
         let packed_data = if let Some(entity) = self.world.block_entities.get(&key) {
             let name = &self.facts.get(state).name;
-            let current = self.encode_live_block_entity(key, entity, name);
-            let saved = live_full_metadata(self.world, key, entity, name, self.items, current);
-            self.pending.record_from(self.world, at, saved, state);
+            let saved = encoding_live(|| {
+                let current = self.encode_live_block_entity(key, entity, name);
+                live_full_metadata(self.world, key, entity, name, self.items, current)
+            });
+            self.pending
+                .record_from(self.world, at, saved, state, dimension);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
             self.pending
-                .record_saved(at, &tag, state, &self.world.item_catalog);
+                .record_saved(at, &tag, state, dimension, &self.world.item_catalog);
             if self.native_authoritative
                 && crate::game::native_hooks::exp_drop::wants_drop_data(state)
             {

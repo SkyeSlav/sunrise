@@ -2,6 +2,7 @@ use std::sync::Arc;
 use sunrise_core::{geometry::Aabb, position::BlockPos};
 use sunrise_core::{geometry::Vec3, random::RandomSource};
 use sunrise_gameplay_common::game_master_blocks::is_game_master_block;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_world::level::{
     Behaviours, BucketContent, LevelAccess as _, LevelEvent, PlayerEffect, Ticks,
 };
@@ -258,6 +259,7 @@ impl crate::game::ServerGame<'_> {
         let facts = self.common.res.facts().get(state).clone();
         let key = (pos[0], pos[1], pos[2]);
         self.unpack_loot(lp, container_loot_level::LootTarget::Block(key), None);
+        let dimension = Some(lp.common.lv.dim().key());
         let live = (!lp.common.pl.creative)
             .then(|| self.live_block_entity(lp, key, state))
             .flatten();
@@ -270,24 +272,26 @@ impl crate::game::ServerGame<'_> {
                 lp.common.lv.world.block_lock(key).cloned(),
             )),
             Some((entity, _)) => {
-                let saved = sunrise_sim::save::block_entity_encode::encode(
-                    key,
-                    entity,
-                    &facts.name,
-                    self.common.res.items(),
-                );
+                let items = self.common.res.items();
+                let saved = encoding_live(|| {
+                    sunrise_sim::save::block_entity_encode::encode(key, entity, &facts.name, items)
+                });
                 self.common
                     .pending
-                    .record_from(&lp.common.lv.world, pos, saved, state);
+                    .record_from(&lp.common.lv.world, pos, saved, state, dimension);
                 None
             }
             None => {
                 if !lp.common.pl.creative
                     && let Some(tag) = spill_common::saved_entity(&lp.common.lv.world, pos)
                 {
-                    self.common
-                        .pending
-                        .record_saved(pos, &tag, state, self.common.res.items());
+                    self.common.pending.record_saved(
+                        pos,
+                        &tag,
+                        state,
+                        dimension,
+                        self.common.res.items(),
+                    );
                     // Pots and other saved-only entities have no resident object, but
                     // this is still the original entity the break is about to remove.
                     if self.native_authoritative()
@@ -339,17 +343,20 @@ impl crate::game::ServerGame<'_> {
                     p.cause_food_exhaustion(0.005);
                 }
                 if let (Some((entity, _)), Some((generation, name, lock))) = (&live, mod_source) {
-                    let saved = self.encode_removed_block_entity(
-                        lp,
-                        key,
-                        entity,
-                        generation,
-                        &facts.name,
-                        self.common.res.items(),
-                    );
+                    let items = self.common.res.items();
+                    let block = &facts.name;
+                    let saved = encoding_live(|| {
+                        self.encode_removed_block_entity(lp, key, entity, generation, block, items)
+                    });
                     self.common.pending.record_source(
                         pos,
-                        spill_common::source_snapshot(saved, name, lock.as_ref(), broken),
+                        spill_common::source_snapshot(
+                            saved,
+                            name,
+                            lock.as_ref(),
+                            broken,
+                            dimension,
+                        ),
                         self.common.res.items(),
                     );
                 }

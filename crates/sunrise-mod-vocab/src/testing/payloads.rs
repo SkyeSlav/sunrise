@@ -3,8 +3,21 @@ use super::FakeHost;
 use crate::prelude::{PayloadTokensHost, PayloadsBackendMut, PayloadsServerHost};
 use crate::{
     PayloadAccepted, PayloadBundle, PayloadBytes, PayloadId, PayloadSendError, PayloadToken,
-    PlayerRef,
+    PlayerRef, PresentationSend, SendPresentationError,
 };
+
+/// One presentation list sent to a player with `PlayerRef::send_presentation`.
+// no wire: in-process testing harness state, not a mod boundary payload.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FakePresentationList {
+    /// The player the presentation sends were sent to.
+    pub player: PlayerRef,
+    /// The presentation sends, in list order.
+    pub sends: Vec<PresentationSend>,
+    /// Whether the bundle flag was set.
+    pub bundle: bool,
+}
 
 // no wire: in-process testing harness state, not a mod boundary payload.
 /// One queued server-to-player payload entry (player, channel id and exact body bytes), rolled back on abort.
@@ -74,6 +87,46 @@ impl PayloadsBackendMut for FakeHost {
             return Err(PayloadSendError::StaleEpoch);
         }
         Ok(PayloadAccepted::Queued)
+    }
+    /// Records the list, or refuses `Client` on a client fake, `ListTooLong` past 4096 sends on any bundle, `Stale` for a stale handle and `InvalidSound` for a non-finite sound field. An empty list records nothing.
+    fn player_send_presentation(
+        &mut self,
+        player: PlayerRef,
+        sends: &[PresentationSend],
+        bundle: bool,
+    ) -> Result<(), SendPresentationError> {
+        if self.client_side {
+            return Err(SendPresentationError::Client);
+        }
+        if sends.len() > 4096 {
+            return Err(SendPresentationError::ListTooLong { len: sends.len() });
+        }
+        if self.players.resolve(player).is_none() {
+            return Err(SendPresentationError::Stale);
+        }
+        for (index, send) in sends.iter().enumerate() {
+            if let PresentationSend::Sound {
+                position,
+                volume,
+                pitch,
+                ..
+            } = send
+                && (!position.iter().all(|value| value.is_finite())
+                    || !volume.is_finite()
+                    || !pitch.is_finite())
+            {
+                return Err(SendPresentationError::InvalidSound { index });
+            }
+        }
+        if sends.is_empty() {
+            return Ok(());
+        }
+        self.presentation.push(FakePresentationList {
+            player,
+            sends: sends.to_vec(),
+            bundle,
+        });
+        Ok(())
     }
 }
 

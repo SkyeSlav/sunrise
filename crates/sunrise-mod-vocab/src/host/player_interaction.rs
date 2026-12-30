@@ -40,8 +40,9 @@ pub trait PlayerInteractionBackend {
     /// creative) always may; an adventure or spectator player only with a stack whose
     /// `can_place_on` component matches the clicked block, the one `pos` lies against. The game's
     /// own use runs the same check (`ItemStack.useOn`, buckets). On a client, answers for the
-    /// local player alone against the loaded local level. None for a stale or unavailable
-    /// player, and for one in another level than the one in place.
+    /// local player alone against the loaded local level. On the server the predicate reads the
+    /// named player's level. None for a stale or unavailable player or when the needed block
+    /// or live block-entity data cannot be read across levels.
     fn player_may_use_item_at(
         &self,
         player: PlayerRef,
@@ -60,7 +61,8 @@ pub trait PlayerInteractionBackend {
     /// extinguishing ask the same; [`player_place_block`](PlayerInteractionBackendMut::player_place_block)
     /// and [`player_destroy_block`](PlayerInteractionBackendMut::player_destroy_block) don't, so a
     /// mod that changes blocks for a player asks this first. Loads no chunks. None for a stale or
-    /// unavailable player, for one in another level than the one in place, and on a client.
+    /// unavailable player or on a client. A player in another level is tested against the
+    /// border and spawn protection of the level in place.
     fn player_may_interact(&self, player: PlayerRef, pos: [i32; 3]) -> Option<bool>;
     /// Side: both.
     /// `BlockState.getCloneItemStack(level, pos, include_data)` for `player`: the stack Pick

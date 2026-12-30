@@ -932,7 +932,8 @@ can set a registered type with a JSON value, such as `"sample:charge": {"charge"
 JSON values become NBT values. Values must fit the network NBT limits and
 round-trip through saved NBT; negative zero is not supported. A key such as
 `"!sample:charge": {}` removes the template's default. Unknown types fail when Sunrise builds the content root;
-`cargo sunrise-mod check` cannot check native registrations.
+`cargo sunrise-mod check` does not load native mods while checking this content package. It checks the current
+native mod's own registrations when run from that mod's project folder.
 
 `crafting_remainder` names what the item leaves in the crafting grid when a
 recipe uses it, as a milk bucket leaves a bucket (vanilla's
@@ -1242,7 +1243,8 @@ inherits its template's setting. Thrown types cannot set this key.
 
 A living type copies a mob, the way NeoForge's `EntityType.Builder.of(Zombie::new, ...)` makes a type of a vanilla
 class: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:drowned`, `minecraft:villager`,
-`minecraft:wandering_trader`, or one of the tameable mobs
+`minecraft:wandering_trader`, the cubes `minecraft:slime` and
+`minecraft:magma_cube`, or one of the tameable mobs
 (`TamableAnimal`), `minecraft:wolf`, `minecraft:cat` and `minecraft:parrot`. A tameable type tames with its template's
 item, then sits, follows and teleports to its owner, and fights for it, as its template does. Its owner, sitting state
 and its template's own fields (a wolf's collar, a cat's or a parrot's variant) save and load under the type's id. A
@@ -1258,6 +1260,10 @@ only for attributes the template has; one it lacks stops the content root's buil
 ```json
 { "template": "minecraft:zombie", "attributes": { "minecraft:max_health": 40.0, "minecraft:movement_speed": 0.3 } }
 ```
+
+A slime or magma cube type keeps its template's `Size` state, size-scaled attributes, hopping movement,
+squish, attack and sounds. Setting `Size` recalculates maximum health, movement speed and attack damage.
+When a cube larger than size 1 splits, its children keep the content type's id.
 
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
 

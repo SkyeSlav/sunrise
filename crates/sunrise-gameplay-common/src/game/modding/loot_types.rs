@@ -223,7 +223,8 @@ fn slot_copy(stack: ItemStack) -> Result<RegisteredSlotCopy, LootError> {
             stack.damage()
         ))
     })?;
-    let mut components = stack.components().map(|patch| patch.as_nbt().clone());
+    let mut components =
+        (stack.components()).map(|patch| mod_api::__private::live_components(patch).into_owned());
     if stack.damage_component() == Some(0) {
         // An explicit zero overrides the item's own damage; a plain 0 inherits it.
         components.get_or_insert_default().insert(

@@ -1133,6 +1133,60 @@ fn a_client_reads_hardcore_from_the_login_for_the_level_it_is_in() {
     );
 }
 
+/// The contextual bar as a mod reads it (`current_contextual_bar`, #8315).
+fn read_bar(
+    game: &sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &sunrise_client_gameplay::game::ClientTurn,
+) -> mod_api::ContextualBar {
+    (&sunrise_client_gameplay::game::client_side::ClientAtRef { g: game, lp } as &dyn ClientHost)
+        .current_contextual_bar()
+}
+
+/// The server tracks or untracks one waypoint for this client.
+fn track_waypoint(
+    game: &mut sunrise_client_gameplay::game::ClientGame<'_>,
+    lp: &mut sunrise_client_gameplay::game::ClientTurn,
+    tracked: bool,
+) {
+    use sunrise_protocol::packets::play::{TrackedWaypoint, WaypointId, WaypointTarget};
+    game.handle_packet(
+        lp,
+        C::TrackedWaypoint(TrackedWaypoint {
+            operation: i32::from(!tracked),
+            id: WaypointId::Uuid(0x8315),
+            style: sunrise_core::identifier::Identifier::parse("minecraft:default").unwrap(),
+            color: None,
+            target: WaypointTarget::Block([40, 64, 40]),
+        }),
+    )
+    .unwrap();
+}
+
+/// `current_contextual_bar` (#8315) is the HUD's own choice: `Empty` before joining, the
+/// experience bar in survival with nothing tracked, the locator bar while a waypoint is
+/// tracked, and the experience bar again once it is untracked.
+#[test]
+#[ignore = "daily"]
+fn the_current_contextual_bar_read_follows_the_vanilla_choice() {
+    use mod_api::ContextualBar as Bar;
+    sunrise_gameplay_common::game::in_own_process(
+        "cut_layout::game::remote::tests::client_vanilla_reads_tests::the_current_contextual_bar_read_follows_the_vanilla_choice",
+        || {
+            with_client_game(|game| {
+                game.with_here(|game, lp| {
+                    assert_eq!(read_bar(game, lp), Bar::Empty);
+                    let _connection = join(game, lp);
+                    assert_eq!(read_bar(game, lp), Bar::Experience);
+                    track_waypoint(game, lp, true);
+                    assert_eq!(read_bar(game, lp), Bar::Locator);
+                    track_waypoint(game, lp, false);
+                    assert_eq!(read_bar(game, lp), Bar::Experience);
+                });
+            });
+        },
+    );
+}
+
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
 /// A client mod reads a nearby villager's synced profession and level (#8352).

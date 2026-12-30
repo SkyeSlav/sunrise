@@ -6,10 +6,11 @@ use mod_api::{
 };
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_gameplay_common::game::{
-    api_values::{TryIntoApi, slot_write},
+    api_values::{TryIntoApi, slot_keeps, slot_write},
     transactions::OpenTransactions,
 };
 use sunrise_gameplay_common::hoppers::HopperState;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_items::items::Items;
 use sunrise_level::{
     block_entities::BlockEntityLoan, chunk_map::ChunkMap, fast_hash::FxHashMap,
@@ -161,7 +162,9 @@ impl ResidentBlockEntity for ServerBlockEntityData<'_> {
             return false;
         }
         let unchanged = if is_items && !self.entity().items.is_empty() {
-            sunrise_sim::save::block_entity_encode::mod_items(self.entity(), self.items) == value
+            encoding_live(|| {
+                sunrise_sim::save::block_entity_encode::mod_items(self.entity(), self.items)
+            }) == value
         } else {
             self.entity().nbt.get(&key) == value.as_ref()
         };
@@ -221,7 +224,7 @@ impl ResidentBlockEntity for ServerBlockEntityData<'_> {
         let entity = self.entity();
         let held = entity.items.get(index).and_then(Option::as_ref);
         let stack = slot_write(stack.as_ref(), held, self.items)?;
-        if held == stack.as_ref() && !entity.has_opaque_item_slot(index) {
+        if slot_keeps(held, stack.as_ref()) && !entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         if let Some((_, changed)) = &mut self.menu {

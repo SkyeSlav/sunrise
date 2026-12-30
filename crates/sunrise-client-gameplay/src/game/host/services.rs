@@ -44,6 +44,9 @@ macro_rules! impl_client_session {
             fn client_fishing_hook(&self) -> Option<ClientFishingHook> {
                 CallbackOwner::call_host(|| self.g.native_client_fishing_hook(&*self.lp))
             }
+            fn client_open_book_menu(&self) -> Option<ClientOpenBookMenu> {
+                CallbackOwner::call_host(|| self.g.native_client_open_book_menu())
+            }
             fn client_titles(&self) -> Result<Option<ClientTitles>, ClientSessionReadError> {
                 CallbackOwner::call_host(|| self.g.native_client_titles())
             }

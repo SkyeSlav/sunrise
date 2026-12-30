@@ -104,12 +104,11 @@ mod tests {
         let player = game.server.lan.as_ref().unwrap().hub.guest(1).unwrap();
         let record = game.server.players.get_mut(player.player).unwrap();
         let held = record.common.inventory[0].as_mut().unwrap();
-        let stack = held
-            .data_mut()
-            .container
-            .iter_mut()
-            .find(|(n, _)| *n == slot);
+        let container = &mut held.data_mut().container;
+        let mut slots = std::mem::take(container).into_slots();
+        let stack = slots.iter_mut().find(|(n, _)| *n == slot);
         stack.unwrap().1.count = count;
+        *container = slots.into();
     }
 
     fn held_slot(n: usize) -> ItemPlace {

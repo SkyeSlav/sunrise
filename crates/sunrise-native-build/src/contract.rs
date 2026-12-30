@@ -321,7 +321,7 @@ pub fn run(
     }
 }
 
-fn native_projects(plan: &Plan) -> Result<Vec<crate::Bundle>, String> {
+pub(crate) fn native_projects(plan: &Plan) -> Result<Vec<crate::Bundle>, String> {
     let mods: Vec<_> = scan_bundles(&plan.mods)?
         .into_iter()
         .filter(|bundle| bundle.manifest.native.is_some())
@@ -332,7 +332,7 @@ fn native_projects(plan: &Plan) -> Result<Vec<crate::Bundle>, String> {
     Ok(mods)
 }
 
-fn code_links(
+pub(crate) fn code_links(
     mods: &[crate::Bundle],
     target: Target,
 ) -> Result<(Vec<Vec<dependencies::Dependency>>, dependencies::Resolution), String> {
@@ -392,6 +392,16 @@ pub fn check_rust(plan: &Plan, diagnostics: BuildDiagnostics) -> Result<(), Stri
         diagnostics,
     )
     .map(drop)
+}
+
+/// Run the host registration probe for a developer's staged native projects against the verified
+/// SDK `api_source`, sharing `plan`'s dependency resolution, target side, and registry consent.
+pub fn check_registration(
+    plan: &Plan,
+    api_source: &Path,
+    game_version: &str,
+) -> Result<crate::registration_probe::Outcome, String> {
+    crate::registration_probe::run(plan, api_source, game_version)
 }
 
 fn compile(

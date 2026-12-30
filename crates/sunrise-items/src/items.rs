@@ -915,6 +915,7 @@ pub struct Items {
     /// (`EnchantWithLevelsFunction`, `EnchantRandomlyFunction`), and the
     /// station menus share this copy.
     pub enchantments: Arc<crate::enchant::Enchantments>,
+    encoder_cache: Arc<crate::item_data::encoder_cache::EncoderCache>,
 }
 /// Rows of the catalog's own registries for its first loot bind; the server rebinds with live rows.
 pub struct CatalogSources {
@@ -1089,6 +1090,7 @@ impl Default for Items {
             songs: Default::default(),
             instruments: Default::default(),
             enchantments: Default::default(),
+            encoder_cache: Default::default(),
         }
     }
 }
@@ -1111,6 +1113,21 @@ impl Items {
             components: Arc::clone(&self.component_defaults),
         }
     }
+    /// The encodings that saves with this catalog, and its copies, reuse.
+    pub fn encoder_cache(&self) -> &crate::item_data::encoder_cache::EncoderCache {
+        &self.encoder_cache
+    }
+
+    /// [`Self::encoder_cache`], for an encoding that outlives this borrow.
+    pub fn shared_encoder_cache(&self) -> Arc<crate::item_data::encoder_cache::EncoderCache> {
+        Arc::clone(&self.encoder_cache)
+    }
+
+    /// Save through `other`'s cache: a world's tables and the base ones serve the same saves.
+    pub fn share_encoder_cache(&mut self, other: &Self) {
+        self.encoder_cache = Arc::clone(&other.encoder_cache);
+    }
+
     /// This table with a server's block and item tags in place of its own
     /// (`ClientboundUpdateTagsPacket`): each tag's members in the order sent,
     /// which is `TagLoader`'s. `None` keeps this table's tags of that kind.
@@ -1185,6 +1202,7 @@ impl Items {
             structure_tag_order: Arc::clone(&self.structure_tag_order),
             potion_tag_order: Arc::clone(&self.potion_tag_order),
             damage_type_tag_order: Arc::clone(&self.damage_type_tag_order),
+            encoder_cache: Arc::clone(&self.encoder_cache),
             world_clock_tag_order: Arc::clone(&self.world_clock_tag_order),
             predicate_names: self.predicate_names.clone(),
             entity_type_tags: Arc::clone(&self.entity_type_tags),

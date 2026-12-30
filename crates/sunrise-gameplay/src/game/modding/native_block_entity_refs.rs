@@ -9,11 +9,12 @@ use mod_api::{
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_core::position::BlockPos;
 use sunrise_game_data::block_entity_nbt;
-use sunrise_gameplay_common::game::api_values::slot_write;
+use sunrise_gameplay_common::game::api_values::{slot_keeps, slot_write};
 use sunrise_gameplay_common::game::container_loot_level::LootTarget;
 use sunrise_gameplay_common::game::native_block_entity_read::{
     loaded_block_entity, mod_item_slots, mod_payload, save_with_metadata, save_without_metadata,
 };
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_level::block_entities::TakenType;
 use sunrise_level::containers::{BlockEntity, ModBlockEntity};
 use sunrise_sim::save;
@@ -431,7 +432,7 @@ impl ServerGame<'_> {
         {
             return Err(BlockEntityItemError::InvalidStack);
         }
-        if held == stack.as_ref() && !block_entity.has_opaque_item_slot(index) {
+        if slot_keeps(held, stack.as_ref()) && !block_entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         // A slot of a list already its full length: the journal keeps that slot, not the
@@ -1168,7 +1169,7 @@ fn nameable(
     block: &str,
     items: &sunrise_items::items::Items,
 ) -> bool {
-    let mut tag = save::block_entity_encode::encode(pos, entity, block, items);
+    let mut tag = encoding_live(|| save::block_entity_encode::encode(pos, entity, block, items));
     if let Tag::Compound(map) = &mut tag {
         map.insert("CustomName".into(), Tag::String("x".into()));
     }
@@ -1191,6 +1192,23 @@ mod tests {
     use sunrise_level::{chunk::Chunk, containers::ModBlockEntityFields};
     #[cfg(test)]
     use sunrise_world::registry::BlockStateId;
+
+    #[test]
+    fn asking_whether_a_block_is_nameable_encodes_no_stack_for_a_save() {
+        use sunrise_items::item_data::encoder_cache::with_cached_encodings_for_tests;
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.data_mut().set_other("test:engine", Some(Tag::Int(1)));
+        let mut slots = vec![None; 27];
+        slots[0] = Some(stack);
+        let chest = BlockEntity::Chest(slots);
+        let items = Default::default();
+        with_cached_encodings_for_tests(&[("test:engine", Default::default())], || {
+            assert!(nameable((1, 64, 2), &chest, "minecraft:chest", &items));
+            assert_eq!(items.encoder_cache().len(), 0);
+            save::block_entity_encode::encode((1, 64, 2), &chest, "minecraft:chest", &items);
+            assert_eq!(items.encoder_cache().len(), 1, "a save does");
+        });
+    }
 
     #[test]
     fn saved_data_omits_metadata_but_keeps_contents() {

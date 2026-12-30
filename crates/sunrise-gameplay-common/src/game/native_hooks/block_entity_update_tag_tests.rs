@@ -495,7 +495,8 @@ mod tests {
 
             assert!(mod_api::__private::set_mod_enabled("sibling", false));
             let level = LevelRef::with_generation(WorldEpoch::new(5), DimensionKey::OVERWORLD, 0);
-            let custom_dir: Arc<std::path::Path> = PathBuf::from("/tmp/sunrise-test-config").into();
+            let custom_dir: Arc<std::path::Path> =
+                PathBuf::from("fixture-sunrise-test-config").into();
             let shared_settings = SharedSettings::default();
             let config = ModSendConfig {
                 dist: mod_api::Dist::DedicatedServer,
@@ -536,7 +537,7 @@ mod tests {
             assert!(!records[0].runtime_off_on);
             assert_eq!(
                 records[0].config_dir,
-                PathBuf::from("/tmp/sunrise-test-config")
+                PathBuf::from("fixture-sunrise-test-config")
             );
             assert!(!records[0].has_time);
             assert!(records[0].instance_dir_non_empty);

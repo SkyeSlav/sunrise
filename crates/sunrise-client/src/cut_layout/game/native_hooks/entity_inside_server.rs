@@ -285,7 +285,7 @@ pub(crate) mod sweep_tests {
                     use sunrise_items::items::ItemStack;
                     let diamonds = ItemStack::new("minecraft:diamond", 3);
                     shulker.stack = ItemStack::new("minecraft:shulker_box", 1);
-                    shulker.stack.data_mut().container = vec![(0, diamonds.clone())];
+                    shulker.stack.data_mut().container = vec![(0, diamonds.clone())].into();
                     shulker.health = 1;
                     let at = sunrise_core::geometry::Vec3::new(2.5, 100.0, 0.5);
                     let mut item = lend_item(game, lp, shulker, at);

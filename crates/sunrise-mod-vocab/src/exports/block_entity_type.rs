@@ -5,3 +5,8 @@ pub use block::block_entity_type::{
     StructureTransform, TransformRefusal,
 };
 pub use block::block_entity_type::{BlockEntityMenuTitle, BlockEntityMenuTitleEvent};
+mod __private {
+    pub use crate::block::block_entity_type::{
+        output_shared_components, set_input_shared_components,
+    };
+}

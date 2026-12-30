@@ -557,7 +557,7 @@ impl crate::game::ServerGame<'_> {
                 }
                 let mut mutated = false;
                 for (slot, stack) in writes {
-                    if entity.items[*slot] != *stack {
+                    if !ItemStack::slot_keeps(entity.items[*slot].as_ref(), stack.as_ref()) {
                         entity.items[*slot] = stack.clone();
                         mutated = true;
                     }

@@ -168,6 +168,26 @@ impl crate::game::ClientGame<'_> {
         ))
     }
 
+    /// The open book menu's book and zero-based page. None outside a logged-in
+    /// client world or when no book menu is open.
+    pub(in crate::game) fn native_client_open_book_menu(
+        &self,
+    ) -> Option<mod_api::ClientOpenBookMenu> {
+        self.native_session()?;
+        match self.client.book.as_ref() {
+            Some(crate::game::books::BookScreen::View {
+                lectern: Some(_),
+                book,
+                page,
+                ..
+            }) => Some(mod_api::ClientOpenBookMenu::new(
+                book.as_ref().and_then(|b| b.try_into_api().ok()),
+                i32::try_from(*page).unwrap_or(i32::MAX),
+            )),
+            _ => None,
+        }
+    }
+
     /// `Minecraft.rightClickDelay`, which `startUseItem` sets to 4 and the client tick counts
     /// down; None outside a client world.
     pub(in crate::game) fn right_click_delay(&self, lp: &crate::game::ClientTurn) -> Option<u32> {
@@ -1131,6 +1151,94 @@ pub mod tests {
                     .client_fishing_hook()
                     .unwrap();
                 assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
+            });
+        });
+    }
+
+    /// The open book menu read follows only the open menu: a lectern block state
+    /// or tracked block entity book never reads, matching what a vanilla client is sent.
+    #[cfg(test)]
+    #[test]
+    #[ignore = "daily"]
+    fn open_book_menu_reads_only_the_open_menu() {
+        use sunrise_items::items::ItemStack;
+        use sunrise_level::containers::{BlockEntity, Lectern};
+
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let pos = mod_api::BlockPos::new(4, 64, 8);
+                let with_book = game
+                    .block_state_id("minecraft:lectern[has_book=true]")
+                    .unwrap();
+                // A tracked block entity book must not leak into the read.
+                let place_lectern = |lp: &mut crate::game::ClientTurn| {
+                    let world = &mut lp.common.lv.world;
+                    let chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+                    world.set(pos.x, pos.y, pos.z, with_book).unwrap();
+                    world.block_entities.insert(
+                        (pos.x, pos.y, pos.z),
+                        BlockEntity::Lectern(Lectern {
+                            book: Some(ItemStack::new("minecraft:written_book", 1)),
+                            page: 5,
+                        }),
+                    );
+                };
+                place_lectern(lp);
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None,
+                    "None before login"
+                );
+                // Login starts an empty world, so the lectern is placed again.
+                let _server = logged_client(game, lp);
+                place_lectern(lp);
+                // After login, a lectern with has_book and a tracked book still
+                // reads None while no menu is open.
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None,
+                    "no block-state or block-entity leak while no menu is open"
+                );
+                // The open menu supplies book and page.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 2,
+                    lectern: Some((pos.x, pos.y, pos.z)),
+                    book: Some(ItemStack::new("minecraft:written_book", 1)),
+                });
+                let menu = game
+                    .at_ref(lp)
+                    .client_session()
+                    .client_open_book_menu()
+                    .unwrap();
+                assert_eq!(menu.book.as_ref().map(|book| book.count()), Some(1));
+                assert_eq!(menu.page, 2);
+                // An open menu with an empty book slot still reads Some.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 2,
+                    lectern: Some((pos.x, pos.y, pos.z)),
+                    book: None,
+                });
+                let menu = game
+                    .at_ref(lp)
+                    .client_session()
+                    .client_open_book_menu()
+                    .unwrap();
+                assert_eq!(menu.book, None);
+                assert_eq!(menu.page, 2);
+                // A held-book view (lectern: None) reads None.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 0,
+                    lectern: None,
+                    book: Some(ItemStack::new("minecraft:written_book", 1)),
+                });
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None
+                );
             });
         });
     }

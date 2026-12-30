@@ -209,6 +209,21 @@ impl NativeSdk {
         )
     }
 
+    /// Verified `api-source` for this SDK: reuses `<project>/.sunrise/sdk/api` when already
+    /// verified for this build under the active trust keys, otherwise fetches and caches the
+    /// verified `api-source.tar.xz` in the per-user SDK cache.
+    fn api_source(&self, project: &Path) -> Result<PathBuf, String> {
+        if let Ok(pinned) = sdk_fetch::prepared_sdk(project)
+            && pinned.build() == self.index.build.commit
+        {
+            let api = pinned.dir.join("api");
+            if api.is_dir() {
+                return Ok(api);
+            }
+        }
+        sdk_fetch::fetch_api_source(&self.base, &self.index, &self.dir, &self.stamp)
+    }
+
     fn compile(
         &self,
         bundles: &[Bundle],
@@ -319,6 +334,12 @@ pub(crate) struct Built {
     prepared: Prepared,
 }
 
+impl Built {
+    pub(crate) fn sdk_package(&self) -> &prebuilt::Package {
+        &self.prepared.plan.package
+    }
+}
+
 /// Turns the build's event lines into the lines a developer reads, and keeps its result.
 #[derive(Default)]
 struct Events {
@@ -384,6 +405,7 @@ impl Write for Events {
 struct Prepared {
     plan: contract::Plan,
     sdk: NativeSdk,
+    api_source: PathBuf,
     staged: Vec<Bundle>,
     route: Route,
     id: String,
@@ -542,6 +564,7 @@ fn prepare(
         .map_err(|error| error.to_string())?;
     let route = Route::of(&projects);
     let slices = sdk.slices(side, route)?;
+    let api_source = sdk.api_source(project)?;
     let rust = sdk.rust.clone();
     // A stable source path keeps the native builder's Cargo stage and fingerprints reusable.
     let mods = work.join("input");
@@ -564,6 +587,7 @@ fn prepare(
             mixins_from_source: false,
         },
         sdk,
+        api_source,
         staged,
         route,
         id,
@@ -574,7 +598,11 @@ fn prepare(
     })
 }
 
-pub(crate) fn check(cargo: &Project<'_>, package: &Package, with: &[&Path]) -> Result<(), String> {
+pub(crate) fn check(
+    cargo: &Project<'_>,
+    package: &Package,
+    with: &[&Path],
+) -> Result<prebuilt::Package, String> {
     let prepared = prepare(
         cargo,
         package,
@@ -584,7 +612,74 @@ pub(crate) fn check(cargo: &Project<'_>, package: &Package, with: &[&Path]) -> R
         false,
     )?;
     contract::check_rust(&prepared.plan, BuildDiagnostics::default().with_env())
-        .map_err(|error| prepared.failed(error))
+        .map_err(|error| prepared.failed(error))?;
+    check_registration(&prepared).map_err(|error| prepared.failed(error))?;
+    Ok(prepared.plan.package.clone())
+}
+
+fn check_registration(prepared: &Prepared) -> Result<(), String> {
+    use sunrise_native_build::registration_probe::Outcome;
+    if let Outcome::Skipped(reason) = contract::check_registration(
+        &prepared.plan,
+        &prepared.api_source,
+        &prepared.sdk.index.build.game,
+    )? {
+        eprintln!("note: registration probe skipped: {reason}.");
+    }
+    Ok(())
+}
+
+/// Run the mod's tests with the SDK's testing API enabled.
+pub(crate) fn test(
+    project: &Path,
+    package: &Package,
+    testing_feature: &str,
+    test_args: &[String],
+) -> Result<(), String> {
+    let native = package
+        .manifest
+        .native
+        .as_ref()
+        .ok_or_else(|| "test runs tests for native mods".to_owned())?;
+    let sdk = native_sdk(&cache_dir()?, &native.sunrise)?;
+    let mut command = sunrise_native_build::cargo(&sdk.rust, project, "test");
+    command.args(["--features", testing_feature]);
+    if !test_args.is_empty() {
+        command.arg("--").args(test_args);
+    }
+    let status = command.status().map_err(|error| {
+        format!(
+            "mod {}: could not start cargo test: {error}",
+            package.manifest.id
+        )
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "mod {}: cargo test failed with {status}",
+            package.manifest.id
+        ))
+    }
+}
+
+pub(crate) fn testing_feature(cargo: &toml::Table) -> Result<String, String> {
+    let dependencies = cargo
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "Cargo.toml: native mod has no [dependencies] table".to_owned())?;
+    let alias = dependencies.iter().find_map(|(alias, value)| {
+        let package = value
+            .as_table()
+            .and_then(|dependency| dependency.get("package"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or(alias);
+        (package == "sunrise-mod-api").then_some(alias.as_str())
+    });
+    alias.map_or_else(
+        || Err("Cargo.toml: native mod has no sunrise-mod-api dependency".to_owned()),
+        |alias| Ok(format!("{alias}/testing")),
+    )
 }
 
 /// Compiles the project and its libraries against the project's pinned SDK.
@@ -610,6 +705,7 @@ pub(crate) fn build(
             diagnostics.with_env(),
         )
         .map_err(failed)?;
+    check_registration(&prepared).map_err(failed)?;
     let Some(contract::Event::Built {
         binary,
         libraries,

@@ -53,7 +53,9 @@ impl mod_api::Hooks for Addon {
         // The library's event type is shared: the game accepts a listener of it.
         r.add_listener_receive_cancelled(0, Self::after).unwrap();
         println!("addon registered with server library");
-        std::process::exit(0);
+        if std::env::args().any(|arg| arg == "--dedicated") {
+            std::process::exit(0);
+        }
     }
 }
 impl Addon {

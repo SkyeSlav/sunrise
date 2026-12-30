@@ -336,6 +336,11 @@ These read the local player as the client sees it. They take no mod-controlled n
   `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
   tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when
   no hook is out.
+- `ClientHost::client_session().client_open_book_menu()` is the open lectern menu:
+  `ClientOpenBookMenu { book, page }`. `book` is the menu's book, or `None` when the
+  slot is empty; `page` is the zero-based page. It is `None` outside a world, when no
+  lectern menu is open, and for a book opened from the hand. A lectern's `has_book` is read from
+  its block state, not here.
 - `ClientHost::creative_search_items()` returns the built creative search tab's display order,
   for ranking stacks in inventory sorters. It requests the catalog with the local player's permission
   and Operator Items Tab option. A cache miss can fire the creative build hook, so this read needs a

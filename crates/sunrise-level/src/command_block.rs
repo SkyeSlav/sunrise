@@ -135,7 +135,10 @@ impl CommandBlock {
         if self.track_output
             && let Some(last) = &self.last_output
         {
-            out.push(("LastOutput", scoreboard::component_tag(&last.component())));
+            out.push((
+                "LastOutput",
+                scoreboard::component_tag(&last.written_component()),
+            ));
         }
         out.push((
             "UpdateLastExecution",

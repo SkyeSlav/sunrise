@@ -75,22 +75,25 @@ pub fn overlay_block_entity_source(
                     .and_then(crate::block_entity_nbt::component)
             })
             .flatten();
-            block_entity_encode::encode_with(
-                q,
-                &e,
-                block,
-                block_entity_encode::DataFields {
-                    lock: original.get("lock"),
-                    custom_name: custom_name.as_ref(),
-                    pending: randomizable_container(&e, block)
-                        .then(|| PendingContainerLoot::from_tag(original))
-                        .flatten()
-                        .as_ref(),
-                    hopper_cooldown,
-                },
-                items,
-                |_| None,
-            )
+            // The encoder cache could answer the current value for the loaded one.
+            sunrise_items::item_data::encoder_cache::encoding_live(|| {
+                block_entity_encode::encode_with(
+                    q,
+                    &e,
+                    block,
+                    block_entity_encode::DataFields {
+                        lock: original.get("lock"),
+                        custom_name: custom_name.as_ref(),
+                        pending: randomizable_container(&e, block)
+                            .then(|| PendingContainerLoot::from_tag(original))
+                            .flatten()
+                            .as_ref(),
+                        hopper_cooldown,
+                    },
+                    items,
+                    |_| None,
+                )
+            })
         },
     );
     merge_block_entity(

@@ -28,6 +28,7 @@ use mod_api::{
 use std::{borrow::Cow, ops::ControlFlow};
 use sunrise_core::{geometry::Direction, position::BlockPos, random::RandomSource};
 use sunrise_game_data::Result;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_items::items::ItemStack;
 #[cfg(test)]
 use sunrise_level::containers::ModContainer;
@@ -694,7 +695,8 @@ impl ServerGame<'_> {
         if let Tag::Compound(map) = tag {
             match item {
                 Some(item) => {
-                    map.insert("item".into(), save::item_to_nbt(&item, items));
+                    let item = encoding_live(|| save::item_to_nbt(&item, items));
+                    map.insert("item".into(), item);
                 }
                 None => {
                     map.remove(&"item".into());

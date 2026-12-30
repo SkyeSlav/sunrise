@@ -517,35 +517,17 @@ impl Hashed {
     /// `HashedStack.matches`: compare the entire effective patch as a map and set,
     /// independent of wire order. A value we cannot hash cannot confirm a claim.
     pub fn matches(&self, stack: &Stack, names: &dyn Names) -> bool {
-        self.matches_projected(stack, || Self::create(stack, names))
+        Self::create(stack, names).is_ok_and(|expected| self.agrees_with(&expected))
     }
 
-    /// Use the source values admitted for native effects, without projecting those values again.
-    pub fn matches_with_admitted(
-        &self,
-        stack: &Stack,
-        names: &dyn Names,
-        admitted: &AdmissionLookup<'_>,
-    ) -> bool {
-        self.matches_projected(stack, || Self::create_with_admitted(stack, names, admitted))
-    }
-
-    fn matches_projected(
-        &self,
-        stack: &Stack,
-        project: impl FnOnce() -> Result<Self, StackHashError>,
-    ) -> bool {
-        self.item == stack.item
-            && self.count == stack.count
-            && project().is_ok_and(|expected| {
-                self.added.len() == expected.added.len()
-                    && self.removed.len() == expected.removed.len()
-                    && expected
-                        .added
-                        .iter()
-                        .all(|entry| self.added.contains(entry))
-                    && expected.removed.iter().all(|id| self.removed.contains(id))
-            })
+    /// [`Self::matches`] against the hashes of a stack.
+    pub fn agrees_with(&self, expected: &Self) -> bool {
+        self.item == expected.item
+            && self.count == expected.count
+            && self.added.len() == expected.added.len()
+            && self.removed.len() == expected.removed.len()
+            && (expected.added.iter()).all(|entry| self.added.contains(entry))
+            && expected.removed.iter().all(|id| self.removed.contains(id))
     }
 
     /// Hash a retained stream patch using the effect values already decoded from it.

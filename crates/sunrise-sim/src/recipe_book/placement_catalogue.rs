@@ -179,7 +179,8 @@ fn write_icon_stack(
         out.put(item);
         out.put(&stack.count());
         out.put(&stack.damage_component());
-        out.put_opt(stack.components().map(mod_api::Components::as_nbt));
+        let components = stack.components().map(mod_api::__private::live_components);
+        out.put_opt(components.as_deref());
     });
 }
 

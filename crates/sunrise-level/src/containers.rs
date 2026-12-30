@@ -974,7 +974,8 @@ impl BlockEntity {
     pub fn replace_slots(&mut self, slots: &[Option<ItemStack>]) {
         if let Self::Mod(m) = self {
             for (slot, stack) in slots.iter().enumerate() {
-                if m.items.get(slot).and_then(Option::as_ref) != stack.as_ref() {
+                let held = m.items.get(slot).and_then(Option::as_ref);
+                if !ItemStack::slot_keeps(held, stack.as_ref()) {
                     *m.item_slot_mut(slot) = stack.clone();
                 }
             }

@@ -100,7 +100,7 @@ enum BlockPredicateKey {
         offset: [i32; 3],
     },
     MatchingBlocks {
-        states: BTreeSet<BlockStateId>,
+        states: BTreeSet<BlockStateId>, // LOOKUP
         offset: [i32; 3],
     },
     MatchingBlockTag {

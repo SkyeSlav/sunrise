@@ -970,3 +970,7 @@ mod mod_mob_join_tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "cube_template_regression_tests.rs"]
+mod cube_template_regression_tests;

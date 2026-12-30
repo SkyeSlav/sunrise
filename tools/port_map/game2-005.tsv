@@ -110,7 +110,7 @@ Player.isSleepingLongEnough	port	crates/sunrise-gameplay/src/game/network/lan_ac
 Player.updateSwimming	port	crates/sunrise-sim/src/motion.rs::MotionWorld::swimming
 Player.getXpNeededForNextLevel	port	crates/sunrise-sim/src/entities.rs::Experience::needed
 Player.hasEnoughFoodToDoExhaustiveManoeuvres	inline	crates/sunrise-sim/src/sprint.rs::Conditions::possible	the food-or-mayfly test is the sprint gate's `enough_food || may_fly`: `enough_food` is `FoodData::has_enough_food` (food level above 6) filled in `motion.rs`, and `player_food::enough_food_for_manoeuvres` is the same test as a probed free function
-Player.mayUseItemAt	port	crates/sunrise-gameplay/src/game/items/use_hand.rs::ServerGame::use_hand	the may-build test before use-on in adventure mode
+Player.mayUseItemAt	port	crates/sunrise-gameplay-common/src/game/interface/game_mode_common.rs::GameModeCommonGameExt1::may_use_item_at	the may-build ability or the adventure placement predicate in the player’s level
 Player.isSwimming	port	crates/sunrise-sim/src/motion.rs::MotionWorld::swimming
 Player.decorateDisplayNameComponent	port	crates/sunrise-gameplay/src/game/administration/commands/mod_server.rs::player_display_name	click suggests /tell, hover shows the player entity, plus the insertion
 Player.getSlot	port	crates/sunrise-gameplay/src/game/administration/commands/items.rs::Game::entity_slot

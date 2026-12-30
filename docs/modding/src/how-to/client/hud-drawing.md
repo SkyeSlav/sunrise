@@ -197,6 +197,17 @@ a title already showing takes the new times at once. `host.clear_titles()`
 removes the title and subtitle immediately. A mod can read back what is on
 screen with `client_titles()`.
 
+## Which contextual bar is up
+
+The bar above the hotbar is one of the jump bar, the locator bar, the experience bar, or none
+(`Hud.nextContextualInfoState`). `host.current_contextual_bar()` reads that choice as a
+`ContextualBar` (`Empty`, `Experience`, `Locator`, `JumpableVehicle`), the same value the
+`minecraft:contextual_info_bar` layer body branches on. A mod painting in `gui_layer_post` gates
+on it instead of re-deriving the choice from `has_waypoints()`, `jumpable_vehicle()` and
+`jump_riding_scale()`, which cannot see the jump recharge or the experience window's exceptions.
+It reports the choice, not whether the HUD is drawn: F1 still hides the drawing. Outside a client
+world it is `Empty`.
+
 ## Registering F3 text
 
 Push a `DebugEntry::text(id, group, lines)` in `Hooks::register_debug_entries` at client

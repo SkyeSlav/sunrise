@@ -52,7 +52,9 @@ impl mod_api::Hooks for Greeter {
         log::info!(target: "greeter::registration", "ready for {}", "players");
         log::debug!(target: "greeter::registration", "not a visible diagnostic");
         log::logger().flush();
-        std::process::exit(0);
+        if std::env::args().any(|arg| arg == "--dedicated") {
+            std::process::exit(0);
+        }
     }
 }
 "#,

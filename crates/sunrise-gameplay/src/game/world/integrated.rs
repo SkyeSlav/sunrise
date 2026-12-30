@@ -700,7 +700,7 @@ impl crate::game::ServerGame<'_> {
                             &sunrise_protocol::packets::play::Clientbound::SystemChat(
                                 sunrise_protocol::packets::play::SystemChat {
                                     content: sunrise_sim::lan::data::component_nbt(
-                                        &line.component(),
+                                        &line.written_component(),
                                     ),
                                     overlay: false,
                                 },

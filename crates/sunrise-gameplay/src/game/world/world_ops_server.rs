@@ -7,6 +7,7 @@ use mod_api::EntityId;
 use serde_json::{Value, json};
 use sunrise_gameplay_common::game::native_surface::{ActorAttachments, SideMeta};
 use sunrise_gameplay_common::game::transactions::LevelKey;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_sim::lan::PlayerBodies as _;
 
 /// The acting player's body incarnation from disjoint `players` and `levels` borrows, usable while the installed player is mutably borrowed.
@@ -252,8 +253,8 @@ impl crate::game::ServerGame<'_> {
         match lp.common.lv.world.block_entities.get(&key) {
             Some(entity) => {
                 let items = self.common.res.items();
-                let current = self.encode_live_block_entity(lp, key, entity, block, items);
-                Some(
+                Some(encoding_live(|| {
+                    let current = self.encode_live_block_entity(lp, key, entity, block, items);
                     sunrise_gameplay_common::game::spill_common::live_full_metadata(
                         &lp.common.lv.world,
                         key,
@@ -261,8 +262,8 @@ impl crate::game::ServerGame<'_> {
                         block,
                         items,
                         current,
-                    ),
-                )
+                    )
+                }))
             }
             None => {
                 sunrise_gameplay_common::game::spill_common::saved_entity(&lp.common.lv.world, pos)

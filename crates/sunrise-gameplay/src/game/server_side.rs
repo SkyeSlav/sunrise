@@ -165,6 +165,9 @@ pub(in crate::game) mod dynamic_light_emission;
 pub(in crate::game) mod early_game_rules;
 #[path = "items/enchant_effects.rs"]
 pub(in crate::game) mod enchant_effects;
+#[cfg(test)]
+#[path = "modding/encoder_cache_tests.rs"]
+mod encoder_cache_tests;
 #[path = "world/end.rs"]
 pub(in crate::game) mod end;
 #[path = "modding/entity_initialization.rs"]
@@ -417,6 +420,9 @@ pub(in crate::game) mod orphaned_work;
 pub(in crate::game) mod respawn_scope;
 #[path = "entities/ride_transitions.rs"]
 pub mod ride_transitions;
+#[cfg(test)]
+#[path = "modding/shared_component_tests.rs"]
+mod shared_component_tests;
 
 #[path = "modding/native_hanging.rs"]
 pub(in crate::game) mod native_hanging;

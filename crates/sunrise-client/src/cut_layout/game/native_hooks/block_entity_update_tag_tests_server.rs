@@ -524,7 +524,7 @@ pub(crate) mod tests {
                 assert_eq!(pre_broadcast.day_time, 200);
 
                 // Toggle a disabled mod, custom config root, and expired tick deadline before broadcast.
-                let custom_config = PathBuf::from("/tmp/sunrise-broadcast-config");
+                let custom_config = PathBuf::from("fixture-sunrise-broadcast-config");
                 game.config_root = custom_config.clone().into();
                 game.server
                     .settings

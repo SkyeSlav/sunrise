@@ -713,7 +713,8 @@ impl Slots {
             if let Some(e) = world.block_entities.get_mut(&k) {
                 for i in 0..n {
                     let stack = rest.next().flatten();
-                    if e.slots().get(i).and_then(Option::as_ref) != stack.as_ref() {
+                    let held = e.slots().get(i).and_then(Option::as_ref);
+                    if !ItemStack::slot_keeps(held, stack.as_ref()) {
                         *e.slot_mut(i).unwrap() = stack;
                     }
                 }
@@ -752,7 +753,8 @@ pub fn write_links(
             let Some(stack) = rest.next() else {
                 break;
             };
-            if e.slots().get(i).and_then(Option::as_ref) != stack.as_ref() {
+            let held = e.slots().get(i).and_then(Option::as_ref);
+            if !ItemStack::slot_keeps(held, stack.as_ref()) {
                 *e.slot_mut(i).unwrap() = stack;
                 moved = true;
             }

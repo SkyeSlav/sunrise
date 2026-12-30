@@ -149,6 +149,9 @@ pub fn apply_saved(attributes: &mut Live, saved: Option<&Tag>) -> Result<()> {
 /// keeps the saved base as vanilla does: `AbstractCubeMob.setCubeMobHealth` (size², up to
 /// 16129) and `MagmaCube.setSize`'s armor (size * 3). Any other base takes the #3728 clamp.
 pub fn own_unbounded_base(entity: &str, attribute: &str) -> bool {
+    let entity = crate::lan::track::template_kind(entity)
+        .and_then(crate::store::classes_generated::kind_spec)
+        .map_or(entity, |spec| spec.id);
     matches!(
         (entity, attribute),
         (

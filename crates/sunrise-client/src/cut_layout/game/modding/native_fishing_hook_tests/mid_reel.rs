@@ -1,7 +1,7 @@
 //! A bobber that a reward function or a mod removes while it is reeled in.
 use super::*;
 use crate::cut_layout::game::server_side::fishing::fishing_catch_tests::NoSources;
-use sunrise_core::random::{EntityRandom, LegacyRandom};
+use sunrise_core::random::RandomSource as _;
 use sunrise_gameplay_common::game::chat_common::ChatCommonGameExt1 as _;
 use sunrise_level::datapack::{Function, FunctionLine};
 
@@ -120,7 +120,7 @@ fn reel(remover: Remover, ready: impl Fn(&mut ServerGame<'_>, &mut ServerTurn)) 
                 host.spawn_fishing_hook(player, 0, 0).expect("cast");
             }
             let key = lp.common.lv.bodies.hooks.iter().next().unwrap().0;
-            *lp.common.lv.store.random_mut(key).unwrap() = EntityRandom::own(LegacyRandom::new(42));
+            lp.common.lv.store.random_mut(key).unwrap().set_seed(42);
             ready(game, lp);
             let before = lp.common.lv.bodies.items.iter().len();
             game.server.audio_capture_active = true;

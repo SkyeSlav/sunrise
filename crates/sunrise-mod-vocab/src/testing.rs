@@ -63,6 +63,7 @@ mod scratch;
 #[path = "testing/services.rs"]
 mod services;
 
+pub use crate::item::shared_component::with_shared_components;
 /// An item forward reference missing from a fake's load-owned catalog.
 pub use crate::parts::ItemKeyError;
 pub use journal::FakeJournal;
@@ -71,7 +72,7 @@ pub use level::{
     FakeTank,
 };
 pub use menus::{FakeMenus, FakeModMenu};
-pub use payloads::FakePayload;
+pub use payloads::{FakePayload, FakePresentationList};
 pub use players::{FakePlayer, FakePlayers, GameProfileFixture};
 pub use registries::FakeRegistries;
 pub use services::{FakeCommands, FakeMessages};
@@ -286,12 +287,13 @@ pub struct FakeHost {
     pub commands: FakeCommands,
     /// The message service.
     pub messages: FakeMessages,
-    /// The transaction journal over players, level, opened menus, payload sends, and active and parked levels' attachments.
+    /// The transaction journal over players, level, opened menus, payload sends, presentation lists, and active and parked levels' attachments.
     pub journal: FakeJournal<(
         FakePlayers,
         FakeLevel,
         FakeMenus,
         Vec<FakePayload>,
+        Vec<crate::testing::payloads::FakePresentationList>,
         sunrise_mod_runtime::attachments::Attachments,
         std::collections::HashMap<LevelRef, sunrise_mod_runtime::attachments::Attachments>,
     )>,
@@ -302,6 +304,8 @@ pub struct FakeHost {
     pub game_events: Vec<FakeGameEvent>,
     /// Queued payload sends in order (one per bundle entry), rolled back on transaction abort.
     pub payloads: Vec<FakePayload>,
+    /// Presentation lists sent with `PlayerRef::send_presentation`, in order, rolled back on transaction abort.
+    pub presentation: Vec<crate::testing::payloads::FakePresentationList>,
     /// The holders' attachments: a lone map answers for any holder, and is the map of the level
     /// in place (`Holder::Level`) for `LevelRef`'s attachment methods.
     pub attachments: sunrise_mod_runtime::attachments::Attachments,
@@ -512,29 +516,41 @@ impl FakeHost {
             owned_id: slot.map(ScratchSlot::id),
             closed: false,
         };
-        let committed = FakeJournal::with_scope_with(
-            &mut *guard.host,
-            |host| &mut host.journal,
-            |host| {
-                (
-                    host.players.clone(),
-                    host.level.clone(),
-                    host.menus.clone(),
-                    host.payloads.clone(),
-                    host.attachments.clone(),
-                    host.level_attachments.clone(),
-                )
-            },
-            |host, (players, level, menus, payloads, attachments, level_attachments)| {
-                host.players = players;
-                host.level.restore_snapshot(level);
-                host.menus = menus;
-                host.payloads = payloads;
-                host.attachments = attachments;
-                host.level_attachments = level_attachments;
-            },
-            |host, tx| run(host, tx, slot),
-        )?;
+        let committed =
+            FakeJournal::with_scope_with(
+                &mut *guard.host,
+                |host| &mut host.journal,
+                |host| {
+                    (
+                        host.players.clone(),
+                        host.level.clone(),
+                        host.menus.clone(),
+                        host.payloads.clone(),
+                        host.presentation.clone(),
+                        host.attachments.clone(),
+                        host.level_attachments.clone(),
+                    )
+                },
+                |host,
+                 (
+                    players,
+                    level,
+                    menus,
+                    payloads,
+                    presentation,
+                    attachments,
+                    level_attachments,
+                )| {
+                    host.players = players;
+                    host.level.restore_snapshot(level);
+                    host.menus = menus;
+                    host.payloads = payloads;
+                    host.presentation = presentation;
+                    host.attachments = attachments;
+                    host.level_attachments = level_attachments;
+                },
+                |host, tx| run(host, tx, slot),
+            )?;
         let published = guard.finish(committed);
         // Settle staged menu actions and queued fluid effects at the outermost commit.
         if self.journal.depth() == 0 {
@@ -1422,7 +1438,7 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
             .slots
             .get_mut(&slot)
             .ok_or(ItemPlaceEditError::NotHeld)?;
-        let read_override = |id: &str| held.component_value(id).cloned();
+        let read_override = |id: &str| held.component_value(id).map(std::borrow::Cow::into_owned);
         let edits = edit_item_components(ItemStackView::from_stack(held), &read_override, edit);
         edits.apply_to(held);
         Ok(())

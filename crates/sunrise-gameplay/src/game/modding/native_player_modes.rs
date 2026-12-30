@@ -4,9 +4,12 @@
 //! players (`mayUseItemAt`, `mayInteract`, `canHarmPlayer`). They return None for a stale
 //! handle or a player who isn't online here.
 use crate::game::ServerGame;
+use crate::game::server_side::players::{Member, PlayerKey};
 use mod_api::{BlockFace, GameMode, PlayerRef};
 use sunrise_core::position::BlockPos;
-use sunrise_gameplay_common::game::native_world_read_common::block_face_direction;
+use sunrise_gameplay_common::game::{
+    game_mode_common::relative, native_world_read_common::block_face_direction,
+};
 use sunrise_items::items::ItemStack;
 
 impl ServerGame<'_> {
@@ -68,11 +71,8 @@ impl ServerGame<'_> {
     ) -> Option<Option<GameMode>> {
         Some(self.player_handle_view(lp, player)?.mode().previous_mode)
     }
-    /// `Player.mayUseItemAt(pos, face, stack)`: the game's own check for an
-    /// item used on a block (`Game::may_use_item_at`), with the player's
-    /// `mayBuild` as the handle reads it. None for a stale or unavailable
-    /// player, and for a guest in another level than the one in place, whose
-    /// blocks it can't test.
+    /// `Player.mayUseItemAt(pos, face, stack)`: abilities are sufficient
+    /// to answer for a builder. Adventure predicates read the player's level.
     pub(in crate::game) fn player_may_use_item_at(
         &self,
         lp: &crate::game::server_side::ServerTurn,
@@ -81,23 +81,43 @@ impl ServerGame<'_> {
         face: BlockFace,
         stack: &ItemStack,
     ) -> Option<bool> {
-        let key = self.player_handle_view(lp, player)?.key();
-        if !self.player_in_turn(key)
-            && self
-                .player_key_row(key)
-                .is_some_and(|guest| guest.dimension != lp.common.lv.dim().id())
-        {
+        let view = self.player_handle_view(lp, player)?;
+        if view.mode().abilities.may_build {
+            return Some(true);
+        }
+        let key = view.key();
+        let active = lp.common.lv.dim();
+        let dimension = if self.player_in_turn(key) {
+            active.id()
+        } else if let Some(guest) = self.player_key_row(key) {
+            guest.dimension.as_str()
+        } else {
+            self.server
+                .players
+                .suspension(Member::Console)
+                .filter(|_| key == PlayerKey::CONSOLE)
+                .map_or(active, |suspension| suspension.level)
+                .id()
+        };
+        let face = block_face_direction(face);
+        if dimension == active.id() {
+            return Some(self.may_use_item_at(lp, false, pos, face, stack));
+        }
+        let world = &self.server.levels.0.home_of(dimension)?.common.world;
+        let clicked = relative(pos, face.opposite());
+        if !world.is_loaded_at(clicked[0], clicked[1], clicked[2]) {
             return None;
         }
-        let may_build = self.player_may_build(lp, player)?;
-        Some(self.may_use_item_at(lp, may_build, pos, block_face_direction(face), stack))
+        // The parked world can supply block state. Its live block-entity data
+        // can require the level's own hooks, which a read cannot enter.
+        self.stack_adventure_predicate_in(world, stack, "minecraft:can_place_on", clicked, || None)
     }
     /// `ServerLevel.mayInteract(player, pos)`: whether the player may change
     /// the block at `pos` in the level in place, as the game's own block use,
     /// buckets and breaks ask (`may_interact_at` for the acting player). A
     /// guest's spawn protection comes from `spawn_protection_for`; the console's
-    /// record, which has no connection, has none. Loads no chunks. None for a stale or unavailable player, and for a guest in
-    /// another level than the one in place.
+    /// record, which has no connection, has none. Loads no chunks. None for a
+    /// stale or unavailable player.
     pub(in crate::game) fn player_may_interact(
         &self,
         lp: &crate::game::server_side::ServerTurn,
@@ -108,9 +128,6 @@ impl ServerGame<'_> {
         let spawn_protection = if self.player_in_turn(key) {
             lp.pl.action.spawn_protection
         } else if let Some(guest) = self.player_key_row(key) {
-            if guest.dimension != lp.common.lv.dim().id() {
-                return None;
-            }
             self.server
                 .lan
                 .as_ref()
@@ -148,6 +165,7 @@ use sunrise_gameplay_common::game::game_mode_common::GameModeCommonGameExt1 as _
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt5 as _;
 
+#[cfg(test)]
 use sunrise_gameplay_common::game::native_server::NativeServerGameExt1 as _;
 
 #[cfg(test)]
@@ -301,6 +319,136 @@ mod may_interact_tests {
                     stale.may_interact(&SideGame::at_ref(&*game, lp), inside),
                     None
                 );
+            });
+        });
+    }
+
+    #[ignore = "daily"]
+    #[test]
+    fn player_interaction_uses_the_level_that_owns_each_check() {
+        use crate::game::server_side::admission::LevelChoice;
+        use std::sync::Arc;
+        use sunrise_core::nbt::Tag;
+        use sunrise_gameplay_common::game::{Dim, test_fixtures::run_with_game_stack};
+        use sunrise_level::chunk::Chunk;
+
+        const XS: [i32; 3] = [1, 8, 20];
+        let setup = |game: &ServerGame<'_>,
+                     lp: &mut crate::game::server_side::ServerTurn,
+                     size: f64,
+                     block: &str| {
+            lp.common.lv.border.set_size(size).unwrap();
+            let block = game.pack.assets.registry.default_state(block).unwrap();
+            let world = &mut lp.common.lv.world;
+            for x in XS {
+                let cx = x >> 4;
+                if !world.chunks.contains_key(&(cx, 0)) {
+                    world.chunks.insert((cx, 0), Arc::new(Chunk::empty(cx, 0)));
+                }
+                world.set(x, 63, 0, block).unwrap();
+            }
+        };
+
+        mod_platform::__private::test_platform::install();
+        run_with_game_stack(move || {
+            with_guests(|game| {
+                game.with_turn(|game, lp| {
+                    game.server.serving =
+                        Some(crate::game::server_side::integrated::Serving::fixture(0));
+                    crate::game::native_guest_turn_tests::place_host(game, lp);
+                    assert_eq!(lp.common.lv.dim(), Dim::Overworld);
+                    let owner = game.player(lp, 99).unwrap();
+                    let guest = game.player(lp, 12).unwrap();
+                    setup(game, lp, 8.0, "minecraft:stone");
+                    let nether = game.test_admit(lp, LevelChoice::fixture(Dim::Nether));
+                    game.run_in_level(lp, nether, |game, lp| {
+                        setup(game, lp, 32.0, "minecraft:dirt");
+                    })
+                    .unwrap();
+                    game.server
+                        .lan
+                        .as_mut()
+                        .unwrap()
+                        .hub
+                        .update_guest(12, |row| {
+                            row.dimension = Dim::Nether.id().into();
+                        })
+                        .unwrap();
+
+                    let mut stack = ItemStack::new("minecraft:stone", 1);
+                    stack.data_mut().set_other(
+                        "minecraft:can_place_on",
+                        Some(Tag::compound([(
+                            "blocks",
+                            Tag::String("minecraft:stone".into()),
+                        )])),
+                    );
+                    for (mode, may_build) in
+                        [(GameMode::Survival, true), (GameMode::Adventure, false)]
+                    {
+                        game.set_game_mode(lp, mode);
+                        let mut guest_mode = game
+                            .server
+                            .players
+                            .by_conn_mut(game.server.lan.as_ref().unwrap(), 12)
+                            .unwrap()
+                            .mode_parts();
+                        guest_mode.set_mode(mode);
+                        guest_mode.abilities.update_for_mode(mode.id());
+                        let check = |game: &ServerGame<'_>,
+                                     lp: &crate::game::server_side::ServerTurn,
+                                     border: [bool; 3]| {
+                            for (who, role, stone) in
+                                [(owner, "owner", true), (guest, "guest", false)]
+                            {
+                                for (x, inside) in XS.into_iter().zip(border) {
+                                    let pos = [x, 64, 0];
+                                    let interact = game.player_may_interact(lp, who, pos);
+                                    let item = game.player_may_use_item_at(
+                                        lp,
+                                        who,
+                                        pos,
+                                        BlockFace::Up,
+                                        &stack,
+                                    );
+                                    assert_eq!(
+                                        (interact, item),
+                                        (Some(inside), Some(may_build || stone)),
+                                        "{role}, {mode:?}, {:?}, x={x}",
+                                        lp.common.lv.dim()
+                                    );
+                                    let level = match lp.common.lv.dim() {
+                                        Dim::Overworld => "overworld",
+                                        Dim::Nether => "nether",
+                                        dim => panic!("unexpected fixture level {dim:?}"),
+                                    };
+                                    println!(
+                                        "ROW {level} {role} {may_build} {x} {} {}",
+                                        interact.unwrap(),
+                                        item.unwrap()
+                                    );
+                                }
+                            }
+                        };
+                        check(game, lp, [true, false, false]);
+                        let admitted = game.admit_guest(lp, 12).unwrap();
+                        let (_, fault) = game
+                            .with_admitted_swap(lp, admitted, Dim::Overworld, |game, lp| {
+                                assert_eq!(lp.common.lv.dim(), Dim::Nether);
+                                assert_eq!(
+                                    game.server
+                                        .players
+                                        .suspension(Member::Console)
+                                        .unwrap()
+                                        .level,
+                                    Dim::Overworld
+                                );
+                                check(game, lp, [true, true, false]);
+                            })
+                            .unwrap();
+                        assert!(fault.is_none());
+                    }
+                });
             });
         });
     }

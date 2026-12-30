@@ -2,7 +2,9 @@
 use super::Screen;
 use mod_api::{PlayerAbilities, PlayerRef};
 use sunrise_command::args::GameMode;
+use sunrise_core::nbt::Tag;
 use sunrise_items::items::ItemStack;
+use sunrise_level::world::World;
 
 #[allow(unused_imports)]
 pub use sunrise_gameplay_common::game_modes::{
@@ -108,20 +110,46 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         component: &str,
         pos: [i32; 3],
     ) -> bool {
-        let Some(tag) = stack.data().and_then(|d| d.other(component)) else {
-            return false;
-        };
-        self.adventure_predicate_at(lp, tag, pos)
+        stack
+            .data()
+            .and_then(|data| data.other(component))
+            .is_some_and(|tag| self.adventure_predicate_at(lp, tag, pos))
     }
     /// Supported block/state/NBT portion of `AdventureModePredicate.test`.
     fn adventure_predicate_at(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,
-        tag: &sunrise_core::nbt::Tag,
+        tag: &Tag,
         pos: [i32; 3],
     ) -> bool {
-        use sunrise_core::nbt::Tag;
-        let state = lp.common.lv.world.block(pos[0], pos[1], pos[2]);
+        self.adventure_predicate_at_in(&lp.common.lv.world, tag, pos, || {
+            Some(self.side_block_entity_nbt(lp, pos))
+        })
+        .unwrap_or(false)
+    }
+    /// Evaluates the stack's predicate in a specified world. The NBT callback
+    /// returns None if the block entity cannot be read, or Some(None) if absent.
+    fn stack_adventure_predicate_in(
+        &self,
+        world: &World,
+        stack: &ItemStack,
+        component: &str,
+        pos: [i32; 3],
+        block_entity_nbt: impl Fn() -> Option<Option<Tag>>,
+    ) -> Option<bool> {
+        match stack.data().and_then(|data| data.other(component)) {
+            Some(tag) => self.adventure_predicate_at_in(world, tag, pos, block_entity_nbt),
+            None => Some(false),
+        }
+    }
+    fn adventure_predicate_at_in(
+        &self,
+        world: &World,
+        tag: &Tag,
+        pos: [i32; 3],
+        block_entity_nbt: impl Fn() -> Option<Option<Tag>>,
+    ) -> Option<bool> {
+        let state = world.block(pos[0], pos[1], pos[2]);
         let name = &self.res.facts().get(state).name;
         let properties = self
             .pack
@@ -168,26 +196,46 @@ pub trait GameModeCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                 }),
                 Some(_) => false,
             };
+            if !block_ok || !state_ok {
+                return Some(false);
+            }
             // NbtPredicate (TagParser.LENIENT_CODEC): SNBT or compound, compareNbt(..., true).
-            let nbt_ok = || match p.get("nbt") {
-                None => true,
-                Some(Tag::String(snbt)) => sunrise_core::nbt::parse_snbt(&snbt.to_string_lossy())
-                    .is_ok_and(|(pattern, _)| {
-                        sunrise_game_data::nbt_path::compare_nbt(
-                            &pattern,
-                            self.side_block_entity_nbt(lp, pos).as_ref(),
-                        )
-                    }),
-                Some(pattern @ Tag::Compound(_)) => sunrise_game_data::nbt_path::compare_nbt(
-                    pattern,
-                    self.side_block_entity_nbt(lp, pos).as_ref(),
-                ),
-                Some(_) => false,
+            let pattern = match p.get("nbt") {
+                None => return Some(true),
+                Some(Tag::String(snbt)) => {
+                    let Ok((pattern, _)) = sunrise_core::nbt::parse_snbt(&snbt.to_string_lossy())
+                    else {
+                        return Some(false);
+                    };
+                    pattern
+                }
+                Some(pattern @ Tag::Compound(_)) => {
+                    let data = block_entity_nbt()?;
+                    return Some(sunrise_game_data::nbt_path::compare_nbt(
+                        pattern,
+                        data.as_ref(),
+                    ));
+                }
+                Some(_) => return Some(false),
             };
-            block_ok && state_ok && nbt_ok()
+            let data = block_entity_nbt()?;
+            Some(sunrise_game_data::nbt_path::compare_nbt(
+                &pattern,
+                data.as_ref(),
+            ))
         };
         match tag {
-            Tag::List(list) => list.iter().any(matches),
+            Tag::List(list) => {
+                let mut known = Some(false);
+                for entry in list {
+                    match matches(entry) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => known = None,
+                    }
+                }
+                known
+            }
             single => matches(single),
         }
     }
