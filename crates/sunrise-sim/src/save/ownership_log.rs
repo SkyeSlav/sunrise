@@ -2720,6 +2720,42 @@ impl<'a> Publisher<'a> {
         self.state().authority.reconcile_order()
     }
 
+    /// The undecided publications of one dimension's region records, in reconciliation order; other dimensions and non-region records are left to their own settlement.
+    pub fn undecided_ids_in_dimension(&self, dimension: &str) -> Vec<CommitId> {
+        let core = self.state();
+        core.authority
+            .reconcile_order()
+            .into_iter()
+            .filter(|id| {
+                core.authority
+                    .publications()
+                    .intent(*id)
+                    .is_some_and(|intent| {
+                        matches!(
+                            &intent.target.file,
+                            SaveFile::Region { dimension: named, .. } if named.as_ref() == dimension
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// How many undecided publications one dimension's region records still hold.
+    pub fn undecided_count_in_dimension(&self, dimension: &str) -> usize {
+        self.undecided_ids_in_dimension(dimension).len()
+    }
+
+    /// The first of `ids` whose record a group commit or settlement currently holds in flight, if any; callers drop the publisher lock and wait for it instead of failing the settlement.
+    pub fn in_flight_among(&self, ids: &[CommitId]) -> Option<SaveFile> {
+        let core = self.state();
+        ids.iter().find_map(|id| {
+            let intent = core.authority.publications().intent(*id)?;
+            core.in_flight
+                .contains(&intent.target.file)
+                .then(|| intent.target.file.clone())
+        })
+    }
+
     /// Plans the grouped settlement of `ids`: missing intents in one append, then each record's decision and install, fencing every settled file for the unlocked force.
     pub fn prepare_settlement(&mut self, ids: &[CommitId]) -> io::Result<DeferredSettlement> {
         self.resolve_pending_update()?;

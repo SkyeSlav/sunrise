@@ -533,7 +533,7 @@ fn publish_region_batch(
     let mut results: Vec<Option<std::io::Result<Published>>> =
         (0..resolved.len()).map(|_| None).collect();
     let mut next = 0;
-    while next < resolved.len() {
+    'rounds: while next < resolved.len() {
         // Declared before the publisher, so an unwind releases it before the fence takes the state.
         let mut fence = GroupFence {
             world: &binding.world,
@@ -547,6 +547,7 @@ fn publish_region_batch(
             }
             break;
         };
+        let mut wait_for: Option<SaveFile> = None;
         let mut round: Vec<(usize, SaveFile, usize)> = Vec::new();
         let mut round_files = std::collections::BTreeSet::new(); // LOOKUP
         while next < resolved.len() {
@@ -570,6 +571,12 @@ fn publish_region_batch(
             };
             let file = binding.record(folder, key);
             if round_files.contains(&file) {
+                break;
+            }
+            if world.publishing(&file) {
+                if round.is_empty() {
+                    wait_for = Some(file);
+                }
                 break;
             }
             // Readers capture under this publisher: a candidate leaves the map only in the hold that publishes or fences it.
@@ -596,6 +603,18 @@ fn publish_region_batch(
             round_files.insert(file.clone());
             round.push((at, file, region));
             next += 1;
+        }
+        if let Some(file) = wait_for {
+            drop(world);
+            if binding.world.wait_while_publishing(&file).is_err() {
+                for (at, result) in results.iter_mut().enumerate().skip(next) {
+                    if live[at] {
+                        *result = Some(Err(poisoned()));
+                    }
+                }
+                break 'rounds;
+            }
+            continue;
         }
         if round.is_empty() {
             continue;
@@ -714,7 +733,10 @@ fn publish_region_batch(
     }
     let settle_due = match binding.world.lock() {
         Ok(mut world) => {
-            if !sync_region && world.undecided_count() > DEFERRED_SETTLEMENT_LIMIT {
+            if !sync_region
+                && world.undecided_count_in_dimension(&binding.dimension)
+                    > DEFERRED_SETTLEMENT_LIMIT
+            {
                 true
             } else {
                 world.drain();
@@ -723,7 +745,7 @@ fn publish_region_batch(
         }
         Err(_) => false,
     };
-    if settle_due && let Err(error) = settle_deferred_unlocked(&binding.world) {
+    if settle_due && let Err(error) = settle_deferred_unlocked(&binding.world, &binding.dimension) {
         log::warn!("Sunrise: deferred ownership settlement is retried: {error}");
     }
     outcome
@@ -1468,7 +1490,12 @@ impl SaveDir {
                             &mut force,
                             Ok(()),
                         );
-                        let _ = reply.send(settle_after_force(&outstanding, prior, forced));
+                        let _ = reply.send(settle_after_force(
+                            &outstanding,
+                            prior,
+                            forced,
+                            sync_region,
+                        ));
                     }
                 }
             })
@@ -1541,7 +1568,7 @@ impl SaveDir {
             &mut force,
             Ok(()),
         );
-        settle_after_force(&self.outstanding, prior, forced)?;
+        settle_after_force(&self.outstanding, prior, forced, self.sync_chunk_writes)?;
         Ok(())
     }
     /// Wait until at most `low` chunk records are still queued, without waiting
@@ -1609,13 +1636,18 @@ impl Outstanding {
     }
 }
 
-/// Settles every undecided publication through the grouped path: prepare under the lock, force unlocked, then finish and drain under the lock.
-fn settle_deferred_unlocked(world: &SharedOwnership) -> std::io::Result<()> {
-    let mut settlement = {
+/// Settles one dimension's undecided publications through the grouped path: prepare under the lock, force unlocked, then finish and drain under the lock.
+fn settle_deferred_unlocked(world: &SharedOwnership, dimension: &str) -> std::io::Result<()> {
+    let mut settlement = loop {
         let mut publisher = world.lock().map_err(|_| poisoned())?;
-        let ids = publisher.undecided_ids();
+        let ids = publisher.undecided_ids_in_dimension(dimension);
+        if let Some(file) = publisher.in_flight_among(&ids) {
+            drop(publisher);
+            drop(world.wait_while_publishing(&file).map_err(|_| poisoned())?);
+            continue;
+        }
         match publisher.prepare_settlement(&ids) {
-            Ok(settlement) => settlement,
+            Ok(settlement) => break settlement,
             Err(error) => {
                 let failure = ids.first().map(|id| {
                     std::io::Error::other(format!(
@@ -1655,17 +1687,21 @@ fn settle_deferred_unlocked(world: &SharedOwnership) -> std::io::Result<()> {
     }
 }
 
-/// An explicit flush settles deferred sync-off commits only after its region force succeeds; an earlier write error still wins.
+/// An explicit flush settles deferred sync-off commits only after its region force succeeds; sync-on flushes and earlier write errors settle nothing.
 fn settle_after_force(
     outstanding: &Outstanding,
     prior: std::io::Result<()>,
     forced: std::io::Result<()>,
+    sync_region: bool,
 ) -> std::io::Result<()> {
     if let Err(error) = forced {
         return prior.and(Err(error));
     }
+    if sync_region {
+        return prior;
+    }
     let settled = match outstanding.binding() {
-        Some(binding) => settle_deferred_unlocked(&binding.world),
+        Some(binding) => settle_deferred_unlocked(&binding.world, &binding.dimension),
         None => Ok(()),
     };
     prior.and(settled)
@@ -2789,6 +2825,148 @@ mod tests {
                 decided_and_retired(&entries, commit),
                 (true, true),
                 "commit {} was not decided and retired",
+                commit.0
+            );
+        }
+    }
+
+    #[test]
+    fn sync_chunk_writes_flush_scopes_to_its_dimension_and_resave_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let root = root::RootHandle::bound(dir.path().to_path_buf(), ownership.clone());
+        let bound = |key, sync| {
+            let level_storage = root.level_storage(key).unwrap();
+            let mut bound = SaveDir::new_bound(&level_storage, LevelShape::OVERWORLD, None);
+            bound.mark_server_owned();
+            bound.set_sync_chunk_writes(sync);
+            super::super::chunk_disk_tests::context(&bound);
+            bound
+        };
+        let overworld = bound(sunrise_core::level_key::LevelKey::OVERWORLD, false);
+        let nether = bound(sunrise_core::level_key::LevelKey::NETHER, true);
+
+        overworld
+            .write_records("region", vec![((0, 0), Some(marker_record(1)))], false)
+            .unwrap();
+        overworld
+            .wait_for_writes(&overworld.admit().unwrap())
+            .unwrap();
+        let entries = log_entries(&ownership);
+        let overworld_commit = latest_commit(&entries);
+        assert_eq!(
+            decided_and_retired(&entries, overworld_commit),
+            (false, false)
+        );
+
+        let record = Record::Tag(Arc::new(marker_record(2)));
+        let prepared = compress_records(&[((0, 0), &record)], 1)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let file = nether
+            .outstanding
+            .binding()
+            .expect("bound save")
+            .record(Folder::Region, (0, 0));
+        let path = region::region_path(&nether.root, Folder::Region.name(), 0, 0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut region = RegionFile::open_writable(&path, true).unwrap();
+        let mut regions = [&mut region];
+        let inputs = vec![GroupInput {
+            file,
+            region: 0,
+            change: RegionChange::Put(&prepared.record),
+            candidate: None,
+        }];
+        let mut group = ownership
+            .lock()
+            .unwrap()
+            .stage_group(inputs, &mut regions, true);
+        GroupPublication::force_staged(&mut group, &regions);
+        ownership
+            .lock()
+            .unwrap()
+            .submit_group(&mut group, &mut regions);
+
+        nether.flush().unwrap();
+        let entries = log_entries(&ownership);
+        assert_eq!(
+            decided_and_retired(&entries, overworld_commit),
+            (false, false),
+            "nether flush settled the overworld deferred commit"
+        );
+
+        overworld.flush().unwrap();
+        let entries = log_entries(&ownership);
+        assert_eq!(
+            decided_and_retired(&entries, overworld_commit),
+            (true, true),
+            "overworld flush did not settle its commit while the nether group was in flight"
+        );
+
+        GroupPublication::install_and_force(&mut group, &mut regions);
+        ownership
+            .lock()
+            .unwrap()
+            .decide_group(&mut group, &mut regions);
+        let published = group.into_iter().next().unwrap().published();
+        assert!(matches!(published.outcome, WriteOutcome::Durable { .. }));
+        drop(region);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
+        let save = bound_save(dir.path(), &ownership, false);
+        save.write_records("region", vec![((0, 0), Some(marker_record(1)))], false)
+            .unwrap();
+        save.wait_for_writes(&save.admit().unwrap()).unwrap();
+
+        let ids = ownership
+            .lock()
+            .unwrap()
+            .undecided_ids_in_dimension("minecraft:overworld");
+        let mut settlement = ownership.lock().unwrap().prepare_settlement(&ids).unwrap();
+
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        let handle = std::thread::spawn(move || {
+            save.write_records("region", vec![((0, 0), Some(marker_record(2)))], false)
+                .unwrap();
+            save.wait_for_writes(&save.admit().unwrap()).unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            save
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::SeqCst),
+            "re-save finished while its settlement was in flight"
+        );
+
+        settlement.force();
+        ownership.lock().unwrap().finish_settlement(settlement);
+        let save = handle.join().unwrap();
+
+        let read = save
+            .read_record("region", 0, 0)
+            .expect("re-saved record written");
+        assert_eq!(read.tag.get("marker"), Some(&Tag::Int(2)));
+        save.flush().unwrap();
+        let entries = log_entries(&ownership);
+        let commits: Vec<CommitId> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LogEntry::Intent(intent) => Some(intent.id),
+                _ => None,
+            })
+            .collect();
+        assert!(!commits.is_empty());
+        for commit in commits {
+            assert_eq!(
+                decided_and_retired(&entries, commit),
+                (true, true),
+                "commit {} was not decided and retired after re-save settlement",
                 commit.0
             );
         }
