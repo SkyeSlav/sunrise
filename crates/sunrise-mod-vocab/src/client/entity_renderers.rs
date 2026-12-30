@@ -388,10 +388,18 @@ pub struct ItemFrameRenderState {
 /// `180 - yaw` about Y, lifts it 0.375, rocks it about X by
 /// `sin(hurt) * hurt * damage / 10 * hurt_dir` degrees while `hurt` is positive, wobbles it
 /// about the axis (1, 0, 1) by `bubble_angle` degrees when not under water, then scales
-/// (-1, -1, 1) and turns 90 degrees about Y. The water patch that hides the water inside the
-/// hull is route finishing and still draws after a replacement hull (never for a raft or under
-/// water). Its mask is fixed: the stock hull's opaque texture rectangle when `sunrise/white` is
-/// missing, never a zero UV. Passengers and the blob shadow are not part of the draw.
+/// (-1, -1, 1) and turns 90 degrees about Y. The replacement owns the water patch that hides the water inside the hull, as vanilla's
+/// replacement renderer replaces `BoatRenderer.submitTypeAdditions` too: the vanilla patch
+/// draws only when the renderer calls `draw.boat_water_patch()` in `submit`, submitted after
+/// the renderer's geometry, once, and rolled back on an `Err` or panic. The call answers
+/// false for a raft, while the boat is under water, when the patch model or an opaque mask
+/// source is missing, or when the draw is not a boat replacement's. A renderer that never
+/// calls it hides the patch and may draw its own mask. A registered renderer is still asked
+/// when the stock boat model or texture is missing, but render-state modifiers do not run
+/// then, so it receives unmodified state, and it may still invoke the vanilla patch. An
+/// unregistered boat or a failed replacement with missing stock assets draws no hull and no
+/// patch and runs no modifiers; a failed replacement with the assets present falls back to
+/// the vanilla hull and patch for that frame. Passengers and the blob shadow are not part of the draw.
 // no wire: lives in the native entity render state.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
