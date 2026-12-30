@@ -331,6 +331,11 @@ impl crate::game::ServerGame<'_> {
         let time_left = item_use_common::ticks_left(lp.common.pl.use_duration, ticks);
         self.end_use(lp, stack, self.hand, time_left);
     }
+    fn clear_stopped_use(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
+        let actor = self.server.players.actor_conn();
+        self.server.stabbed.retain(|(who, _), _| *who != actor);
+        self.clear_using_item(lp);
+    }
     /// Ends the current use through [`Self::stop_using_item`]. With no stack left in
     /// the use's slot there is nothing to vibrate, but the use still ends.
     pub fn stop_active_item_use(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
@@ -343,7 +348,7 @@ impl crate::game::ServerGame<'_> {
         }) {
             Some(stack) => self.stop_using_item(lp, &stack),
             None => {
-                self.clear_using_item(lp);
+                self.clear_stopped_use(lp);
                 lp.common.pl.use_start = Default::default();
             }
         }
@@ -424,7 +429,7 @@ impl crate::game::ServerGame<'_> {
         hand: Hand,
         time_left: i32,
     ) {
-        self.clear_using_item(lp);
+        self.clear_stopped_use(lp);
         lp.common.pl.use_start = Default::default();
         self.use_vibration(lp, stack, "minecraft:item_interact_finish");
         self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, time_left);

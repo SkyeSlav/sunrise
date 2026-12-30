@@ -4,7 +4,6 @@ use mod_api::{
     ResidentBlockEntity, ServerHost, TransactionContext, TransactionScopeError,
     TransactionUnavailable,
 };
-use std::collections::HashMap;
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_gameplay_common::game::{
     api_values::{TryIntoApi, slot_write},
@@ -77,7 +76,7 @@ pub(in crate::game) struct ServerBlockEntityData<'a> {
     pub(in crate::game) journal: &'a mut OpenTransactions,
     pub(in crate::game) chunks: &'a ChunkMap,
     pub(in crate::game) names: &'a FxHashMap<Pos, Tag>, // LOOKUP
-    pub(in crate::game) hoppers: &'a HashMap<Pos, HopperState>,
+    pub(in crate::game) hoppers: &'a FxHashMap<Pos, HopperState>,
     pub(in crate::game) menu: Option<(&'a mut ModifiedChunks, &'a mut bool)>,
     pub(in crate::game) dirty: bool,
 }
@@ -373,7 +372,7 @@ impl crate::game::ServerGame<'_> {
     ) -> bool {
         use sunrise_level::block_entities::Ticking;
 
-        self.ensure_block_entity_tables(lp);
+        self.ensure_ticking_states(lp);
         let Some(BlockEntity::Mod(entity)) = lp.common.lv.world.block_entities.get(&pos) else {
             return false;
         };

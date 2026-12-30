@@ -832,6 +832,7 @@ fn open_native_menu(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
         drag: None,
         sent_data: Vec::new(),
         reported_unsent_data_len: None,
+        attachments: None,
         blockless_data: Vec::new(),
 
         mod_type: None,
@@ -1677,7 +1678,7 @@ fn a_stale_quick_move_restores_the_original_source_and_menu_without_fallback() {
 #[derive(Debug, PartialEq, Eq)]
 struct QuickMoveNotice {
     at: [i32; 3],
-    source_slots: [u32; 3],
+    source_slots: [i64; 3],
 }
 
 #[derive(Clone, Default)]

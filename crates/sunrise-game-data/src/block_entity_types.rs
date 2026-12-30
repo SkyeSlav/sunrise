@@ -28,7 +28,7 @@ pub struct RegisteredBlockEntityType {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct BlockEntityTypes {
-    blocks: BTreeMap<String, BlockMembership>, // LOOKUP
+    blocks: FxHashMap<String, BlockMembership>, // LOOKUP
     /// Names in protocol order: a reload may not change numeric wire IDs either.
     wire: Vec<Arc<str>>,
     keys: BTreeSet<Arc<str>>, // LOOKUP
@@ -169,10 +169,17 @@ impl BlockEntityTypes {
         Some(entry.valid.contains(entry.factory_kind.as_deref()?))
     }
 
+    /// The memberships in block id order.
+    fn sorted_blocks(&self) -> impl Iterator<Item = (&String, &BlockMembership)> {
+        // ORDER-FREE: sorted before use
+        let mut sorted: Vec<_> = self.blocks.iter().collect();
+        sorted.sort_unstable_by_key(|(block, _)| *block);
+        sorted.into_iter()
+    }
+
     /// Deterministic validity entries for connection identity and startup validation.
     pub fn memberships(&self) -> impl Iterator<Item = (&str, &str)> {
-        // ORDER-FREE: sorted keys
-        self.blocks.iter().flat_map(|(block, entry)| {
+        self.sorted_blocks().flat_map(|(block, entry)| {
             entry
                 .valid
                 .iter()
@@ -182,8 +189,7 @@ impl BlockEntityTypes {
 
     /// Memberships that contribute beyond the built-in vanilla table.
     pub fn identity_memberships(&self) -> impl Iterator<Item = (&str, &str)> {
-        // ORDER-FREE: sorted keys
-        self.blocks.iter().flat_map(|(block, entry)| {
+        self.sorted_blocks().flat_map(|(block, entry)| {
             entry
                 .valid
                 .iter()

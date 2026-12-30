@@ -1068,20 +1068,6 @@ impl crate::game::ServerGame<'_> {
                 -1
             };
         }
-        self.mob_at_mut(lp, object).extra.angry_at = if anger > 0 {
-            // A wolf and an iron golem keep their anger's target themselves,
-            // also once the target is gone (`tame::update_persistent_anger`).
-            if matches!(
-                self.mob_at(lp, object).species(),
-                sunrise_sim::mobs::Species::Wolf | sunrise_sim::mobs::Species::IronGolem
-            ) {
-                self.mob_at(lp, object).extra.angry_at
-            } else {
-                self.mob_at(lp, object).ai.target
-            }
-        } else {
-            None
-        };
         let mut retained = lp
             .common
             .lv

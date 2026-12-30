@@ -12,7 +12,7 @@ use std::{
 use sunrise_core::geometry::Vec3;
 use sunrise_core::random::RandomSource;
 use sunrise_game_data::text::{self, Style, Text};
-use sunrise_gameplay_common::game::advancements_common::{TagSources, text_of};
+use sunrise_gameplay_common::game::advancements_common::{MatchedCriteria, TagSources, text_of};
 use sunrise_gameplay_common::game::commands_common::entity_uuid_of;
 use sunrise_gameplay_common::game::entity_type_rows::entity_type_rows;
 use sunrise_items::items::ItemStack;
@@ -1075,36 +1075,56 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         tree: &Tree,
         list: &[(usize, usize)],
-        mut test: impl FnMut(
+        test: impl FnMut(
             &adv::Criterion,
             &dyn adv::World,
             &crate::game::server_side::ServerTurn,
         ) -> bool,
     ) {
+        let hits = self.matching_criteria(lp, tree, list, test);
+        self.grant_criteria(lp, tree, &hits);
+    }
+    /// Those of `list` the acting player still lacks and `test` accepts now, granting none.
+    fn matching_criteria(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        tree: &Tree,
+        list: &[(usize, usize)],
+        mut test: impl FnMut(
+            &adv::Criterion,
+            &dyn adv::World,
+            &crate::game::server_side::ServerTurn,
+        ) -> bool,
+    ) -> Vec<(usize, usize)> {
         if self.server.players.actor_fake() {
-            return;
+            return Vec::new();
         }
         let mut hits = Vec::new();
-        {
-            let view = View(self, &*lp);
-            for &(ai, ci) in list {
-                let a = &tree.list[ai];
-                let c = &a.criteria[ci];
-                if lp.common.pl.adv_progress.has(&a.id, &c.name)
-                    || lp.common.pl.adv_progress.done(a)
-                {
-                    continue;
-                }
-                if test(c, &view, lp) {
-                    hits.push((ai, ci));
-                }
+        let view = View(self, lp);
+        for &(ai, ci) in list {
+            let a = &tree.list[ai];
+            let c = &a.criteria[ci];
+            if lp.common.pl.adv_progress.has(&a.id, &c.name) || lp.common.pl.adv_progress.done(a) {
+                continue;
+            }
+            if test(c, &view, lp) {
+                hits.push((ai, ci));
             }
         }
+        hits
+    }
+    /// Grants criteria [`Self::matching_criteria`] found to the acting player.
+    fn grant_criteria(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        tree: &Tree,
+        hits: &[(usize, usize)],
+    ) {
         if hits.is_empty() {
             return;
         }
         let date = now_text();
-        for (ai, ci) in hits {
+        for &(ai, ci) in hits {
             let a = &tree.list[ai];
             let was = lp.common.pl.adv_progress.done(a);
             let criterion = &a.criteria[ci].name;
@@ -1116,6 +1136,25 @@ impl crate::game::ServerGame<'_> {
                 self.award(lp, ai);
             }
         }
+    }
+    /// Grants what [`Self::block_use_criteria`] matched earlier, leaving out what the acting
+    /// player got since.
+    pub(in crate::game) fn grant_matched_criteria(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        matched: MatchedCriteria,
+    ) {
+        let MatchedCriteria { tree, mut hits } = matched;
+        if !Arc::ptr_eq(&tree, &self.common.adv.tree) {
+            log::warn!("advancements reloaded before a block use's criteria were granted; dropped");
+            return;
+        }
+        let progress = &lp.common.pl.adv_progress;
+        hits.retain(|&(ai, ci)| {
+            let a = &tree.list[ai];
+            !progress.has(&a.id, &a.criteria[ci].name) && !progress.done(a)
+        });
+        self.grant_criteria(lp, &tree, &hits);
     }
     /// `PlayerAdvancements.award` / `revoke` after a criterion's progress changed.
     pub(in crate::game::server_side) fn advancement_progress(
@@ -2612,15 +2651,29 @@ impl crate::game::ServerGame<'_> {
         pos: [i32; 3],
         stack: Option<&ItemStack>,
     ) -> Result<(), mod_api::TriggerCriterionError> {
+        if let Some(matched) = self.block_use_criteria(lp, name, pos, stack)? {
+            self.grant_criteria(lp, &matched.tree, &matched.hits);
+        }
+        Ok(())
+    }
+    /// The criteria of `name` a block use meets with the world as it is now, for a caller that
+    /// grants them later ([`Self::grant_matched_criteria`]); none when no criterion can apply.
+    pub(in crate::game) fn block_use_criteria(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        name: &str,
+        pos: [i32; 3],
+        stack: Option<&ItemStack>,
+    ) -> Result<Option<MatchedCriteria>, mod_api::TriggerCriterionError> {
         #[cfg(any(test, feature = "test-support"))]
         block_use_recording::record(name, stack);
         if self.server.players.actor_fake() || self.no_player_here(lp) {
-            return Ok(());
+            return Ok(None);
         }
         self.load_advancements(lp);
         let tree = self.common.adv.tree.clone();
         let Some(criteria) = tree.by_trigger.get(name) else {
-            return Ok(());
+            return Ok(None);
         };
         let [x, y, z] = pos;
         let column = (x >> 4, z >> 4);
@@ -2658,7 +2711,8 @@ impl crate::game::ServerGame<'_> {
         let me = self.player_entity_for(lp, name);
         let it = stack.map(item_view);
         let centre = pos.map(|c| f64::from(c) + 0.5);
-        self.trigger_criteria(lp, &tree, criteria, move |c, w| {
+        let hits = self.matching_criteria(lp, &tree, criteria, |c, w, _| {
+            let c = &c.conditions;
             let player = adv::Entities {
                 this: Some(&me),
                 origin: me.position,
@@ -2676,7 +2730,7 @@ impl crate::game::ServerGame<'_> {
             adv::conditions(&c["location"], &location, w)
                 && adv::conditions(&c["player"], &player, w)
         });
-        Ok(())
+        Ok(Some(MatchedCriteria { tree, hits }))
     }
     /// `LightningStrikeTrigger`: the bolt, and the mobs around it that it did
     /// not hit (`bystander`), each tested from this player's position.

@@ -654,6 +654,21 @@ impl crate::game::ServerGame<'_> {
         self.server.fns.0.store = store;
         self.sync_function_registries();
     }
+    /// Runs `command`, which reloads the packs, and tells whether that reload was refused: the
+    /// command itself succeeds either way, only its reply says so.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reload_refused_by(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        command: &str,
+    ) -> bool {
+        let held = self.server.chat_capture.replace(Vec::new());
+        let ran = self.run_command(lp, command);
+        let replies = std::mem::replace(&mut self.server.chat_capture, held).unwrap_or_default();
+        let refused = Text::translate("commands.reload.failure", &[]).plain();
+        ran && replies.iter().any(|reply| reply.plain() == refused)
+    }
+
     /// Safe mode's selection replaces the saved one, and nothing is saved as disabled: the packs
     /// it left out are new to the next open and to `/reload`, which turn them on again.
     fn save_safe_mode_settings(&self) {
@@ -1828,8 +1843,8 @@ impl crate::game::ServerGame<'_> {
                         &[self.pack_link(&name, true)],
                     ),
                 );
-                self.apply_pack_change(lp, &selected)?;
-                Ok(self.server.fns.0.enabled.len() as i32)
+                self.change_packs(lp, &selected)?;
+                Ok(selected.len() as i32)
             }
             _ => {
                 let name = name.unwrap_or_default();
@@ -1858,8 +1873,8 @@ impl crate::game::ServerGame<'_> {
                         &[self.pack_link(&name, true)],
                     ),
                 );
-                self.apply_pack_change(lp, &selected)?;
-                Ok(self.server.fns.0.enabled.len() as i32)
+                self.change_packs(lp, &selected)?;
+                Ok(selected.len() as i32)
             }
         }
     }
@@ -1870,7 +1885,7 @@ impl crate::game::ServerGame<'_> {
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         enabled: &[String],
-    ) -> R<()> {
+    ) -> R<R<()>> {
         let vanilla_disabled = !enabled.iter().any(|id| id == "vanilla");
         assert!(
             self.common.transactions.is_empty(),
@@ -1931,10 +1946,36 @@ impl crate::game::ServerGame<'_> {
         self.install_world_tables(lp, world);
         self.apply_server_reload(lp, prepared, &self.common.level.enabled_features.clone());
         self.run_native_advancement_grants(lp);
-        written.map_err(|error| {
+        Ok(written.map_err(|error| {
             log::warn!("Sunrise: the data pack change is not saved: {error}");
             err("sunrise.datapack.not_saved", &[&error])
-        })
+        }))
+    }
+
+    /// [`Self::apply_pack_change`] for a command: a refused reload is only told, and a selection
+    /// that could not be saved fails the command.
+    fn change_packs(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        enabled: &[String],
+    ) -> R<()> {
+        let mut saved = Ok(());
+        self.tell_refused_reload(lp, |game, lp| {
+            saved = game.apply_pack_change(lp, enabled)?;
+            Ok(())
+        });
+        saved
+    }
+
+    /// The command counts as done whatever its reload comes to: a refused one is only told.
+    pub(in crate::game) fn tell_refused_reload(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        reload: impl FnOnce(&mut Self, &mut crate::game::server_side::ServerTurn) -> R<()>,
+    ) {
+        if let Err(error) = reload(self, lp) {
+            self.command_failure(lp, error.message);
+        }
     }
 
     /// The player reads that the reload failed; why is for the log.

@@ -255,6 +255,7 @@ impl crate::game::ServerGame<'_> {
                     key.and_then(|key| lp.common.lv.bodies.mobs.get(key)),
                 )
                 .ok_or_else(stale)?;
+                let angry_at = sunrise_sim::mobs::loaded_anger_target(&new, &tag);
                 sunrise_sim::mobs::armor::prepare(&new, self.common.motion.attributes());
                 self.resolve_loaded_profession(&loaded_base, &mut new);
                 entity_nbt::read_mob_variants(&new, &mut synced, &tag, self.world_variants());
@@ -297,6 +298,16 @@ impl crate::game::ServerGame<'_> {
                         && tag.get("Brain").is_some()
                     {
                         sunrise_sim::mobs::armadillo::delay_sensors(slot);
+                    }
+                    // The anger's sounds and alerts, and a bear's stand, are runtime state.
+                    if matches!(
+                        slot.species(),
+                        sunrise_sim::mobs::Species::ZombifiedPiglin
+                            | sunrise_sim::mobs::Species::PolarBear
+                    ) {
+                        slot.extra.counter = old.extra.counter;
+                        slot.extra.counter2 = old.extra.counter2;
+                        slot.extra.flag = old.extra.flag;
                     }
                     // Entity.load keeps the unsaved Allay.jukeboxPos and
                     // DATA_DANCING of the entity it loads into.
@@ -365,6 +376,9 @@ impl crate::game::ServerGame<'_> {
                         base.flags = loaded_base.flags;
                     });
                     self.write_back_mob(lp, key, Some(&synced));
+                }
+                if let Some(angry_at) = angry_at {
+                    self.native_restore_loaded_target(lp, id, angry_at);
                 }
                 if unresolved {
                     self.close_opaque_merchant(lp, id);

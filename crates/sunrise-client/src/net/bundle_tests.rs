@@ -119,7 +119,7 @@ fn malformed_attachment_aborts_packet_decoding_with_or_without_a_bundle() {
         });
         let broken = play::Clientbound::CustomPayload(cfg::CustomPayload {
             channel: attachment_sync::CHANNEL.into(),
-            data: vec![5, 0, 0], // Invalid holder kind, but a valid outer CustomPayload.
+            data: vec![6, 0, 0], // Invalid holder kind, but a valid outer CustomPayload.
         });
         if bundled {
             server.send(&delimiter.encode()).unwrap();
@@ -141,7 +141,7 @@ fn malformed_attachment_aborts_packet_decoding_with_or_without_a_bundle() {
         let error = reader.join().unwrap().unwrap_err();
         assert_eq!(
             error.text,
-            "attachment sync in play: attachment sync: holder kind 5"
+            "attachment sync in play: attachment sync: holder kind 6"
         );
         assert_eq!(events.stats().reserved_bytes, 0);
         assert_eq!(events.stats().peak_reserved_bytes, 0);

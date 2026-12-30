@@ -11,7 +11,9 @@ use sunrise_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_f
 use sunrise_world::loot::PackOverlay;
 mod loot;
 mod offer;
-pub use loot::{DetachedLoot, MapMaker, TradeLoot, TradeModifiers, TradeOperands, trade_facts};
+pub use loot::{
+    DetachedLoot, HeldTags, MapMaker, TradeLoot, TradeModifiers, TradeOperands, trade_facts,
+};
 pub use offer::{ItemCost, MerchantOffer};
 use serde_json::Value;
 use std::{
@@ -445,6 +447,8 @@ pub struct Trades {
     pub sets: BTreeMap<String, Value>, // LOOKUP
     /// The trades' item modifiers, once a load's loot is bound.
     pub modifiers: OnceLock<TradeModifiers>,
+    /// The tags the reloads since the world opened have dropped; None before the first.
+    pub held: Option<HeldTags>,
 }
 /// The `.json` files under `dir` as `<ns>:<path>` ids, through `json_folder` (from the
 /// prepared data file when there is one); a file that doesn't parse is left out.
@@ -478,6 +482,12 @@ impl Trades {
         // resource per id), then `neoforge:conditions` runs on each winning
         // entry (`RegistryDataLoader` / `ConditionalOps`). Tags bind through
         // the one tag loader below and ignore conditions (`TagLoader.load`).
+        for id in overlay.hidden("villager_trade") {
+            trades.remove(id);
+        }
+        for id in overlay.hidden("trade_set") {
+            sets.remove(id);
+        }
         for (id, files) in overlay.kind("villager_trade") {
             if let Ok(v) = serde_json::from_slice(PackOverlay::top(files)) {
                 trades.insert(id.to_owned(), v);
@@ -500,6 +510,34 @@ impl Trades {
             professions: Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             sets,
             modifiers: Default::default(),
+            held: None,
+        })
+    }
+    /// The trades after a reload: a world's trades and sets are read when it opens, and only
+    /// their tags are read again. A tag that is gone holds what it held for a set that names it.
+    pub fn reloaded(
+        &self,
+        root: &Path,
+        overlay: &PackOverlay,
+        previous: &Items,
+        items: &Items,
+    ) -> std::io::Result<Self> {
+        let mut tags = sunrise_world::tag_layers::load(root, "villager_trade", overlay, |id| {
+            self.trades.contains_key(id)
+        })?;
+        // ORDER-FREE: each tag is looked up by its own name
+        for (tag, members) in &self.tags {
+            if !tags.contains_key(tag) {
+                tags.insert(tag.clone(), members.clone());
+            }
+        }
+        Ok(Self {
+            trades: self.trades.clone(),
+            tags,
+            professions: Arc::clone(&self.professions),
+            sets: self.sets.clone(),
+            modifiers: Default::default(),
+            held: Some(HeldTags::after(self.held.as_ref(), previous, items)),
         })
     }
     /// The random sequence of a trade set (`TradeSet.randomSequence`).
@@ -1035,6 +1073,7 @@ mod tests {
             professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             sets,
             modifiers: Default::default(),
+            held: None,
         };
         let loot = DetachedLoot::new(&items, &t, [0.0; 3]).unwrap();
         let ctx = TradeContext {
@@ -1138,6 +1177,7 @@ mod tests {
             professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             sets: BTreeMap::new(),
             modifiers: Default::default(),
+            held: None,
         };
         let loot = DetachedLoot::new(&items, &t, [0.0; 3]).unwrap();
         let ctx = TradeContext {
@@ -1169,6 +1209,50 @@ mod enchant_select_tests {
     use super::*;
     use serde_json::json;
     use sunrise_core::random::LegacyRandom;
+
+    /// A reload reads neither the trades nor the sets again, and a trade's tag that it drops keeps
+    /// the enchantments it held.
+    #[test]
+    fn a_reload_keeps_the_trades_and_what_their_tags_held() {
+        let mut items = crate::enchant::tests::sample_items();
+        items.enchantments = Arc::new(crate::enchant::tests::sample());
+        let e = crate::enchant::tests::sample();
+        let trade = json!({"gives":{"id":"minecraft:diamond_sword"},"wants":{"id":"minecraft:emerald"},
+            "given_item_modifier":{"type":"minecraft:enchant_randomly","options":"#t:gone","only_compatible":false}});
+        let opened = Trades {
+            trades: BTreeMap::from([("t:sword".into(), trade)]),
+            tags: HashMap::from([("t:set".into(), vec!["t:sword".into()])]),
+            sets: BTreeMap::from([("t:one".into(), json!({"amount": 1, "trades": "#t:set"}))]),
+            professions: Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
+            modifiers: Default::default(),
+            held: None,
+        };
+        let mut before = crate::enchant::tests::sample_items();
+        let held = vec!["minecraft:sharpness".to_owned()];
+        before.enchantment_tag_order = Arc::new(HashMap::from([("t:gone".to_owned(), held)]));
+        let empty = tempfile::tempdir().unwrap();
+        let mut trades = opened;
+        for previous in [&before, &items] {
+            trades = trades
+                .reloaded(empty.path(), &PackOverlay::NONE, previous, &items)
+                .unwrap();
+            assert_eq!(trades.tags["t:set"], ["t:sword"]);
+            assert!(trades.sets.contains_key("t:one"));
+            let loot = DetachedLoot::new(&items, &trades, [0.0; 3]).unwrap();
+            let ctx = TradeContext {
+                items: &items,
+                enchantments: &e,
+                variant: "minecraft:plains",
+                loot: &loot,
+            };
+            let mut offer = None;
+            loot.lend(&mut |ops| {
+                offer = trades.offer_from(&ctx, ops, "t:sword", &mut sequence_random(1, "x"));
+            });
+            let sword = offer.unwrap().result;
+            assert_eq!(&*sword.enchantments()[0].0, "minecraft:sharpness");
+        }
+    }
 
     /// A modifier that leaves nothing or whose condition fails: no offer, and the stack as given.
     #[test]
@@ -1208,6 +1292,7 @@ mod enchant_select_tests {
             sets: BTreeMap::new(),
             professions: std::sync::Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
             modifiers: Default::default(),
+            held: None,
         };
         let loot = DetachedLoot::new(&items, &trades, [0.0; 3]).unwrap();
         let ctx = TradeContext {

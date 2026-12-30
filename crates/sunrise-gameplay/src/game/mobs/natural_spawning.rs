@@ -1267,6 +1267,23 @@ impl SpawnLevel for GameLevel<'_, '_> {
         }
     }
     #[inline]
+    fn spawnable_at(
+        &self,
+        entity: &str,
+        pos: [i32; 3],
+        state: BlockStateId,
+        declared: bool,
+    ) -> bool {
+        self.game.block_spawnable_at(
+            self.lp,
+            || Some(self.level_ref(self.lp)),
+            entity,
+            pos,
+            state,
+            declared,
+        )
+    }
+    #[inline]
     fn within_world_border(&self, x: i32, z: i32) -> bool {
         self.lp
             .common
@@ -1630,6 +1647,16 @@ impl NaturalLevel for GameLevel<'_, '_> {
         self.w
             .data
             .pathfindable(self.state(x, y, z), data::PathComputationType::Land)
+    }
+    #[inline]
+    fn is_redstone_conductor(&self, x: i32, y: i32, z: i32) -> bool {
+        let data = self.w.data;
+        match self.chunk_at(x >> 4, z >> 4) {
+            Some(chunk) => chunk.solid(x, y, z, |id| {
+                data.state(BlockStateId(id)).flags & data::REDSTONE_CONDUCTOR != 0
+            }),
+            None => data.state(self.w.world.air).flags & data::REDSTONE_CONDUCTOR != 0,
+        }
     }
 }
 impl sunrise_sim::mobs::spawner::SpawnerLevel for GameLevel<'_, '_> {

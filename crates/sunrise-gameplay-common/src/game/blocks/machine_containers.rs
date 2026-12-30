@@ -860,9 +860,8 @@ fn valid_resident_position(world: &sunrise_level::world::World, [x, y, z]: [i32;
 /// block declared, with the mod block entity `entity` resident there, where `side` reaches a fill
 /// or a drain (none: every side does). `Some(None)` where the game has none, and `None` where
 /// that cannot be told: a mod block entity is resident but the declared-buffer table is not
-/// built. The table is built when a server level opens and never on a client, whose view cannot
-/// resolve the game's buffer. The one rule for both acquisition (the server's `energy_amount`) and presence
-/// ([`builtin_energy`]).
+/// available on a client. Server worlds install it at construction. Both acquisition
+/// (the server's `energy_amount`) and presence ([`builtin_energy`]) use this rule.
 #[inline]
 pub fn mod_energy_buffer<'w>(
     world: &'w World,

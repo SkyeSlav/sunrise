@@ -142,8 +142,10 @@ fn a_clone_whose_destination_leaves_the_world_counts_only_the_writes_that_landed
 #[test]
 #[ignore = "daily"]
 fn a_clone_into_the_nether_counts_by_the_nether_build_height() {
+    let world = tempfile::tempdir().unwrap();
     let mut resources = None;
     let mut game = game(&mut resources);
+    game.server.session.install_fixture_root(world.path());
     game.with_turn(|game, lp| {
         let here = lp.common.lv.dim();
         load_chunk(game, lp, 0, 0);

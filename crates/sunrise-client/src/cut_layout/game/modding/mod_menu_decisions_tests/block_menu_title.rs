@@ -105,8 +105,6 @@ fn put(
         .replace(POS, entity.clone());
     game.common
         .load_block_name(&mut lp.common, POS, &entity, &row);
-    let tables = game.native_containers();
-    lp.common.lv.world.block_entities.set_mod_containers(tables);
 }
 
 /// The translation keys, arguments and literals of a sent component, in order.

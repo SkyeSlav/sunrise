@@ -4,7 +4,7 @@
 //! field borrows (the behaviour holds the game's world mutably, so the
 //! game's view cannot be used).
 use crate::game::{advancements_common::TagSources, end_state::EndLevelState};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use sunrise_core::nbt::Tag;
 use sunrise_gameplay_common::{
     hoppers::{HopperState, Pos, hopper_cooldown_in},
@@ -36,7 +36,7 @@ pub struct LevelLocation<'a> {
     pub biome_zoom: sunrise_core::biome::BiomeZoom,
     pub items: &'a Items,
     pub collision: &'a BlockCollisionRegistry<'a>,
-    pub hoppers: &'a HashMap<Pos, HopperState>,
+    pub hoppers: &'a sunrise_core::fast_hash::FxHashMap<Pos, HopperState>,
     pub raining: bool,
     pub thundering: bool,
     pub refs: LocationRefs<'a>,

@@ -481,7 +481,7 @@ impl ServerGame<'_> {
         };
         let holding = m.extra.off_hand_id().is_some();
         // ADMIRING_ITEM remains present while the off hand is admired.
-        if holding && m.extra.using_item > 0 {
+        if m.extra.piglin.held_admire.present() {
             return;
         }
         m.extra.piglin.admire_seen(holding, nearest, loved);
@@ -513,9 +513,8 @@ impl ServerGame<'_> {
         // The memory is set again, for the item it holds now.
         m.extra.piglin.seen_admire.erase();
         sunrise_sim::mobs::piglin::hold_in_offhand(m, stack);
-        // `admireGoldItem`: `ADMIRING_ITEM` for `ADMIRE` ticks, kept as `Ttl` keeps a
-        // memory (the brain counts it down before it reads it).
-        m.extra.using_item = ADMIRE + 1;
+        // `admireGoldItem`: `ADMIRING_ITEM` for `ADMIRE` ticks.
+        m.extra.piglin.held_admire.set(ADMIRE);
         m.extra.point = None;
         m.nav_stop();
         // The admiring grunt is `PiglinAi.updateActivity`'s: `piglin::brain_step`
@@ -534,8 +533,7 @@ impl ServerGame<'_> {
         };
         if m.species() != Species::Piglin
             || m.is_baby()
-            || m.extra.using_item > 0
-            || m.extra.piglin.seen_admire.present()
+            || m.extra.piglin.admiring()
             || m.extra.piglin.admire_disabled.present()
             || !self.piglin_currency(lp, stack)
         {

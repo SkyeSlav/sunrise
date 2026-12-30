@@ -882,8 +882,6 @@ pub fn ate(
 pub fn forgives_dead_player(m: &Mob) -> bool {
     match m.species() {
         Species::Bee => crate::mobs::bee::get(m).and_then(|bee| bee.angry_at) == Some(Who::Player),
-        Species::PolarBear => m.extra.flag2,
-        Species::Enderman | Species::ZombifiedPiglin => m.ai.target == Some(Who::Player),
         _ => m.extra.angry_at == Some(Who::Player),
     }
 }
@@ -909,15 +907,7 @@ pub fn forgive_dead_player_with_change(
 pub fn forgive_dead_player(m: &mut Mob, base: &EntityBase) {
     match m.species() {
         Species::Bee => crate::mobs::bee::forgive_dead_player(m, base),
-        Species::PolarBear => crate::mobs::polar_bear::forgive_dead_player(m, base),
-        // The enderman's and zombified piglin's persistent anger is the target they hold (the stare goal, the hurt-by path): vanilla's `NeutralMob.playerDied` ends it through `stopBeingAngry` when it is the player who died, the last hurt by with it.
-        Species::Enderman | Species::ZombifiedPiglin => {
-            if m.ai.target == Some(Who::Player) {
-                m.ai.forget_hurt_by(base.tick_count as i32);
-                m.ai.target = None;
-            }
-        }
-        // The iron golem keeps its anger's target as a wolf does (`tame::update_persistent_anger`): `playerDied` ends the anger at that player whether or not it is the golem's target now.
+        // Every other neutral mob keeps its anger's target as a wolf does (`tame::update_persistent_anger`): `playerDied` ends the anger at that player whether or not it is the mob's target now.
         _ => crate::mobs::tame::forgive_dead_player(m, base),
     }
 }

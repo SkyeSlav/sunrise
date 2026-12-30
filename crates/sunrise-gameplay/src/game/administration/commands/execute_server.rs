@@ -9,6 +9,10 @@ use sunrise_game_data::{nbt_path::NbtPath, text::Text};
 use sunrise_gameplay_common::game::side_ops::world::SideOps as _;
 
 #[cfg(test)]
+#[path = "other_dimension_tests.rs"]
+mod other_dimension_tests;
+
+#[cfg(test)]
 #[path = "selector_box_tests.rs"]
 mod selector_box_tests;
 
@@ -193,6 +197,22 @@ impl crate::game::ServerGame<'_> {
         let Some(entity) = s.entity else {
             return Vec::new();
         };
+        self.in_target_level(lp, entity, |g, lp| g.related_targets(lp, c, entity))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| Source {
+                entity: Some(t),
+                ..s.clone()
+            })
+            .collect()
+    }
+    /// The entities [`relation`](Self::relation) reaches from `entity`, with its level in place.
+    fn related_targets(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        c: &Context,
+        entity: Target,
+    ) -> Vec<Target> {
         let found: Vec<Target> = match c.literals.last().map(String::as_str) {
             Some("owner") => match entity {
                 // OwnableEntity.getOwner → EntityReference.getLivingEntity:
@@ -433,10 +453,6 @@ impl crate::game::ServerGame<'_> {
         found
             .into_iter()
             .filter(|t| self.target_position(lp, *t).is_some())
-            .map(|t| Source {
-                entity: Some(t),
-                ..s.clone()
-            })
             .collect()
     }
     /// Run a parsed command (`root` is the first context; `ctx` the one with

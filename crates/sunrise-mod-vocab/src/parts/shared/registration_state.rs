@@ -20,6 +20,8 @@ pub(crate) struct Installed {
         HashMap<&'static str, HashMap<&'static str, crate::RegisteredAttachment>>,
     pub(crate) custom_stats: Vec<String>,
     pub(crate) custom_stat_owners: Vec<&'static str>,
+    pub(crate) sound_events: Vec<super::sound_events::SoundEventDeclaration>,
+    pub(crate) mob_effects: Vec<MobEffectDeclaration>,
     /// Enchanting table scan offsets the mods declared, in load order.
     pub(crate) enchanting_table_offsets: Vec<[i32; 3]>,
     pub(crate) game_rule_slots: Vec<u32>,
@@ -41,6 +43,7 @@ pub(crate) struct Installed {
     pub(crate) entity_attribute_modifications: Vec<EntityAttributeModification>,
     pub(crate) attributes: Vec<super::attributes::AttributeDeclaration>,
     pub(crate) attribute_widenings: Vec<super::attributes::AttributeBoundsWidening>,
+    pub(crate) creative_tabs: Vec<super::creative_tabs::CreativeTabDeclaration>,
     pub(crate) general_entity_types: Vec<crate::parts::entity_types::GeneralEntityTypeDeclaration>,
     pub(crate) spawn_placements: Vec<SpawnPlacementDeclaration>,
     pub(crate) entity_part_states: Vec<crate::entity::part_state::EntityPartStateDeclaration>,
@@ -81,10 +84,13 @@ pub(crate) struct Installed {
     pub(crate) feature_types: Vec<crate::world::feature_type::FeatureTypeInfo>,
     pub(crate) placement_modifier_types:
         Vec<crate::world::placement_modifier::PlacementModifierTypeInfo>,
+    pub(crate) block_state_provider_types:
+        Vec<crate::world::block_state_provider_type::BlockStateProviderTypeInfo>,
     pub(crate) loot_modifier_serializers:
         Vec<crate::parts::loot_modifiers::LootModifierSerializerInfo>,
     pub(crate) loot_function_types: Vec<crate::parts::loot_types::LootFunctionTypeInfo>,
     pub(crate) loot_condition_types: Vec<crate::parts::loot_types::LootConditionTypeInfo>,
+    pub(crate) slot_source_types: Vec<crate::parts::loot_types::SlotSourceTypeInfo>,
     pub(crate) dimensions: Vec<crate::world::dimension::DimensionInfo>,
     /// The world clocks the mods registered, as `namespace:path` ids.
     pub(crate) world_clocks: Vec<Box<str>>,

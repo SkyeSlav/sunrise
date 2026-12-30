@@ -306,7 +306,10 @@ impl crate::game::ServerGame<'_> {
             return Ok(Text::literal(raw));
         };
         let found = self.select(lp, &sel);
-        let names = found.into_iter().map(|t| self.target_name(lp, t)).collect();
+        let names = found
+            .into_iter()
+            .map(|t| self.target_name_in_own_level(lp, t))
+            .collect();
         Ok(format_list(names, &separator))
     }
     /// The text of a `score` component (ScoreContents.resolve): the named holder's score, `*` being `scored` or the player the command runs for.
@@ -484,7 +487,7 @@ impl crate::game::ServerGame<'_> {
         let n = players.len();
         let name = players
             .first()
-            .map_or_else(Text::empty, |t| self.target_name(lp, *t));
+            .map_or_else(Text::empty, |t| self.target_name_in_own_level(lp, *t));
         let single = n == 1;
         let key = if ctx.has("clear") {
             self.titles_or_packet(lp, &players, C::ClearTitles(play::Bool1 { value: false }));

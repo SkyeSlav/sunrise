@@ -120,8 +120,8 @@ impl crate::game::ServerGame<'_> {
         }
     }
     pub(in crate::game::server_side) fn position_arg(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         ctx: &Context,
         name: &str,
     ) -> Option<[f64; 3]> {
@@ -303,6 +303,28 @@ impl crate::game::ServerGame<'_> {
         let id = LevelId::loaded(lp, self, dim)?;
         self.run_in_level(lp, id, f).ok()
     }
+    /// `target_name` of an entity in any level; a player's needs none in place.
+    pub(in crate::game) fn target_name_in_own_level(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Text {
+        if t.is_player() {
+            return self.target_name(lp, t);
+        }
+        self.in_target_level(lp, t, |g, lp| g.target_name(lp, t))
+            .unwrap_or_else(|| self.target_name(lp, t))
+    }
+    /// Where an entity stands and looks, in any level.
+    pub(in crate::game) fn target_pose(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<([f64; 3], [f32; 2])> {
+        self.in_target_level(lp, t, |g, lp| {
+            Some((g.target_position(lp, t)?, g.target_rotation(lp, t)))
+        })?
+    }
     /// EntityArgument.getEntities / getPlayers / getEntity / getPlayer.
     pub(in crate::game) fn entities(
         &mut self,
@@ -459,6 +481,12 @@ impl crate::game::ServerGame<'_> {
             && let (true, Some(from)) = (self.common.options.dedicated.is_some(), from)
         {
             self.native_entity_teleport(lp, lp.common.lv.dim().id(), entity as u32, from, to);
+        }
+        // `ItemEntity.teleport`: it joins the stacks where it lands at once.
+        if let Target::Item(id) = t
+            && let Some(key) = entity_key_of(&lp.common.lv.store, id)
+        {
+            self.merge_item_neighbours(lp, key, false);
         }
     }
 
@@ -1339,9 +1367,11 @@ impl crate::game::ServerGame<'_> {
         // The command clears the old block entity without its side effects
         // (UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS); the new block gets a fresh one.
         let key = (pos[0], pos[1], pos[2]);
-        if old != new {
+        if old != new
+            && let Some(sunrise_level::containers::BlockEntity::Jukebox(_)) =
+                lp.common.lv.world.block_entities.remove(&key)
+        {
             self.jukebox_removed(lp, pos);
-            lp.common.lv.world.block_entities.remove(&key);
         }
         if strict {
             self.with_level(lp, |b, level, ticks| {
@@ -2433,7 +2463,7 @@ impl crate::game::ServerGame<'_> {
                         if i > 0 {
                             text.push(", ");
                         }
-                        text.push(self.target_name(lp, *t));
+                        text.push(self.target_name_in_own_level(lp, *t));
                     }
                     rest = &rest[at + reader.cursor..];
                 }

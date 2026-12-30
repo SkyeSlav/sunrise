@@ -1,5 +1,7 @@
 //! The one decode/bind path from loot JSON to the typed tree; every evaluator lane reads what this builds.
-use super::access::{HolderSetRef, LootRegisteredCondition, LootRegisteredFunction};
+use super::access::{
+    HolderSetRef, LootRegisteredCondition, LootRegisteredFunction, LootRegisteredSlotSource,
+};
 use super::item_predicates::{
     ComponentMatchers, DamageSourcePredicate, EntityItems, EntityPredicate, ItemPredicate,
     PredicateReader, PredicateRegistries,
@@ -289,6 +291,10 @@ pub trait GenerationSources {
     /// Whether `id` is a loot context parameter set a table `type` may name.
     fn has_param_set(&self, id: &Identifier) -> bool;
     fn registered(&self) -> Option<&dyn LootRegistry>;
+    /// What `tag` held before a reload dropped it, for a value that is older than the reload.
+    fn held_tag(&self, _registry: RegistryKind, _tag: &Identifier) -> Option<&[Identifier]> {
+        None
+    }
     /// Whether every registry is listed here, so a predicate that names something else fails to load. A
     /// source of a few registries takes the names of a predicate as they are written.
     fn lists_every_registry(&self) -> bool {
@@ -338,6 +344,18 @@ pub trait LootRegistry: Send + Sync {
         kind: &str,
         data: &Value,
     ) -> Result<DecodedRule<dyn LootRegisteredCondition>, String>;
+    /// Whether `kind` is a mod-registered slot source type.
+    fn contains_slot_source(&self, _kind: &str) -> bool {
+        false
+    }
+    /// Decode one registered slot source object once at bind time.
+    fn decode_slot_source(
+        &self,
+        kind: &str,
+        _data: &Value,
+    ) -> Result<DecodedRule<dyn LootRegisteredSlotSource>, String> {
+        Err(format!("unknown slot source type {kind}"))
+    }
 }
 
 type NameMap = FxHashMap<String, usize>; // LOOKUP
@@ -1767,6 +1785,14 @@ impl<'a> Binder<'a> {
         kind: RegistryKind,
     ) -> Result<HolderSetNode, BindError> {
         let id = identifier(tag, p)?;
+        if let Some(ids) = self.sources.held_tag(kind, &id) {
+            return Ok(HolderSetNode {
+                registry: kind,
+                tag: None,
+                ids: ids.into(),
+                rows: Box::new([]),
+            });
+        }
         if !self.sources.has_tag(kind, &id) {
             return Err(fail(
                 p,
@@ -2467,16 +2493,42 @@ impl<'a> Binder<'a> {
             },
             Value::Object(obj) => {
                 let id = type_id(obj, p)?;
-                let kind = SlotSourceKind::from_id(id.as_str()).ok_or_else(|| {
-                    fail(
-                        &at(p, "type"),
-                        BindErrorKind::UnknownKind {
-                            registry: "slot source type",
-                            id: id.to_string(),
-                        },
-                    )
-                })?;
-                self.bind_slot_body(kind, obj, p)?
+                match SlotSourceKind::from_id(id.as_str()) {
+                    Some(kind) => self.bind_slot_body(kind, obj, p)?,
+                    None => {
+                        let registry = self
+                            .sources
+                            .registered()
+                            .filter(|registry| registry.contains_slot_source(id.as_str()))
+                            .ok_or_else(|| {
+                                fail(
+                                    &at(p, "type"),
+                                    BindErrorKind::UnknownKind {
+                                        registry: "slot source type",
+                                        id: id.to_string(),
+                                    },
+                                )
+                            })?;
+                        let decoded =
+                            registry
+                                .decode_slot_source(id.as_str(), v)
+                                .map_err(|reason| {
+                                    fail(
+                                        p,
+                                        BindErrorKind::Registered {
+                                            kind: id.to_string(),
+                                            reason,
+                                        },
+                                    )
+                                })?;
+                        SlotSourceBody::Registered(RegisteredSlotSource {
+                            kind: id,
+                            location: Arc::from(p),
+                            referenced_params: decoded.referenced_params.into(),
+                            rule: decoded.rule,
+                        })
+                    }
+                }
             }
             other => return Err(wrong(p, "a slot source (object, list or id)", other)),
         };

@@ -1535,6 +1535,7 @@ impl crate::game::ServerGame<'_> {
                 .insert(container, BlockEntity::Chest(items));
         }
         lp.common.pl.container = Some(container);
+        lp.pl.open_container_slots = None;
         self.server_set_acting_use(lp, false);
     }
     /// `OldMinecartBehavior.pushAndPickupEntities` for living entities in cart `key`'s box (0.2 wider on each side): an eligible mob boards a moving rideable cart; others get `Entity.push`.
@@ -1924,7 +1925,7 @@ impl crate::game::ServerGame<'_> {
         self.sync_cart_slots(lp, key);
         key
     }
-    /// `MinecartItem.useOn`: false only for a stack that places no cart, as its FAIL ends the click too.
+    /// `MinecartItem.useOn`: whether the item is a cart, which ends the click. FAIL (`use_failed`) off the rails or when another cart fills its box.
     pub(in crate::game::server_side) fn place_minecart(
         &mut self,
         lp: &mut ServerTurn,
@@ -1973,8 +1974,10 @@ impl crate::game::ServerGame<'_> {
         if !lp.common.pl.creative {
             self.consume_held(lp);
         }
+        self.apply_after_use_components(lp, stack);
         self.award_stat(lp, "used", &stack.item, 1);
-        self.swing_arm_predicted(lp);
+        let animation = self.item_interact_animation(stack);
+        self.swing_arm_predicted_as(lp, animation);
         true
     }
     /// `AbstractMinecart.push` from each player walking into a cart (`LivingEntity.pushEntities`), then from each mob.
@@ -2684,6 +2687,8 @@ impl crate::game::ServerGame<'_> {
 #[cfg(any(test, feature = "test-support"))]
 #[path = "minecarts/minecart_tnt_tests_server.rs"]
 pub mod minecart_tnt_tests;
+
+use sunrise_gameplay_common::game::held_items::HeldItemsGameExt1 as _;
 
 use sunrise_gameplay_common::game::side_ops::presentation::PresentationSideGameExt as _;
 

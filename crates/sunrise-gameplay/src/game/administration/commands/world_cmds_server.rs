@@ -288,6 +288,16 @@ impl crate::game::ServerGame<'_> {
         );
         Ok(sent)
     }
+    /// The position and the eye height of an entity in any level.
+    pub(in crate::game) fn anchored_at(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<([f64; 3], f64)> {
+        self.in_target_level(lp, t, |g, lp| {
+            Some((g.target_position(lp, t)?, g.server_target_eye_height(lp, t)))
+        })?
+    }
     pub(in crate::game::server_side) fn cmd_rotate(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -297,7 +307,7 @@ impl crate::game::ServerGame<'_> {
         let Some(t) = targets.first().copied() else {
             return Ok(0);
         };
-        let Some(pos) = self.target_position(lp, t) else {
+        let Some((pos, eye_height)) = self.anchored_at(lp, t) else {
             return Ok(0);
         };
         let mut look_at_target = None;
@@ -313,10 +323,10 @@ impl crate::game::ServerGame<'_> {
                 let Some(f) = faced.first().copied() else {
                     return Ok(0);
                 };
-                let mut p = self.target_position(lp, f).unwrap_or(pos);
+                let (mut p, faced_eyes) = self.anchored_at(lp, f).unwrap_or((pos, 0.0));
                 let eyes = matches!(ctx.get("facingAnchor"), Some(Arg::Anchor(true)));
                 if eyes {
-                    p[1] += self.server_target_eye_height(lp, f);
+                    p[1] += faced_eyes;
                 }
                 faced_entity = Some((f, eyes));
                 p
@@ -326,11 +336,7 @@ impl crate::game::ServerGame<'_> {
             // LookAt.perform: Entity.lookAt from the source's anchor (the
             // feet, unless `anchored eyes`).
             let anchored_eyes = self.server.command_source.as_ref().is_some_and(|s| s.eyes);
-            let eye = if anchored_eyes {
-                self.server_target_eye_height(lp, t)
-            } else {
-                0.0
-            };
+            let eye = if anchored_eyes { eye_height } else { 0.0 };
             let from = [pos[0], pos[1] + eye, pos[2]];
             look_at_target = Some((anchored_eyes, to, faced_entity));
             look_at(from, to)
@@ -343,7 +349,7 @@ impl crate::game::ServerGame<'_> {
         if t == Target::Player {
             lp.common.pl.pitch = rot[1].clamp(-90.0, 90.0);
         }
-        let name = self.target_name(lp, t);
+        let name = self.target_name_in_own_level(lp, t);
         self.feedback(lp, Text::translate("commands.rotate.success", &[name]));
         Ok(1)
     }
@@ -606,17 +612,19 @@ impl crate::game::ServerGame<'_> {
             match t {
                 Target::Player => self.swing_arm(lp),
                 Target::Mob(id) => {
-                    let lv = &mut lp.common.lv;
-                    if let Some(m) = super::body_by_id_mut(&lv.store, &mut lv.bodies.mobs, id) {
-                        m.ai.swinging = true;
-                        m.ai.swing_time = -1;
-                    }
+                    self.in_target_level(lp, t, |_, lp| {
+                        let lv = &mut lp.common.lv;
+                        if let Some(m) = super::body_by_id_mut(&lv.store, &mut lv.bodies.mobs, id) {
+                            m.ai.swinging = true;
+                            m.ai.swing_time = -1;
+                        }
+                    });
                 }
                 // An armor stand is a LivingEntity: it swings (invisibly).
                 Target::Stand(_) => {}
                 _ => continue,
             }
-            let h = holder(self.target_name(lp, t));
+            let h = holder(self.target_name_in_own_level(lp, t));
             tracker.mark(&h);
         }
         let (message, total) = tracker.message(
@@ -897,6 +905,8 @@ impl crate::game::ServerGame<'_> {
                 .map(|g| sunrise_gameplay_common::game::combat_common::PlayerCredit(g.uuid));
                 let now = self.level_data.game_time;
                 let attack = self.current_attack(lp);
+                let pierce = self.target_level(lp, target) == lp.common.lv.dim()
+                    && by.is_some_and(|direct| self.direct_target_pierces(lp, direct));
                 self.for_player(lp, target, |g, lp| {
                     g.with_attack(lp, attack, |g, lp| {
                         match source_note {
@@ -917,6 +927,7 @@ impl crate::game::ServerGame<'_> {
                             }
                             ResolvedDamageSourceNote::None => {}
                         }
+                        lp.pl.combat.0.piercing_hit = pierce;
                         let earlier = damage_broadcasts(lp);
                         let hurt =
                             g.hurt_player_from(lp, amount, from, ty, attacker, creative_source);

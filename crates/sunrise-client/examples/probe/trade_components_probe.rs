@@ -23,6 +23,7 @@ pub fn main() -> sunrise_client::Result<()> {
         tags: HashMap::new(),
         sets: Default::default(),
         modifiers: Default::default(),
+        held: None,
     };
     let cases = fs::read_to_string(&args[2])?
         .lines()

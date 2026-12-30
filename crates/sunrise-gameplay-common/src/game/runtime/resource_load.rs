@@ -311,7 +311,7 @@ pub fn load_core<P: CorePresentation>(
     captured: sunrise_world::native_load_context::SettingsCapture,
     parallel: bool,
     progress: &Progress,
-    launch_world: Option<&str>,
+    launch_world: Option<&Path>,
 ) -> std::result::Result<std::result::Result<(CoreTables, P::Output), String>, String> {
     let role = load_role.execution;
     let root = resources.prepared();
@@ -718,7 +718,7 @@ pub fn prepare_core(
     additional_data: &[Arc<sunrise_level::datapack::DataPack>],
     conditions: &sunrise_world::conditions::LoadConditions,
     role: crate::game::execution_role::ExecutionRole,
-    launch_world: Option<&str>,
+    launch_world: Option<&Path>,
     started: Instant,
 ) -> Result<(PreparedCore, Option<sunrise_level::spans::startup::Step>)> {
     // The same prepared gameplay root supplies entity keys and spawner facts,

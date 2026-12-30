@@ -41,15 +41,25 @@ impl crate::game::ServerGame<'_> {
             world.modified.insert((pos[0] >> 4, pos[2] >> 4));
         }
     }
+    /// `displaced`: the generation at `pos` before the clone's block was placed.
     pub(in crate::game::server_side) fn apply_clone_payload(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         pos: [i32; 3],
+        displaced: Option<u64>,
         mut payload: CloneBlockPayload,
     ) {
         let key = (pos[0], pos[1], pos[2]);
         if let Some(entity) = payload.entity {
-            lp.common.lv.world.replace_block_entity(key, entity);
+            let world = &mut lp.common.lv.world;
+            let placed = world.block_entities.generation(&key);
+            if placed.is_some() && placed != displaced {
+                // `BlockEntity.loadCustomOnly`: the instance the placement made takes the data.
+                world.block_entities.insert(key, entity);
+            } else {
+                world.replace_block_entity(key, entity);
+            }
+            self.flush_retired_block_entities(lp);
             match payload.name {
                 Some(name) => lp.common.lv.world.block_names.insert(key, name),
                 None => lp.common.lv.world.block_names.remove(&key),

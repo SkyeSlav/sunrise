@@ -846,8 +846,7 @@ pub fn forgive_dead_player(m: &mut Mob, base: &EntityBase) {
         stop_being_angry(m, base);
     }
 }
-/// `NeutralMob.updatePersistentAnger(level, true)` from `Wolf.aiStep` and
-/// `IronGolem.aiStep`: any target (the attacker, a pack-mate's attacker the
+/// `NeutralMob.updatePersistentAnger(level, true)`, which every neutral mob but the bee runs: any target (the attacker, a pack-mate's attacker the
 /// `HurtByTargetGoal` alert gave it, prey, the owner's enemy, a golem's
 /// monster) is the anger's target, and the 20 to 39 seconds of
 /// `PERSISTENT_ANGER_TIME` (the same for both) start over every tick it is held.
@@ -3243,7 +3242,10 @@ mod tamable_panic_tests {
                 setup(m);
                 m.random.set_seed(99);
                 base.flags.insert(BaseFlags::ON_GROUND);
-                m.last_damage = Some((Damage::of(damage), i64::from(base.tick_count)));
+                m.last_damage = Some(crate::health::CommittedBlow::synthetic(
+                    Damage::of(damage),
+                    i64::from(base.tick_count),
+                ));
                 let mut events = Vec::new();
                 let mut test_level = crate::health::TestLevel::new(0);
                 let mut cx = Cx {

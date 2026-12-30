@@ -123,6 +123,8 @@ pub struct Memories {
     /// `ADMIRING_ITEM` set by `StartAdmiringItemIfSeen` (nothing in the off
     /// hand yet).
     pub seen_admire: Ttl,
+    /// `ADMIRING_ITEM` set by `PiglinAi.admireGoldItem` for the item in the off hand.
+    pub held_admire: Ttl,
     /// `TIME_TRYING_TO_REACH_ADMIRE_ITEM`, when present.
     pub reach_time: Option<i32>,
     /// `DISABLE_WALK_TO_ADMIRE_ITEM`.
@@ -224,6 +226,10 @@ pub fn angry_at(m: &Mob) -> Option<i32> {
 }
 
 impl Memories {
+    /// `PiglinAi.isAdmiringItem`: `ADMIRING_ITEM`, of a held item or one only seen.
+    pub fn admiring(&self) -> bool {
+        self.held_admire.present() || self.seen_admire.present()
+    }
     /// `StartAdmiringItemIfSeen.create(119)` (core activity) and the admire
     /// activity's `StopAdmiringIfItemTooFarAway(9)` and
     /// `StopAdmiringIfTiredOfTryingToReachItem(200, 200)`, from the distance
@@ -389,7 +395,7 @@ fn piglin_sense(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
     // `HurtBySensor.doTick`, on the piglin sensor's schedule: damage is
     // forgotten 40 ticks after it was taken.
     let age = i64::from(base.tick_count);
-    let hurt = m.last_damage.as_ref().is_some_and(|(_, at)| age - at <= 40);
+    let hurt = m.last_damage.is_some_and(|hit| age - hit.tick <= 40);
     let b = &mut m.extra.piglin;
     b.hurt = hurt;
     b.piglins = adults.len() as i32;
@@ -407,12 +413,7 @@ fn piglin_sense(m: &mut Mob, base: &EntityBase, w: &MobWorld) {
 pub fn activity(m: &Mob) -> Activity {
     let b = &m.extra.piglin;
     let piglin = m.species() == Species::Piglin;
-    // `ADMIRING_ITEM`: a gold item in the off hand being admired (a charging
-    // crossbow counts `using_item` up too), or one `StartAdmiringItemIfSeen`
-    // saw lying around.
-    if piglin
-        && ((m.extra.off_hand_id().is_some() && m.extra.using_item > 0) || b.seen_admire.present())
-    {
+    if piglin && b.admiring() {
         Activity::Admire
     } else if m.ai.target.is_some() {
         Activity::Fight
@@ -1083,10 +1084,10 @@ pub fn receive_attack_target(
 /// admiring ends, and the game, handling the `FinishAdmiring` raised here,
 /// takes the off-hand item (currency is lost, anything else put away).
 pub fn stop_admiring(m: &mut Mob, base: &EntityBase) {
+    m.extra.piglin.held_admire.erase();
     if m.extra.off_hand_id().is_none() {
         return;
     }
-    m.extra.using_item = 0;
     m.extra.piglin.hit_stop = true;
     m.outbox
         .push(MobEvent::FinishAdmiring { mob: base.id.get() });
@@ -1939,7 +1940,7 @@ impl Goal for PiglinAvoidRepellent {
         // The idle and celebrate activities: not fighting, admiring or
         // retreating, and no walk target yet.
         if m.ai.target.is_some()
-            || m.extra.using_item > 0
+            || m.extra.piglin.held_admire.present()
             || m.extra.piglin.activity == Activity::Avoid
             || !m.ai.nav.is_done()
         {
@@ -2058,7 +2059,7 @@ impl Goal for Admire {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.extra.using_item > 0 && m.extra.off_hand_id().is_some()
+        m.extra.piglin.held_admire.present()
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -2101,7 +2102,7 @@ impl Goal for Celebrate {
     }
     #[inline]
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.extra.scratch[1] > 0 && m.extra.home.is_some() && m.extra.using_item == 0
+        m.extra.scratch[1] > 0 && m.extra.home.is_some() && !m.extra.piglin.held_admire.present()
     }
     #[inline]
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -2128,7 +2129,8 @@ impl Goal for GoToWantedItem {
         let Some(p) = m.extra.point else {
             return false;
         };
-        m.extra.using_item == 0 && m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 1.0)
+        !m.extra.piglin.held_admire.present()
+            && m.nav_move_to(cx.base, cx.synced.read(), cx.w, p, 1.0)
     }
     #[inline]
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
@@ -2239,11 +2241,15 @@ fn forget_outdated_memories(
             m.ai.target = target;
         }
     }
-    // The held item's `ADMIRING_ITEM`: `using_item`, kept as `Ttl` keeps a memory
-    // (`ADMIRE` plus one when it is set). A spear in use counts up instead.
-    if m.extra.using_item > 0 && m.extra.off_hand_id().is_some() {
-        m.extra.using_item -= 1;
-        if m.extra.using_item == 0 {
+    tick_held_admire(m, base, events);
+}
+/// The held item's `ADMIRING_ITEM` counts down; as it runs out,
+/// `StopHoldingItemIfNoLongerAdmiring` finishes the item.
+pub(super) fn tick_held_admire(m: &mut Mob, base: &EntityBase, events: &mut Vec<MobEvent>) {
+    let held = &mut m.extra.piglin.held_admire;
+    if held.present() {
+        held.tick();
+        if !held.present() {
             events.push(MobEvent::FinishAdmiring { mob: base.id.get() });
         }
     }
@@ -2352,21 +2358,18 @@ pub(crate) fn zombification_tick(
             // `Piglin.finishConversion` runs `PiglinAi.cancelAdmiring` first:
             // the item the piglin is admiring leaves the off hand and lands
             // where it stands, so the zombified piglin never carries it.
-            if m.species() == Species::Piglin {
-                let admiring = (m.extra.off_hand_id().is_some() && m.extra.using_item > 0)
-                    || m.extra.piglin.seen_admire.present();
-                if admiring
-                    && let Some(item) = m.extra.take_slot_id(sunrise_items::equipment::OFFHAND)
-                {
-                    let position = base.position();
-                    events.push(MobEvent::DropItem {
-                        mob: base.id.get(),
-                        item,
-                        count: 1,
-                        at: [position.x, position.y, position.z],
-                    });
-                    m.extra.using_item = 0;
-                }
+            if m.species() == Species::Piglin
+                && m.extra.piglin.admiring()
+                && let Some(item) = m.extra.take_slot_id(sunrise_items::equipment::OFFHAND)
+            {
+                let position = base.position();
+                events.push(MobEvent::DropItem {
+                    mob: base.id.get(),
+                    item,
+                    count: 1,
+                    at: [position.x, position.y, position.z],
+                });
+                m.extra.piglin.held_admire.erase();
             }
             // `Hoglin.finishConversion` is `ConversionParams.single(this, true,
             // false)`, `AbstractPiglin.finishConversion` `(this, true, true)`;
@@ -2559,13 +2562,13 @@ pub fn ears(p: &mut Poses, s: &State) {
 /// arm pose (`PiglinModel`).
 pub(crate) fn piglin_anim(m: &Mob, synced: MobSyncedRef<'_>, s: &State, p: &mut Poses) {
     // HumanoidMobRenderer.getArmPose: the main arm holding a spear (at rest
-    // too), which charges while a spear is in use (an admired item is not).
+    // too), which charges while that arm uses it.
     let spear = m
         .extra
         .main_hand_id()
         .and_then(crate::spear_sim::Kinetic::of)
         .map(|kinetic| {
-            let using = m.extra.using_item > 0 && m.extra.off_hand_id().is_none();
+            let using = m.extra.using_item > 0 && !synced.using_off_hand();
             (
                 kinetic,
                 if using {
@@ -2706,10 +2709,7 @@ fn piglin_pose_humanoid(
         let [main, off] =
             super::anim::humanoid_arm_poses(m, synced, m.extra.held_arm_pose, s.swing);
         (h.right, h.left) = if left { (off, main) } else { (main, off) };
-        let main_ticks = h.spear_ticks[usize::from(left)];
         super::anim::humanoid_spears(m, synced, &mut h, s.partial);
-        // An admired off-hand item leaves the main-hand spear at rest.
-        h.spear_ticks[usize::from(left)] = main_ticks;
     }
     h.weapon_swing = pose == PiglinPose::MeleeWeapon;
     h.left_main = left;
@@ -3291,7 +3291,7 @@ mod conversion_tests {
                 sunrise_items::equipment::OFFHAND,
                 Some("minecraft:gold_ingot".into()),
             );
-            m.extra.using_item = 60;
+            m.extra.piglin.held_admire.set(60);
             m.extra.counter2 = CONVERSION + 1;
             let mut events = Vec::new();
             zombification_tick(&mut m.mob, &m.base, &mut m.synced, w, &mut events);
@@ -3344,7 +3344,7 @@ mod conversion_tests {
                 sunrise_items::equipment::OFFHAND,
                 Some("minecraft:gold_ingot".into()),
             );
-            m.extra.using_item = 60;
+            m.extra.piglin.held_admire.set(60);
             m.extra.counter2 = CONVERSION + 1;
             let mut events = Vec::new();
             zombification_tick(&mut m.mob, &m.base, &mut m.synced, w, &mut events);
@@ -3873,7 +3873,7 @@ mod arm_pose_tests {
         assert_eq!(gold.extra.using_item, 0);
         assert_eq!(pose(&gold), PiglinPose::AdmiringItem);
         let mut stick = piglin("minecraft:stick");
-        stick.extra.using_item = ADMIRE + 1;
+        stick.extra.piglin.held_admire.set(ADMIRE);
         assert_eq!(pose(&stick), PiglinPose::Default);
     }
 

@@ -3,11 +3,12 @@ use super::*;
 use crate::game::deflect::with_flag;
 use crate::game::server_side::lan_entities::advance_entity_id_counter;
 use sunrise_gameplay_common::game::creatures;
+use sunrise_gameplay_common::game::transactions::LevelKey;
 use sunrise_sim::store::{
     base::{BaseFlags, EntityBase, RemovalReason, SHARED_FLAG_ON_FIRE},
     classes_generated::{EntityC, ExperienceOrbC, ItemEntityC},
     cold::ColdBase,
-    entity_store::{ExperienceOrbBody, FamilyBody},
+    entity_store::{ExperienceOrbBody, FamilyBody, ServerEdit},
     family::Family,
     key::EntityKey,
     occupant::ServerOccupant,
@@ -72,6 +73,24 @@ fn orbs_in(lp: &crate::game::server_side::ServerTurn, area: Aabb) -> Vec<EntityK
         },
     );
     keys
+}
+
+/// Sets a dropped item's shared fire flag and `noGravity` slot.
+fn write_item_slots(edit: &mut ServerEdit<'_>, key: EntityKey, (fire, no_gravity): (bool, bool)) {
+    let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
+        return;
+    };
+    if let Some(mut view) = synced.view::<EntityC>() {
+        let on_fire = SHARED_FLAG_ON_FIRE as i8;
+        let flags = view.get(EntityC::DATA_SHARED_FLAGS_ID);
+        let flags = if fire {
+            flags | on_fire
+        } else {
+            flags & !on_fire
+        };
+        view.set(EntityC::DATA_SHARED_FLAGS_ID, flags);
+        view.set(EntityC::DATA_NO_GRAVITY, no_gravity);
+    }
 }
 
 fn mergeable(item: &ItemEntity, age: i32, max_stack: u32) -> bool {
@@ -186,9 +205,9 @@ impl crate::game::ServerGame<'_> {
             item.bounds_at(state.pos),
         );
         let stack_item = item.stack.item.clone();
+        let shared = (item.synced_fire, item.no_gravity);
         lp.common.lv.bodies.items.insert(key, item);
-        self.commit_body_state(lp, key, &state);
-        self.sync_item_slots(lp, key, false);
+        self.commit_body_state(lp, key, &state, Some(shared));
         for splash in entered {
             if let sunrise_sim::entities::ItemSplash::Sound { at, volume, pitch } = splash {
                 self.server_play_sound("minecraft:entity.generic.splash", at, volume, pitch);
@@ -334,21 +353,7 @@ impl crate::game::ServerGame<'_> {
         if let Some(stack) = stack {
             self.assign_item_stack(lp, key, &stack);
         }
-        let mut edit = self.edit_server(lp);
-        let Some(mut synced) = edit.synced(ServerOccupant::Entity(key)) else {
-            return;
-        };
-        if let Some(mut view) = synced.view::<EntityC>() {
-            let on_fire = SHARED_FLAG_ON_FIRE as i8;
-            let flags = view.get(EntityC::DATA_SHARED_FLAGS_ID);
-            let flags = if fire {
-                flags | on_fire
-            } else {
-                flags & !on_fire
-            };
-            view.set(EntityC::DATA_SHARED_FLAGS_ID, flags);
-            view.set(EntityC::DATA_NO_GRAVITY, no_gravity);
-        }
+        write_item_slots(&mut self.edit_server(lp), key, (fire, no_gravity));
     }
 
     /// `ItemEntity.setItem`: the synced `DATA_ITEM` takes `stack` as a distinct value.
@@ -368,24 +373,30 @@ impl crate::game::ServerGame<'_> {
         }
     }
 
-    /// Writes a turn's position, velocity, fall, fire, tick count, ground flag and `noPhysics` back through the store.
+    /// Writes a turn's position, velocity, fall, fire, tick count, ground flag and `noPhysics` back through the store, and an item's fire flag and gravity (`shared`) into its slots.
     fn commit_body_state(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
         key: EntityKey,
         state: &BodyState,
+        shared: Option<(bool, bool)>,
     ) {
         let mut edit = self.edit_server(lp);
-        let _ = edit.set_position(ServerOccupant::Entity(key), state.pos);
+        if creatures_server::borrowed_tick::needs_move(&edit, key, state.pos) {
+            let _ = edit.set_position(ServerOccupant::Entity(key), state.pos);
+        }
         if let Some((mut actor, _)) = edit.turn_view(key) {
-            *actor.tick_count_mut() = state.ticks;
-            actor.set_velocity(state.vel);
-            actor.set_fall_distance(state.fall);
-            actor.set_fire_ticks(state.fire);
-            actor.set_on_ground(state.on_ground);
-            actor
-                .flags_mut()
-                .set(BaseFlags::NO_PHYSICS, state.no_physics);
+            actor.write_body_turn(
+                state.vel,
+                state.fall,
+                state.fire,
+                state.ticks,
+                state.on_ground,
+                state.no_physics,
+            );
+        }
+        if let Some(shared) = shared {
+            write_item_slots(&mut edit, key, shared);
         }
     }
 
@@ -440,6 +451,7 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         let area = me.bounds_at(pos).inflate(Vec3::new(0.5, 0.0, 0.5));
+        let level = LevelKey::of(&lp.common.lv);
         let mut near = Vec::new();
         lp.common.lv.store.visit(
             area,
@@ -494,6 +506,12 @@ impl crate::game::ServerGame<'_> {
             } else {
                 (that, this, that_max)
             };
+            if let Some(journal) = self.common.transactions.level_mut(level) {
+                for (key, item) in [(to_key, &*to), (from_key, &*from)] {
+                    let kept = journal.item_entities.entry(key).or_default();
+                    kept.keep_merged(item);
+                }
+            }
             let room = i64::from(to_max.min(64)) - i64::from(to.stack.count);
             let moved = room.min(i64::from(from.stack.count));
             let (delay, from_age, to_age) = (
@@ -510,7 +528,11 @@ impl crate::game::ServerGame<'_> {
             let emptied = from.stack.count == 0;
             self.sync_item_slots(lp, to_key, true);
             if emptied {
-                self.discard_item_body(lp, from_key, "discarded");
+                let gone = self.discard_item_body(lp, from_key, "discarded");
+                if let Some(journal) = self.common.transactions.level_mut(level) {
+                    let kept = journal.item_entities.entry(from_key).or_default();
+                    kept.merged_away = gone.map(Box::new);
+                }
             } else {
                 self.sync_item_slots(lp, from_key, true);
             }
@@ -695,7 +717,7 @@ impl crate::game::ServerGame<'_> {
             state.on_ground = orb.ground.on_ground;
             tick
         };
-        self.commit_body_state(lp, key, &state);
+        self.commit_body_state(lp, key, &state, None);
         if server {
             self.orb_fall(lp, key, tick.step, tick.movement.effect);
         }
@@ -864,7 +886,7 @@ impl crate::game::ServerGame<'_> {
         );
         state.on_ground = orb.ground.on_ground;
         let (previous, bounds) = (orb.previous, orb.bounds_at(state.pos));
-        self.commit_body_state(lp, key, &state);
+        self.commit_body_state(lp, key, &state, None);
         if server {
             self.sync_orb_fire(lp, key);
             if !tick.burnt_out {
@@ -1674,18 +1696,49 @@ impl crate::game::ServerGame<'_> {
         pos: [i32; 3],
         stack: ItemStack,
     ) {
+        if let Some(drop) = self.prepare_pop_resource(lp, pos, None, stack) {
+            self.add_item_entity_prepared(
+                lp,
+                drop.stack,
+                drop.pos,
+                drop.motion,
+                drop.delay,
+                drop.random,
+            );
+        }
+    }
+
+    /// Draw `Block.popResource` or `popResourceFromFace` offsets before checking the gamerule, even if joining the item must wait for commit.
+    pub(in crate::game::server_side) fn prepare_pop_resource(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+        face: Option<[i32; 3]>,
+        stack: ItemStack,
+    ) -> Option<sunrise_gameplay_common::game::spill_common::Spawn> {
+        use sunrise_gameplay_common::game::spill_common::{
+            Spawn, admitted_pop_position, pop_position_from_face, prepare_item_random,
+        };
         let block_drops = self
             .common
             .ui
             .rules
             .bool_at(sunrise_game_data::gamerules::vanilla::BLOCK_DROPS);
-        if let Some(at) = sunrise_gameplay_common::game::spill_common::admitted_pop_position(
-            lp.common.lv.world.random.get_mut(),
+        let random = lp.common.lv.world.random.get_mut();
+        let (pos, motion) = match face {
+            Some(face) => {
+                let (at, velocity) = pop_position_from_face(random, pos, face);
+                block_drops.then_some((at, Some(velocity)))?
+            }
+            None => (admitted_pop_position(random, pos, block_drops)?, None),
+        };
+        Some(Spawn {
+            random: Some(prepare_item_random(motion)),
+            stack,
             pos,
-            block_drops,
-        ) {
-            self.spawn_item_own(lp, stack, at, 10);
-        }
+            motion,
+            delay: 10,
+        })
     }
 
     /// `Containers.dropItemStack`: a crafting remainder leaves from inside the
@@ -1714,32 +1767,6 @@ impl crate::game::ServerGame<'_> {
                 piece.motion,
             );
         }
-    }
-
-    /// `Block.popResourceFromFace`: the loot leaves the clicked face with the
-    /// face's own motion instead of the item's random one.
-    pub(in crate::game::server_side) fn pop_resource_from_face(
-        &mut self,
-        lp: &mut crate::game::server_side::ServerTurn,
-        pos: [i32; 3],
-        face: [i32; 3],
-        stack: ItemStack,
-    ) {
-        let (p, v) = sunrise_gameplay_common::game::spill_common::pop_position_from_face(
-            lp.common.lv.world.random.get_mut(),
-            pos,
-            face,
-        );
-        // The private overload checks the gamerule after the offsets are drawn.
-        if !self
-            .common
-            .ui
-            .rules
-            .bool_at(sunrise_game_data::gamerules::vanilla::BLOCK_DROPS)
-        {
-            return;
-        }
-        self.spawn_item(lp, stack, p, v, 10);
     }
 
     /// Player.drop: thrown from the eyes along the view direction. True when

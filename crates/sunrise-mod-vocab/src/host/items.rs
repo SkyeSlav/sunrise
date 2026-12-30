@@ -56,6 +56,15 @@ pub trait ItemsHost {
     #[decline_unavailable]
     fn jukebox_song(&self, stack: &ItemStack) -> Option<JukeboxSongInfo>;
     /// Side: both.
+    /// A stack's effective food properties (`FoodProperties` from its `minecraft:food`
+    /// component, the prototype's unless the stack overrides or removes it, plus the
+    /// `minecraft:consumable` eat seconds and apply-effects entries with their chances):
+    /// the read an AppleSkin style preview of the held or hovered stack renders from.
+    /// `None` where the stack is not food, its food component is removed, or the host
+    /// cannot answer; never panics on an unknown item.
+    #[decline_unavailable]
+    fn food_properties(&self, stack: &ItemStack) -> Option<FoodPropertiesView>;
+    /// Side: both.
     /// Item `item`'s cooking-fuel burn time in ticks (`FuelValues.burnDuration` of its `cooking_fuel`
     /// component, the data pack's context int provider resolved), None where it is no fuel. Every
     /// condition in the provider reads false here, while the furnace evaluates `block/fast_cooking`
@@ -255,6 +264,11 @@ pub trait ItemsBackend {
         advanced: bool,
         creative: bool,
     ) -> Option<Vec<TooltipElement>>;
+    /// Side: client. The ordinary fluid tooltip lines, with the current advanced-tooltip option
+    /// and edits from `fluid_tooltip` listeners, for a mod's own GUI. Returns None without a
+    /// live client world or if the lines cannot be represented.
+    #[forward_api_output]
+    fn fluid_resource_tooltip(&self, stack: &FluidStack) -> Option<Vec<(Text, u32)>>;
     /// Side: server.
     /// How many container slots `at`'s side reaches (none: every slot), by its
     /// `WorldlyContainer` rules: a furnace's top reaches its input only. A composter's up,

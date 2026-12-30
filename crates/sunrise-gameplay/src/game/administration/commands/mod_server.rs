@@ -283,12 +283,14 @@ impl crate::game::ServerGame<'_> {
             let mut count = 0;
             for (_, to, s, payload) in copies {
                 g.discard_clone_loot(lp, to);
+                let displaced =
+                    (lp.common.lv.world.block_entities).generation(&(to[0], to[1], to[2]));
                 g.place_state(lp, to, s, strict, false)?;
                 // CloneCommands.clone counts a block only when Level.setBlock returned true.
                 if g.clone_writable(lp, to) && Some(s) != barrier {
                     count += 1;
                 }
-                g.apply_clone_payload(lp, to, payload);
+                g.apply_clone_payload(lp, to, displaced, payload);
             }
             // LevelTicks.copyAreaFrom: the block ticks pending anywhere in the
             // source box go to the same offset in the destination, before the
@@ -321,7 +323,7 @@ impl crate::game::ServerGame<'_> {
             .as_ref()
             .map_or(lp.common.lv.dim(), |s| s.dim());
         // The coordinates, from the command's own source, before any level moves.
-        let position = |name: &str| -> R<[i32; 3]> {
+        let mut position = |name: &str| -> R<[i32; 3]> {
             let c = self
                 .coords(ctx, name)
                 .ok_or_else(|| err("argument.pos.missing.int", &[]))?;
@@ -1109,6 +1111,40 @@ impl crate::game::ServerGame<'_> {
         self.feedback(lp, Text::translate("commands.summon.success", &[name]));
         Ok(1)
     }
+    /// The display name of the item `t` once a merge has emptied its stack; None for another target, or an item with a name of its own.
+    fn emptied_item_name(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<Text> {
+        let Target::Item(id) = t else {
+            return None;
+        };
+        if self.custom_name_of(&lp.common, id).is_some() {
+            return None;
+        }
+        Some(self.decorate_entity_display_name(
+            &lp.common,
+            id,
+            "minecraft:item",
+            self.entity_team(lp, id),
+            Text::translate("block.minecraft.air", &[]),
+        ))
+    }
+    /// `name` of the teleported or destination entity `t` as the command's message has it: read after the teleport, when an item can have joined another.
+    fn name_after_teleport(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+        name: Text,
+        emptied: Option<Text>,
+    ) -> Text {
+        let Some(emptied) = emptied else {
+            return name;
+        };
+        let live = self.in_target_level(lp, t, |game, lp| game.target_position(lp, t).is_some());
+        if live == Some(true) { name } else { emptied }
+    }
     pub(in crate::game::server_side) fn cmd_teleport(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -1125,7 +1161,7 @@ impl crate::game::ServerGame<'_> {
         };
         if id.ends_with("destination") {
             let dest = self.entities(lp, ctx, "destination", false)?[0];
-            let (pos, level, rotation, destination_name) = self
+            let (pos, level, rotation, destination_name, emptied_destination) = self
                 .in_target_level(lp, dest, |game, lp| {
                     (
                         game.target_position(lp, dest)
@@ -1133,10 +1169,11 @@ impl crate::game::ServerGame<'_> {
                         game.target_level(lp, dest),
                         Some(game.target_rotation(lp, dest).map(wrap_degrees)),
                         game.target_name(lp, dest),
+                        game.emptied_item_name(lp, dest),
                     )
                 })
                 .ok_or_else(|| err("argument.entity.notfound.entity", &[]))?;
-            let target_name = (targets.len() == 1).then(|| {
+            let mut target_name = (targets.len() == 1).then(|| {
                 self.in_target_level(lp, targets[0], |game, lp| game.target_name(lp, targets[0]))
                     .unwrap_or_else(Text::empty)
             });
@@ -1147,10 +1184,20 @@ impl crate::game::ServerGame<'_> {
                 if !self.teleport_across(lp, t, level, pos, rotation, true, TeleportMotion::Stop)? {
                     // TeleportCommand.teleportToEntity: the destination's angles,
                     // which the riders turn to as well.
+                    let emptied = (target_name.is_some())
+                        .then(|| {
+                            self.in_target_level(lp, t, |game, lp| game.emptied_item_name(lp, t))
+                        })
+                        .flatten()
+                        .flatten();
                     self.teleport_to(lp, t, pos, rotation, true);
                     self.tp_lands(lp, t);
+                    target_name =
+                        target_name.map(|name| self.name_after_teleport(lp, t, name, emptied));
                 }
             }
+            let destination_name =
+                self.name_after_teleport(lp, dest, destination_name, emptied_destination);
             let message = if targets.len() == 1 {
                 Text::translate(
                     "commands.teleport.success.entity.single",
@@ -1201,13 +1248,8 @@ impl crate::game::ServerGame<'_> {
                 // EntityAnchorArgument.Anchor.apply: the feet, or the eyes.
                 let eyes = matches!(ctx.get("facingAnchor"), Some(Arg::Anchor(true)));
                 facing_entity = Some((e, eyes));
-                let eye_height = if eyes {
-                    self.server_target_eye_height(lp, e)
-                } else {
-                    0.0
-                };
-                self.target_position(lp, e)
-                    .map(|p| [p[0], p[1] + eye_height, p[2]])
+                self.anchored_at(lp, e)
+                    .map(|(p, height)| [p[0], if eyes { p[1] + height } else { p[1] }, p[2]])
             }
             _ => None,
         };
@@ -1243,7 +1285,7 @@ impl crate::game::ServerGame<'_> {
             None if self.source_entity(lp).is_none() => super::Dim::Overworld,
             None => lp.common.lv.dim(),
         };
-        let target_name = (targets.len() == 1).then(|| {
+        let mut target_name = (targets.len() == 1).then(|| {
             self.in_target_level(lp, targets[0], |game, lp| game.target_name(lp, targets[0]))
                 .unwrap_or_else(Text::empty)
         });
@@ -1251,7 +1293,10 @@ impl crate::game::ServerGame<'_> {
             let Some(pos) = self.teleport_command_target(lp, t, source_level, pos) else {
                 continue;
             };
-            let looked = look_at(self, lp, t, pos);
+            // An entity that goes to another level is a new one there, which is not turned.
+            let stays =
+                t.is_player() || self.resident_target_dimension(lp, t) == Some(source_level);
+            let looked = stays.then(|| look_at(self, lp, t, pos)).flatten();
             let turn_riders = looked.is_none();
             let rotation = looked.or_else(|| {
                 let (angles, relative) = rotation?;
@@ -1279,12 +1324,17 @@ impl crate::game::ServerGame<'_> {
             )? {
                 continue;
             }
+            let emptied = (target_name.is_some())
+                .then(|| self.in_target_level(lp, t, |game, lp| game.emptied_item_name(lp, t)))
+                .flatten()
+                .flatten();
             self.teleport_to_relative(lp, t, pos, rotation, relative, turn_riders);
             // LookAt.perform after a successful teleportTo.
             if let Some(f) = facing {
                 self.send_player_look_at(lp, t, anchored_eyes, f, facing_entity);
             }
             self.tp_lands(lp, t);
+            target_name = target_name.map(|name| self.name_after_teleport(lp, t, name, emptied));
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
         let message = if targets.len() == 1 {
@@ -1461,7 +1511,10 @@ impl crate::game::ServerGame<'_> {
             "function" => self.cmd_function(lp, ctx),
             "return.value" | "return.fail" => self.cmd_return(id, ctx),
             "schedule.function" | "schedule.clear" => self.cmd_schedule(lp, id, ctx),
-            "reload" => self.cmd_reload(lp),
+            "reload" => {
+                self.tell_refused_reload(lp, |game, lp| game.cmd_reload(lp).map(|_| ()));
+                Ok(0)
+            }
             id if id.starts_with("datapack.") => self.cmd_datapack(lp, id, ctx),
             id if id.starts_with("bossbar.") => self.cmd_bossbar(lp, id, ctx),
             id if id.starts_with("data.") => self.cmd_data(lp, id, ctx),
@@ -1620,7 +1673,12 @@ impl crate::game::ServerGame<'_> {
                                     sunrise_sim::mobs::DamageKind::GenericKill,
                                 );
                                 t.mob.record_damage(t.base, source, f32::MAX);
-                                t.mob.last_damage = Some((source, i64::from(t.base.tick_count)));
+                                t.mob.accepted_hit = None;
+                                t.mob.last_damage =
+                                    Some(sunrise_sim::health::CommittedBlow::synthetic(
+                                        source,
+                                        i64::from(t.base.tick_count),
+                                    ));
                             }
                             t.synced.set_health(0.0);
                             alive.then(|| (key, t.mob.clone(), t.base.is_removed()))
@@ -2095,13 +2153,17 @@ impl crate::game::ServerGame<'_> {
     }
     /// LocalCoordinates use the anchored position; world coordinates the position.
     pub(in crate::game) fn resolve_coords(
-        &self,
-        lp: &crate::game::server_side::ServerTurn,
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
         c: &Coordinates,
     ) -> [f64; 3] {
-        let origin = match (c, &self.server.command_source) {
-            (Coordinates::Local(_), Some(s)) => self.anchor_position(lp, s),
-            _ => self.source_position(lp),
+        let anchored = match c {
+            Coordinates::Local(_) => self.server.command_source.clone(),
+            _ => None,
+        };
+        let origin = match anchored {
+            Some(s) => self.anchor_position(lp, &s),
+            None => self.source_position(lp),
         };
         c.position(origin, self.source_rotation(lp))
     }
@@ -2722,6 +2784,8 @@ use sunrise_gameplay_common::game::GameGameExt1 as _;
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
+
+use sunrise_gameplay_common::game::scoreboard_common::CommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 
