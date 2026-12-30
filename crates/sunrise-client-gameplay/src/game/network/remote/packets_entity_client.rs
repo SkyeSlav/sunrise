@@ -427,8 +427,22 @@ impl ClientEffectBodies<ClientOccupant> for ClientEntityEffects<'_, '_> {
             lp.common.pl.use_start =
                 sunrise_gameplay_common::game::item_use_common::UseStart::of(stack);
             game.side_reset_client_item_use(lp);
-        } else if using.is_some() && lp.common.pl.using.is_none() {
-            lp.common.pl.use_start = Default::default();
+        } else if let Some((slot, ticks)) = using
+            && lp.common.pl.using.is_none()
+        {
+            use sunrise_gameplay_common::game::{
+                item_use_common::{hand_of, ticks_left},
+                player_identity::PlayerIdentityGameExt1 as _,
+            };
+            let began = std::mem::take(&mut lp.common.pl.use_start)
+                .item
+                .or_else(|| game.common.stack_in(&lp.common, slot).cloned());
+            game.side_reset_client_item_use(lp);
+            if let Some(stack) = began {
+                let hand = hand_of(using).unwrap_or(game.common.hand);
+                let left = ticks_left(lp.common.pl.use_duration, ticks);
+                game.stopped_using(lp, &stack, Some(game.own_entity_id(lp)), hand, left);
+            }
         }
     }
 
@@ -563,6 +577,8 @@ impl crate::game::ClientGame<'_> {
         } else if let Some(m) = mob_in_mut(&self.client.replicas, lp, p.id) {
             m.limb_speed = 1.5;
             m.hurt_time = 10;
+            m.hurt_animation_time = 10;
+            // LivingEntity.handleDamageEvent.
             m.invulnerable = 20;
         } else {
             self.remote_dragon_hurt(lp, p.id);
@@ -966,26 +982,22 @@ impl crate::game::ClientGame<'_> {
     }
 
     fn remote_rabbit_hop(&mut self, lp: &mut crate::game::ClientTurn, id: i32) {
-        let key = self.client.replicas.key_by_wire_i32(id);
-        let hop = mob_in_mut(&self.client.replicas, lp, id).and_then(|m| {
-            let sample = key
-                .and_then(|key| self.client.replica_store.view().base(key).copied())
-                .map(|base| {
-                    (
-                        base.position(),
-                        base.velocity,
-                        f64::from(m.width()),
-                        m.ground.supporting_block.map(|p| [p.x, p.y, p.z]),
-                    )
-                });
-            sunrise_sim::mobs::rabbit::hop_event(m);
-            sample
-        });
-        if let Some((position, movement, width, support)) = hop {
-            self.sprint_particle(lp, position, movement, support, width, |game, lp| {
-                mob_in_mut(&game.client.replicas, lp, id)
-                    .map(|m| (m.random.next_double(), m.random.next_double()))
+        use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+            return;
+        };
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return;
+        };
+        let support = m.ground.supporting_block.map(|p| [p.x, p.y, p.z]);
+        if let Some(base) = self.client.replica_store.base(key) {
+            let entity = self.entity(lp, id as u32);
+            self.sprint_particle(lp, base.position(), support, entity, |game, lp| {
+                game.replica_sprint_sample(lp, key)
             });
+        }
+        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+            sunrise_sim::mobs::rabbit::hop_event(m);
         }
     }
 

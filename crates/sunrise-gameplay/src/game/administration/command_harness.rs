@@ -379,6 +379,12 @@ impl ServerGame<'_> {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
+    /// A server tick that never advances the world, with the chunk sends a paused server holds back: the harness's own player needs them to join.
+    fn harness_paused_tick(&mut self, lp: &mut crate::game::server_side::ServerTurn) -> Result<()> {
+        self.tick_server(lp, true)?;
+        let dim = lp.common.lv.dim();
+        self.send_lan_chunk_batches(lp, &[dim])
+    }
     pub(in crate::game::server_side) fn run_command_harness(
         &mut self,
         lp: &mut crate::game::server_side::ServerTurn,
@@ -399,7 +405,7 @@ impl ServerGame<'_> {
             .as_ref()
             .is_some_and(|h| h.hub.guests.iter().any(|g| g.placed && g.loaded))
         {
-            self.tick_server(lp, true)?;
+            self.harness_paused_tick(lp)?;
             if Instant::now() > deadline {
                 return Err("command harness: owner did not connect".into());
             }
@@ -979,7 +985,7 @@ impl ServerGame<'_> {
                 "settle" => {
                     // Finish portal arrivals using connection-only passes too.
                     while !self.server.server_trips.is_empty() {
-                        self.tick_server(lp, true)?;
+                        self.harness_paused_tick(lp)?;
                         if Instant::now() > deadline {
                             return Err("command harness: portal did not arrive".into());
                         }

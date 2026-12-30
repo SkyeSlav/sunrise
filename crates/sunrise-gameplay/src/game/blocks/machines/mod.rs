@@ -1312,7 +1312,7 @@ impl ServerGame<'_> {
                     lp: &mut *lp,
                 },
                 slot,
-            ) == 0
+            ) <= 0
                 || self.part_move_canceled(lp, at, into, &one.item)
             {
                 continue;

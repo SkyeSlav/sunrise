@@ -11,6 +11,31 @@ pub(in crate::game) fn id(raw: &str) -> String {
         format!("minecraft:{raw}")
     }
 }
+/// Canonical slot-source type id, falling back to the raw string when unparseable.
+pub(in crate::game) fn source_type_id(source: &Value) -> String {
+    let raw = source.get("type").and_then(Value::as_str).unwrap_or("");
+    sunrise_game_data::identifier::parse_identifier(raw).unwrap_or_else(|| raw.to_owned())
+}
+/// Vanilla kind name after canonicalizing the type id.
+pub(in crate::game) fn source_kind(source: &Value) -> String {
+    let id = source_type_id(source);
+    id.strip_prefix("minecraft:")
+        .unwrap_or(id.as_str())
+        .to_owned()
+}
+/// Whether an expanded source reads a type vanilla does not define, so that only its stacks exist.
+pub(in crate::game) fn has_registered_type(source: &Value) -> bool {
+    let any = |terms: &Vec<Value>| terms.iter().any(has_registered_type);
+    if let Some(terms) = source.as_array() {
+        return any(terms);
+    }
+    match source_kind(source).as_str() {
+        "group" => source["terms"].as_array().is_some_and(any),
+        "contents" | "filtered" | "limit_slots" => has_registered_type(&source["slot_source"]),
+        "slot_range" | "empty" => false,
+        _ => true,
+    }
+}
 /// `LimitSlotSource`'s limit is `Codec.INT`: any number's `Number.intValue()`,
 /// so a pack's `2.5` and a command's `2.5d` both select two slots.
 pub(in crate::game) fn limit(source: &Value) -> usize {
@@ -66,11 +91,8 @@ pub(in crate::game) fn expand(store: &DataStore, source: &Value) -> Result<Value
                 .map(Value::Array);
         }
         let mut value = source.clone();
-        let kind = source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:");
-        match kind {
+        let kind = source_kind(source);
+        match kind.as_str() {
             "group" => {
                 let terms = &source["terms"];
                 // GroupSlotSource's terms are a holder set: a `#tag`, a list,
@@ -113,6 +135,16 @@ impl crate::game::ServerGame<'_> {
 pub(in crate::game) mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn registered_types_are_found_through_every_nesting() {
+        let range = json!({"type":"slot_range","source":"this","slots":"weapon.mainhand"});
+        let vanilla = json!([{"type":"minecraft:limit_slots","limit":1,"slot_source":
+            {"type":"group","terms":[range, {"type":"empty"}]}}]);
+        assert!(!has_registered_type(&vanilla));
+        let modded = json!([{"type":"filtered","item_filter":{},"slot_source":
+            {"type":"group","terms":[range, {"type":"example:network_slot"}]}}]);
+        assert!(has_registered_type(&modded));
+    }
     #[test]
     fn referenced_transforms_keep_live_filter_and_limit_nesting() {
         let mut store = DataStore::default();

@@ -1580,7 +1580,8 @@ pub enum OpenMenuError {
     NotModMenu,
     /// A menu with `owned_slots` also declares a crafting grid.
     OwnedSlotsWithCrafting,
-    /// The menu type declares `player_equipment`, whose slots only a block's menu shows.
+    /// Never returned: a menu type that declares `player_equipment` also opens without a block.
+    #[deprecated(note = "never returned; a player_equipment menu also opens without a block")]
     PlayerEquipmentWithoutBlock,
     /// A speculative quick move or merchant action still owns a window.
     /// An ordinary `menu_clicked` callback does not cause this refusal.

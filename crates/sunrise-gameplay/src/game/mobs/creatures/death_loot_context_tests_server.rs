@@ -197,7 +197,10 @@ fn death_drops_start_at_the_feet() {
                 let ty = game.res.mob_types().get(kind).unwrap().clone();
                 let mut victim = Mob::new(ty.clone(), 0.0);
                 victim.ai.last_hurt_by_player = 100;
-                victim.last_damage = Some((Damage::player([0.0; 3]), 0));
+                victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(
+                    Damage::player([0.0; 3]),
+                    0,
+                ));
                 let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
                 let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
                     &lp.common.lv.store,
@@ -291,7 +294,10 @@ fn death_loot_killer_is_not_the_acting_guest() {
                     .unwrap();
                     let mut victim = Mob::new(ty.clone(), 0.0);
                     victim.ai.last_hurt_by_player = 100;
-                    victim.last_damage = Some((Damage::player([0.0; 3]), 0));
+                    victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(
+                        Damage::player([0.0; 3]),
+                        0,
+                    ));
                     let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
                     let key = sunrise_gameplay_common::game::resident_memory::resolve_entity_key(
                         &lp.common.lv.store,
@@ -359,7 +365,7 @@ fn death_loot_nested_death_keeps_outer_context() {
             let mut victim = Mob::new(ty.clone(), 0.0);
             let mut damage = Damage::of(DamageKind::MobAttack);
             damage.attacker = Some(Who::Mob(41));
-            victim.last_damage = Some((damage, 0));
+            victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(damage, 0));
             let seen = Arc::new(Mutex::new(Vec::new()));
             let mods = vec![
                 mod_api::ModEntry::new("nested", Box::new(Nested)),
@@ -423,8 +429,7 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                     for (id, environmental) in [(68, false), (69, true)] {
                         let mut victim = Mob::new(ty.clone(), 0.0);
                         victim.ai.last_hurt_by_player = 100;
-                        game.remember_mob_player_credit(lp, id);
-                        victim.last_damage = Some((
+                        victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(
                             if environmental {
                                 Damage::fall()
                             } else {
@@ -433,6 +438,7 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                             0,
                         ));
                         let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
+                        game.remember_mob_player_credit(lp, id);
                         game.mob_die(lp, &victim, &base, synced.read());
                     }
                     let mut killer = Mob::new(ty.clone(), 0.0);
@@ -448,14 +454,18 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                         let mut victim = Mob::new(ty.clone(), 0.0);
                         let mut damage = Damage::of(kind);
                         damage.attacker = attacker;
-                        victim.last_damage = Some((damage, 0));
+                        victim.last_damage =
+                            Some(sunrise_sim::health::CommittedBlow::synthetic(damage, 0));
                         let (victim, base, synced) = admit_stored(game, lp, id, &ty, victim);
                         game.mob_die(lp, &victim, &base, synced.read());
                     }
                     // Predicate attempts cannot become the source of a later unrelated death.
                     for (id, refused) in [(76, false), (77, true)] {
                         let mut victim = Mob::new(ty.clone(), 0.0);
-                        victim.last_damage = Some((Damage::fall(), 0));
+                        victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(
+                            Damage::fall(),
+                            0,
+                        ));
                         let mut base = base_of(id, &ty);
                         base.flags.set(BaseFlags::INVULNERABLE, refused);
                         let victim_key = game.admit_new_mob(lp, base, ColdBase::new(), victim);
@@ -485,7 +495,8 @@ fn death_loot_uses_call_scoped_source_and_hand() {
                     let mut victim = Mob::new(ty.clone(), 0.0);
                     let mut damage = Damage::of(DamageKind::Arrow);
                     damage.attacker = Some(Who::Mob(41));
-                    victim.last_damage = Some((damage, 0));
+                    victim.last_damage =
+                        Some(sunrise_sim::health::CommittedBlow::synthetic(damage, 0));
                     let (victim, base, synced) = admit_stored(game, lp, 73, &ty, victim);
                     game.mob_die(lp, &victim, &base, synced.read());
                     let mods = vec![

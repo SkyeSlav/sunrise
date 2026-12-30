@@ -268,10 +268,8 @@ fn reel_in(
         (base.id.get(), base.position())
     };
     for _ in 0..times {
-        let mut hook = lp.common.lv.bodies.hooks.remove(key).unwrap();
-        hook.nibble = 1;
-        game.retrieve_hook_extracted(lp, &rod, &hook, key, id, pos);
-        lp.common.lv.bodies.hooks.insert(key, hook);
+        lp.common.lv.bodies.hooks.get_mut(key).unwrap().nibble = 1;
+        game.reel_in_hook(lp, &rod, key, id, pos);
     }
 }
 fn bobber_y(

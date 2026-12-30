@@ -497,7 +497,9 @@ pub(in crate::game) fn builtin_registries(
     let path = sunrise_protocol::registry::Builtin::find(root).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "registries.json not found")
     })?;
-    Ok(sunrise_protocol::registry::Builtin::load(&path)?)
+    Ok(sunrise_sim::lan::data::with_declared_builtin_entries(
+        sunrise_protocol::registry::Builtin::load(&path)?,
+    ))
 }
 
 /// Freeze native component IDs before reading content or opening a connection.
@@ -1516,6 +1518,8 @@ pub fn register_iterated_registries(
         mod_api::__private::resolved_entity_type_key,
     )
     .map_err(|errors| errors.join("\n"))?;
+    sunrise_sim::minecart_types::bind_template_specs(mod_api::__private::resolved_entity_type_key)
+        .map_err(|errors| errors.join("\n"))?;
     if let Some(ids) = builtin.get("minecraft:game_event") {
         mod_api::__private::resolve_game_events(ids.names.iter().map(String::as_str))
             .map_err(|errors| errors.join("\n"))?;

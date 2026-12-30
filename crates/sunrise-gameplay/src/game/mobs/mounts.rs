@@ -396,7 +396,6 @@ impl ServerGame<'_> {
                         Hand::Off => EquipmentSlot::OffHand,
                     };
                     self.player_equipment_broke(lp, equipment, &broken);
-                    self.award_stat(lp, "broken", &broken.item, 1);
                     self.player_item_destroyed(lp, &stack, Some(hand));
                     // hurtAndConvertOnBreak keeps the broken stick's components.
                     if self.common.stack_in(&lp.common, slot).is_none() {

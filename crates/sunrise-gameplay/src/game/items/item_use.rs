@@ -285,6 +285,14 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         id: u32,
     ) -> bool {
+        self.end_mob_using_item(lp, id, true)
+    }
+    pub(in crate::game::server_side) fn end_mob_using_item(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
+        release: bool,
+    ) -> bool {
         let Some(key) = crate::game::server_side::trading::mob_key(lp, id) else {
             return false;
         };
@@ -311,10 +319,19 @@ impl crate::game::ServerGame<'_> {
         let remaining = ticks_left(self.use_duration(lp, &stack), ticks);
         let hand = if off_hand { Hand::Off } else { Hand::Main };
         let entity = Some(id as i32);
-        let mut canceled = false;
-        self.native_living_entity_use_item_stop(lp, &stack, entity, hand, remaining, &mut canceled);
-        if !canceled {
-            self.native_release_using(lp, &stack, entity, remaining, &mut false);
+        if release {
+            let mut canceled = false;
+            self.native_living_entity_use_item_stop(
+                lp,
+                &stack,
+                entity,
+                hand,
+                remaining,
+                &mut canceled,
+            );
+            if !canceled {
+                self.native_release_using(lp, &stack, entity, remaining, &mut false);
+            }
         }
         self.mob_use_vibration(lp, id, &stack, "minecraft:item_interact_finish");
         self.stopped_using(lp, &stack, entity, hand, remaining);

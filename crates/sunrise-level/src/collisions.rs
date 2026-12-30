@@ -636,12 +636,13 @@ where
 /// `Block.isFaceFull(state.getCollisionShape(level, pos,
 /// CollisionContext.of(projectile)), UP)`. A projectile is not living and never
 /// falls (it moves by `setPos`), so powder snow and liquids hold nothing up
-/// and only scaffolding reads the height. An unloaded or out-of-world block
-/// reads as air.
+/// and only scaffolding and a mod's collision part read the context. An unloaded or
+/// out-of-world block reads as air. `EntityIdentity(0)` is a projectile that has no id yet.
 pub fn projectile_can_stand_on(
     world: &World,
     binding: &BlockCollisionRegistry<'_>,
     pos: BlockPos,
+    projectile: EntityIdentity,
     entity_y: f64,
 ) -> bool {
     use sunrise_core::geometry::{Direction, ShapeOp};
@@ -651,7 +652,7 @@ pub fn projectile_can_stand_on(
         subject: None,
     };
     let state = world.block(pos.x, pos.y, pos.z);
-    let context = CollisionContext::position(entity_y);
+    let context = CollisionContext::projectile(projectile, entity_y);
     binding
         .collision_shape_with_context(&mut scene, state, pos, &context)
         .is_ok_and(|shape| {

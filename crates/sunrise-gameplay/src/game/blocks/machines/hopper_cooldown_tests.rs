@@ -367,10 +367,10 @@ impl ResourceHandler<ItemResource> for ModHopperItems {
     fn resource(&self, host: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
         self.held(host).as_ref().map(ItemResource::of)
     }
-    fn amount(&self, host: &mut dyn ServerHost, _: usize) -> u32 {
-        self.held(host).map_or(0, |stack| stack.count())
+    fn amount(&self, host: &mut dyn ServerHost, _: usize) -> i64 {
+        self.held(host).map_or(0, |stack| i64::from(stack.count()))
     }
-    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&ItemResource>) -> u32 {
+    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&ItemResource>) -> i64 {
         64
     }
     fn insert_at(

@@ -244,6 +244,7 @@ impl crate::game::ServerGame<'_> {
     ) -> sunrise_sim::health::Attack {
         use sunrise_sim::health::DirectEntity;
         let mut attack = self.attack_of(lp, attacker);
+        attack.explicit_causing = Some(attacker);
         attack.direct = Some(
             direct
                 .and_then(|target| self.network_entity_id(lp, target))
@@ -343,7 +344,6 @@ impl crate::game::ServerGame<'_> {
             float("pitch", 1.0),
             float("minVolume", 0.0),
         );
-        let range = if volume > 1.0 { 16.0 * volume } else { 16.0 };
         // PlaySoundCommand: one seed for every player.
         let seed = lp.common.lv.world.random.get_mut().next_long();
         let here = lp.common.lv.dim().id();
@@ -361,7 +361,7 @@ impl crate::game::ServerGame<'_> {
             let Some(p) = self.target_position(lp, t) else {
                 continue;
             };
-            let Some((at, v)) = playsound_placement(pos, p, range, volume, min_volume) else {
+            let Some((at, v)) = playsound_placement(pos, p, volume, min_volume) else {
                 continue;
             };
             self.play_sound_to(lp, t, &sound, at, v, pitch, source, seed);
@@ -1481,17 +1481,18 @@ pub(in crate::game) fn text_error(key: &str, args: &[Text]) -> sunrise_command::
 }
 
 /// `PlaySoundCommand.playSound`: the point and the volume one target hears the
-/// sound at. A target past `range` hears nothing unless `minVolume` is above
+/// sound at. A target past the volume's range hears nothing unless `minVolume` is above
 /// zero, and then the point moves two blocks from the target towards the sound
-/// and the volume is `minVolume`; a target exactly at `range` still hears it
+/// and the volume is `minVolume`; a target exactly at the range still hears it
 /// (the command's test is `>`, unlike `PlayerList.broadcast`'s `<`).
 pub(in crate::game) fn playsound_placement(
     pos: [f64; 3],
     target: [f64; 3],
-    range: f32,
     volume: f32,
     min_volume: f32,
 ) -> Option<([f64; 3], f32)> {
+    // The command plays `SoundEvent.createVariableRangeEvent`, never a declared event's fixed range.
+    let range = mod_api::SoundEventRange::Variable.range(volume);
     let d = [pos[0] - target[0], pos[1] - target[1], pos[2] - target[2]];
     let dist2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
     // PlaySoundCommand compares against Mth.square(float range): the square
@@ -1667,19 +1668,17 @@ pub(in crate::game) mod tests {
     fn a_target_past_the_range_hears_it_two_blocks_away() {
         let pos = [0.0, 64.0, 0.0];
         let near = [0.0, 64.0, 15.0];
-        assert_eq!(
-            playsound_placement(pos, near, 16.0, 3.0, 0.0),
-            Some((pos, 3.0))
-        );
+        assert_eq!(playsound_placement(pos, near, 1.0, 0.0), Some((pos, 1.0)));
         let on_the_edge = [16.0, 64.0, 0.0];
         assert_eq!(
-            playsound_placement(pos, on_the_edge, 16.0, 3.0, 0.0),
-            Some((pos, 3.0))
+            playsound_placement(pos, on_the_edge, 1.0, 0.0),
+            Some((pos, 1.0))
         );
         let far = [0.0, 64.0, 32.0];
-        assert_eq!(playsound_placement(pos, far, 16.0, 3.0, 0.0), None);
+        assert_eq!(playsound_placement(pos, far, 1.0, 0.0), None);
+        assert_eq!(playsound_placement(pos, far, 2.0, 0.0), Some((pos, 2.0)));
         assert_eq!(
-            playsound_placement(pos, far, 16.0, 3.0, 0.5),
+            playsound_placement(pos, far, 1.0, 0.5),
             Some(([0.0, 64.0, 30.0], 0.5))
         );
     }
@@ -1698,11 +1697,11 @@ pub(in crate::game) mod tests {
         let pos = [0.0, 64.0, 0.0];
         let target = [dist2.sqrt(), 64.0, 0.0];
         assert_eq!(
-            playsound_placement(pos, target, range, volume, 0.0),
+            playsound_placement(pos, target, volume, 0.0),
             None,
             "past the float range"
         );
-        let moved = playsound_placement(pos, target, range, volume, 0.7);
+        let moved = playsound_placement(pos, target, volume, 0.7);
         let Some((point, heard)) = moved else {
             panic!("minVolume should place it");
         };

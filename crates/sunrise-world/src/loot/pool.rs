@@ -2,6 +2,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 use super::access::{
     HolderSetRef, LootError, LootFacts, LootItems, LootSession, LootSlotSource, SlotRange,
+    SlotSourceCall,
 };
 use super::bind::LootGeneration;
 use super::conditions::{target_facts, test_optional};
@@ -436,6 +437,30 @@ fn provide_slots<'i, I: LootItems + 'i, S: LootSession<'i, I>>(
             })?;
             session.with(|cx| slot_range_copies(cx.ops.facts, source, &ids, items))
         }
+        SlotSourceBody::Registered(source) => session.with(|cx| {
+            let copies = source
+                .rule
+                .provide(SlotSourceCall {
+                    facts: cx.ops.facts,
+                    rows: items.registries(),
+                    reads: cx.ops.reads,
+                })
+                .map_err(|error| {
+                    super::eval::registered_failure(
+                        error,
+                        "slot source",
+                        &source.kind,
+                        &source.location,
+                    )
+                })?;
+            copies
+                .into_iter()
+                .map(|copy| match copy {
+                    None => Ok(None),
+                    Some(copy) => items.from_slot_copy(&copy).map(Some),
+                })
+                .collect()
+        }),
     }
 }
 

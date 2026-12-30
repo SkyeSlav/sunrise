@@ -286,13 +286,14 @@ pub struct FakeHost {
     pub commands: FakeCommands,
     /// The message service.
     pub messages: FakeMessages,
-    /// The transaction journal over players, level, opened menus, payload sends, and attachments.
+    /// The transaction journal over players, level, opened menus, payload sends, and active and parked levels' attachments.
     pub journal: FakeJournal<(
         FakePlayers,
         FakeLevel,
         FakeMenus,
         Vec<FakePayload>,
         sunrise_mod_runtime::attachments::Attachments,
+        std::collections::HashMap<LevelRef, sunrise_mod_runtime::attachments::Attachments>,
     )>,
     /// The sounds played in the level, in order. Like the game's, they are sent as they are
     /// played: an aborted transaction does not take them back.
@@ -301,8 +302,13 @@ pub struct FakeHost {
     pub game_events: Vec<FakeGameEvent>,
     /// Queued payload sends in order (one per bundle entry), rolled back on transaction abort.
     pub payloads: Vec<FakePayload>,
-    /// The holders' attachments: a lone map answers for any holder.
+    /// The holders' attachments: a lone map answers for any holder, and is the map of the level
+    /// in place (`Holder::Level`) for `LevelRef`'s attachment methods.
     pub attachments: sunrise_mod_runtime::attachments::Attachments,
+    /// The levels not in place, each with its own map: `LevelRef`'s attachment methods answer
+    /// from these, so a test can tell one level's data from another's.
+    pub level_attachments:
+        std::collections::HashMap<LevelRef, sunrise_mod_runtime::attachments::Attachments>,
     /// What the backend reports as the count of aborts that restored anything; a test moves it to model one.
     pub transaction_abort_epoch: u64,
     /// Whether this fake is the client's host (`Host::is_client_side`); a server's by default.
@@ -516,14 +522,16 @@ impl FakeHost {
                     host.menus.clone(),
                     host.payloads.clone(),
                     host.attachments.clone(),
+                    host.level_attachments.clone(),
                 )
             },
-            |host, (players, level, menus, payloads, attachments)| {
+            |host, (players, level, menus, payloads, attachments, level_attachments)| {
                 host.players = players;
                 host.level.restore_snapshot(level);
                 host.menus = menus;
                 host.payloads = payloads;
                 host.attachments = attachments;
+                host.level_attachments = level_attachments;
             },
             |host, tx| run(host, tx, slot),
         )?;
@@ -774,6 +782,29 @@ impl ServerHost for FakeHost {
 impl crate::host::mod_state::ModStateHost for FakeHost {
     fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
         &mut self.attachments
+    }
+    fn attachments_read(&self) -> &dyn mod_api::AttachmentStoreRead {
+        &self.attachments
+    }
+}
+impl crate::prelude::ModStateBackendMut for FakeHost {
+    fn level_attachments(
+        &mut self,
+        level: LevelRef,
+        visit: &mut dyn FnMut(&mut dyn mod_api::AttachmentStore),
+    ) -> Result<(), mod_api::AttachmentError> {
+        // FakeLevel models one world open and no runtime level generations.
+        let active = self.level.level();
+        if level.epoch() != active.epoch() || level.generation() != 0 {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
+        let map = if level == active {
+            &mut self.attachments
+        } else {
+            self.level_attachments.entry(level).or_default()
+        };
+        visit(map);
+        Ok(())
     }
 }
 impl crate::prelude::ModStateServerHost for FakeHost {
@@ -1064,11 +1095,13 @@ impl crate::prelude::FluidsEnergyBackend for FakeHost {
         let standing = self.level.standing(at.level, at.pos)?;
         standing.tanks.get(tank)?.held.clone()
     }
-    fn fluid_tank_capacity(&self, at: BlockSide, tank: usize, _: Option<&FluidStack>) -> u32 {
+    fn fluid_tank_capacity(&self, at: BlockSide, tank: usize, _: Option<&FluidStack>) -> i64 {
         let standing = self.level.standing(at.level, at.pos);
-        standing
-            .and_then(|standing| standing.tanks.get(tank))
-            .map_or(0, |tank| tank.capacity)
+        i64::from(
+            standing
+                .and_then(|standing| standing.tanks.get(tank))
+                .map_or(0, |tank| tank.capacity),
+        )
     }
     fn energy_amount(&self, at: BlockSide) -> Option<u32> {
         let energy = self.level.standing(at.level, at.pos)?.energy.as_ref()?;
@@ -1095,6 +1128,18 @@ impl crate::prelude::EntityIdentityBackend for FakeHost {
             return Some(player.level);
         }
         Some(self.level.entity_at(entity.id().get())?.level)
+    }
+    fn entity_known_uuid(&self, entity: EntityRef) -> Option<u128> {
+        if entity.epoch() != WorldEpoch::new(FAKE_EPOCH)
+            || entity.incarnation() != Incarnation::ENTITY
+        {
+            return None;
+        }
+        let uuid = match self.players.by_entity(entity.id().get()) {
+            Some((uuid, _)) => uuid,
+            None => self.level.entity_at(entity.id().get())?.uuid,
+        };
+        (uuid != 0).then_some(uuid)
     }
 }
 impl crate::prelude::KeysBackend for FakeHost {
@@ -1616,6 +1661,7 @@ crate::impl_backend_mut_areas!(
         level_effects,
         level_ticking,
         menus,
+        mod_state,
         payloads,
         player_menus,
         player_messages

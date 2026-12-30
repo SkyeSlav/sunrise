@@ -1115,7 +1115,11 @@ pub trait ScreenWidgets {
     ///
     /// Does not itself submit, press a button, close the screen, or move focus.
     /// There is deliberately no value read-back: a password stays write-only through this API.
-    fn set_text_value(&mut self, id: ScreenWidgetId, value: &str) -> bool;
+    ///
+    /// The default, for a host that keeps no text fields, sets nothing and returns `false`.
+    fn set_text_value(&mut self, _id: ScreenWidgetId, _value: &str) -> bool {
+        false
+    }
 
     /// Enable or disable `id` (`AbstractWidget.active`).
     fn set_active(&mut self, id: ScreenWidgetId, active: bool) -> bool;

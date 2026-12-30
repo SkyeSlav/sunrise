@@ -1237,14 +1237,19 @@ pub trait MinecartRailGameExt<'g>: crate::game::SideGame<'g> {
             .any(|f| f == "minecraft:minecart_improvements")
     }
 
-    /// Where `MinecartItem.useOn` puts a cart on the rail at `pos`; none without a rail.
+    /// Where `MinecartItem.useOn` puts a cart on the block at `pos`; none (FAIL) outside `#minecraft:rails`. A tagged block that is no `BaseRailBlock` counts as flat `NORTH_SOUTH`.
     fn minecart_item_position(
         &self,
         lp: &crate::game::Turn<Self::TurnSide>,
         pos: [i32; 3],
     ) -> Option<Vec3> {
-        let rail = self.rail(lp, None, pos[0], pos[1], pos[2])?;
-        let offset = if rail.shape.is_slope() { 0.5 } else { 0.0 };
+        if !self.tagged_rail(lp.common.lv.world.block(pos[0], pos[1], pos[2])) {
+            return None;
+        }
+        let slope = self
+            .rail(lp, None, pos[0], pos[1], pos[2])
+            .is_some_and(|rail| rail.shape.is_slope());
+        let offset = if slope { 0.5 } else { 0.0 };
         Some(Vec3::new(
             f64::from(pos[0]) + 0.5,
             f64::from(pos[1]) + 0.0625 + offset,

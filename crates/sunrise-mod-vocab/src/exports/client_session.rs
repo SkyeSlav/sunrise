@@ -6,6 +6,7 @@ pub use client::client_session::{
 pub use client::client_session::{
     ClientDialogBody, ClientDialogInput, ClientDialogInputKind, ClientDialogView,
 };
+pub use client::client_session::{ClientDisconnect, ClientDisconnectKind};
 pub use client::client_session::{
     ClientPlayerSkin, ClientPlayerSkins, ClientWaypointEntry, ClientWaypointId,
     ClientWaypointTarget, ClientWaypoints,

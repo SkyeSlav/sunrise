@@ -599,7 +599,7 @@ sunrise-client cut_layout::game::server_side::first_tick_registration_tests::an_
 sunrise-client cut_layout::game::server_side::first_tick_registration_tests::early_registration_keeps_saved_ticks_and_ticks_nothing lib daily resources
 sunrise-client cut_layout::game::server_side::first_tick_registration_tests::saved_block_and_fluid_ticks_unpack_when_the_chunk_starts_ticking lib daily resources
 sunrise-client cut_layout::game::server_side::first_tick_registration_tests::water_placed_before_the_first_world_tick_keeps_its_flow_tick lib daily resources
-sunrise-client cut_layout::game::server_side::fishing::fishing_air_tests::cave_air_above_a_water_source_is_open_water_and_catches_treasure lib daily resources
+sunrise-client cut_layout::game::server_side::fishing::fishing_air_tests::cave_air_above_a_water_source_is_open_water lib daily resources
 sunrise-client cut_layout::game::server_side::fishing::fishing_catch_tests::fishing_catch_cancel_keeps_damage lib daily resources
 sunrise-client cut_layout::game::server_side::fishing::fishing_catch_tests::fishing_catch_empty_keeps_damage lib daily resources
 sunrise-client cut_layout::game::server_side::fishing::fishing_catch_tests::fishing_catch_invalid_drops_keep_the_earlier_listeners_outputs lib daily child-process
@@ -1583,6 +1583,10 @@ sunrise-client cut_layout::game::server_side::native_living_absorption_server::t
 sunrise-client cut_layout::game::server_side::native_living_absorption_server::tests::a_players_absorption_is_cut_to_zero_and_max_absorption_and_synced lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_absorption_server::tests::an_aborted_transaction_restores_the_absorption_of_a_player_and_a_mob lib daily resources
 sunrise-client cut_layout::game::native_living_blocking::tests::a_raised_shield_blocks_after_its_delay_for_a_player_and_a_mob lib daily resources
+sunrise-client cut_layout::game::native_living_blocking::tests::hurt_blocking_item_charges_the_predicted_wear_once lib daily resources
+sunrise-client cut_layout::game::native_living_blocking::tests::resolve_and_wear_match_yaw_for_rotated_local_player_and_lan_guest lib daily resources
+sunrise-client cut_layout::game::native_living_blocking::tests::resolve_blocked_damage_is_the_hit_s_own_resolution lib daily resources
+sunrise-client cut_layout::game::native_living_blocking::tests::resolve_blocked_damage_validates_direct_arrow_and_mob_wear_is_player_only lib daily resources
 sunrise-client cut_layout::game::client_side::native_living_effects_client::tests::a_client_reads_the_local_players_effect_blend_factors lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_effects::tests::a_mob_takes_effects_by_the_games_own_paths lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_effects::tests::active_effect_ids_are_load_owned_slots lib daily resources
@@ -1618,6 +1622,8 @@ sunrise-client cut_layout::game::server_side::native_living_refs::tests::a_wolf_
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::armor_hit_matches_old_draws_and_break_order lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::armor_stand_drop_does_not_swing lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::armor_stand_first_tick_equipment_change_fires_after_base_tick lib daily resources
+sunrise-client cut_layout::game::server_side::native_living_refs::tests::broadcast_item_break_announces_a_caller_broken_stack_once lib daily resources
+sunrise-client cut_layout::game::server_side::native_living_refs::tests::broadcast_item_break_tears_down_soul_speed_before_stat_award lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::durability_handle_and_held_path_share_rng_and_damage lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::heal_uses_the_vanilla_signed_sum lib daily resources
 sunrise-client cut_layout::game::server_side::native_living_refs::tests::immutable_host_attribute_read_refreshes_live_cache lib daily resources
@@ -2229,6 +2235,7 @@ sunrise-client cut_layout::game::setblock_order_tests::a_torch_that_stays_connec
 sunrise-client cut_layout::game::setblock_order_tests::editing_a_command_block_marks_its_chunk lib daily resources
 sunrise-client cut_layout::game::client_side::shelf::shelf_compass_tests::a_compass_on_a_shelf_points_from_that_shelf lib daily resources
 sunrise-client cut_layout::game::server_side::shield::blocked_hit_use_tests::a_blocked_hit_counts_the_shield_as_used lib daily resources
+sunrise-client cut_layout::game::server_side::shield::blocked_hit_use_tests::a_shield_broken_by_a_block_counts_as_broken_once lib daily resources
 sunrise-client cut_layout::game::server_side::shield::durability_tests::a_damage_item_part_changes_the_wear_of_a_blocking_shield lib daily resources
 sunrise-client cut_layout::game::server_side::shield::durability_tests::shield_break_clears_the_active_use lib daily resources
 sunrise-client cut_layout::game::server_side::shield::ram_tests::a_shield_halves_the_push_of_a_ram lib daily resources

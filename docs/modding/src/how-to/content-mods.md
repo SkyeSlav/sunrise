@@ -764,7 +764,8 @@ published shape, is read without a call. It reverses the rule above for those bl
 
 `event.query` is a `CollisionQuery`, vanilla's `EntityCollisionContext` as it was when the query
 was made: `entity()` (the entity's id, `None` for the empty, position and cache contexts),
-`kind()`, `is_descending()`, `is_placement()`, `always_collide_with_fluid()`,
+`kind()` (an item, a projectile, a player, another living entity or anything else),
+`is_descending()`, `is_placement()`, `always_collide_with_fluid()`,
 `is_above(shape, pos, default)`, `is_holding_item(item)` and `can_stand_on_fluid(above, fluid)`;
 and `dimension()`, the dimension id of the level the query is in (the `level` vanilla's
 `getCollisionShape` gets), `None` only for a query a mod built by hand.
@@ -780,9 +781,9 @@ and `dimension()`, the dimension id of the level the query is in (the `level` va
 - **Every query.** A part is asked for every query that meets an opted-in state, as vanilla asks
   `getCollisionShape` for every block of every sweep. A step-up retry or a second sweep asks
   again, and a change to the mod's own state inside a tick is seen by the next query.
-- **Not the selection shape.** The outline a player targets is the declared shape or the one the
-  block entity publishes; this part is never asked for it, so a block can be solid and
-  unselectable, or passable and selectable.
+- **Separate collision and selection shapes.** `collision_shape` is never asked for the selection
+  outline, the interaction shape or the camera clip; `outline_shape` (below) answers selection
+  outlines independently, so a block can be solid and unselectable, or passable and selectable.
 - **No re-entry.** The query holds the entity's state from before the move, and a collision query
   made inside the callback gets the empty-context answer, never a nested call.
 - **No `Host`.** A move holds the level's collision data and cannot lend a `Host`, as for
@@ -803,6 +804,33 @@ and `dimension()`, the dimension id of the level the query is in (the `level` va
   returns an error to its caller without changing the answer.
 - **Cost.** Nothing for a block without such a part. An opted-in block costs one call per
   query that meets it.
+
+A block part can likewise answer a per-query selection outline shape, as vanilla's
+`BlockBehaviour.getShape(state, level, pos, context)` does: `BlockPart::outline_shape(level,
+event)` takes a scoped read-only `LevelSide` host for the queried level (`LevelSide::Server` or
+`LevelSide::Client`), the same `CollisionQuery` (carrying `entity()`, `kind()`,
+`is_holding_item(item)`, `is_descending()`, `is_above(...)`, `can_stand_on_fluid(...)`, and
+`dimension()`), and `shape: &mut Option<VoxelShape>`.
+
+- **Ordering and fallback.** `*event.shape = Some(shape)` replaces the block's selection outline
+  for this query; `None` keeps the block-entity-published, class-keyed (`outline_context_shapes`)
+  or declared outline.
+- **Scoped read host.** `level` reads live block states, fluids, light, tags, and resident block
+  entities on the side making the query without loading chunks. Keep the answer pure and consistent
+  between client and server.
+- **Who asks.** Selection ray traces on both client and server (`clip_ray`, client view raycast),
+  the drawn block highlight outline, `LevelRef::clip` with `ClipBlock::Outline`, and
+  `LevelRef::visit_block_shape` with `BlockShapeKind::Outline` (empty context). Cancelling the
+  highlight draw stays on `block_highlight`; `outline_shape` answers what is targeted and outlined,
+  not the draw pass.
+- **Unchanged channels.** Interaction shapes (`interaction_shapes`) and camera-clip / visual shapes
+  (`ClipBlock::Visual`, `BlockShapeKind::Visual`) keep their existing rules and never ask
+  `outline_shape`. Entity collision sweeps never ask `outline_shape` (those ask `collision_shape`).
+- **No re-entry and faults.** An outline query made inside the callback gets the empty-context
+  answer, never a nested call. A Part that panics loses only that invocation's answer without being
+  disabled; earlier answers stand and later Parts still run.
+- **Cost.** Nothing for a block without a subscribing part. An opted-in block costs one call per
+  selection or outline query, never per entity movement sweep.
 
 #### Items
 
@@ -1369,6 +1397,47 @@ check it already passes at join: a client without the mod cannot join. A save ke
 the mod is there; once it is gone, the load clamps the base into the bounds and logs it, once per attribute in each
 world load.
 
+#### Custom sound events
+
+A code mod can declare a sound event of its own with
+`Registrar::declare_sound_event(id, category, range)` during `Hooks::register`, before worlds open.
+A bare `path` uses the mod's namespace (`chime` of `demo` is `demo:chime`), while an explicit valid
+`namespace:path` keeps its namespace. `category` is a `SoundSource` mixer group. `range` is
+`SoundEventRange::Variable` (vanilla `createVariableRangeEvent`, range `16 * max(volume, 1)`) or
+`SoundEventRange::Fixed(distance)` (vanilla `createFixedRangeEvent`). The call returns a
+`SoundEventHandle` that is stable for the process lifetime; pass `handle.key()` wherever a
+`SoundEventKey` is already accepted, for example a `BlockSoundType` slot.
+
+```rust,ignore
+fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+    let chime = r
+        .declare_sound_event("chime", SoundSource::Blocks, SoundEventRange::Variable)
+        .unwrap();
+    // Keep `chime` in mod state; later hooks use chime.key().
+    let _ = chime.key();
+}
+```
+
+Only both-side packages may declare sound events. A malformed id, a `minecraft` namespace id, a
+duplicate (the first declaration stands; the refusal names both mods), or a fixed range that is
+not finite and greater than zero refuses with `DeclarationError`, naming the mod, the id, and the
+reason.
+
+The declared id is appended to the `minecraft:sound_event` protocol registry after every vanilla
+entry, in registration order. The server and a client running the same mods share that order, so
+sound packets carry the registered numeric id. The content identity check refuses a client that
+lacks the declaring mod, including a vanilla client joining a server whose mods declare sound
+events. There is no unregister.
+
+`SoundEventRange::Fixed` is the hearing range of sounds the server plays through that event,
+regardless of volume. `/playsound` ignores it and always uses the variable formula, and the client
+attenuates every event by its `sounds.json` `attenuation_distance`, as vanilla does.
+Provide the event in `assets/<namespace>/sounds.json` if the client should play it: declaration
+does not change `sounds.json` resolution, and a missing entry still plays nothing.
+
+The declared `SoundSource` is the event's mixer group on the handle. Play calls that already pass
+a source keep that caller-chosen source, as vanilla does.
+
 #### Custom static registries
 
 A library mod can declare a typed static registry in `Hooks::register` with `Registrar::declare_registry`
@@ -1682,8 +1751,8 @@ only what equips there and one at a time, armour with Curse of Binding stays on 
 plays the equip sound. A shift-click from the inventory tries the container first, then puts an equippable
 stack on, as `InventoryMenu` does: to its empty armour slot, else to an empty off hand; one from the armour or
 off hand goes to the inventory. The screen places them with `armor_x`/`armor_y` and `offhand_x`/`offhand_y`
-([screens](client/screens.md)). Only a block's menu shows them: `player.open_mod_menu` refuses such a type
-with `PlayerEquipmentWithoutBlock`.
+([screens](client/screens.md)). They show on a block's menu and on `player.open_mod_menu`'s blockless
+open alike; a blockless menu moves nothing until its slots are backed, as its other slots do.
 
 ```json
 { "slots": 4, "player_equipment": true }

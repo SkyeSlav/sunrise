@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use mod_api::{__private::entity_types as vt, EntityTypeKey};
 use sunrise_mod_package::content::{EntityType, MinecartPlacement};
 
-use crate::store::classes_generated::{KindSpec, kind_spec};
+use crate::store::classes_generated::{KINDS, KindSpec, kind_spec};
 
 /// A content minecart's registered entity type and what sets it apart from its template.
 #[derive(Debug, PartialEq)]
@@ -120,17 +120,91 @@ pub fn minecart_type_by_key(key: EntityTypeKey) -> Option<&'static MinecartType>
     minecart_types().iter().find(|t| t.key.get() == Some(&key))
 }
 
-/// The generated spec of the minecart `kind` copies, when a mod minecart is what it is.
-#[cold]
-#[inline(never)]
-pub fn template_spec(kind: EntityTypeKey) -> Option<&'static KindSpec> {
-    kind_spec(vt::vanilla_key(minecart_type_by_key(kind)?.template)?)
+/// Each mod type's template spec, by its key past the vanilla ones.
+static TEMPLATE_SPECS: OnceLock<Vec<Option<&'static KindSpec>>> = OnceLock::new();
+
+/// Looks up every mod type's template once, when the entity registry is resolved and the mods' types are registered.
+/// Refuses a type whose template cannot be bound: it would behave as one declared without a template.
+pub fn bind_template_specs(key: impl Fn(&str) -> Option<EntityTypeKey>) -> Result<(), Vec<String>> {
+    let mut specs = Vec::new();
+    let mut errors = Vec::new();
+    for &(id, template) in crate::lan::track::templates() {
+        let mut refuse =
+            |why| errors.push(format!("entity type {id} (template {template}): {why}"));
+        let Some(key) = key(id) else {
+            refuse("it has no entity registry slot");
+            continue;
+        };
+        let Some(index) = (u32::from(&key) as usize).checked_sub(KINDS.len()) else {
+            refuse("its entity registry slot is a vanilla type's");
+            continue;
+        };
+        let Some(spec) = find_template_spec(key) else {
+            refuse("the template has no vanilla entity layout");
+            continue;
+        };
+        if specs.len() <= index {
+            specs.resize(index + 1, None);
+        }
+        specs[index] = Some(spec);
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let _ = TEMPLATE_SPECS.set(specs);
+    Ok(())
 }
 
-/// The generated spec `kind` behaves as: its own, or its template's for a mod minecart.
-/// Its `id` is the template's then. Other mod kinds have none and are known by the body
-/// they hold.
+/// The generated spec of the vanilla type a mod's `kind` copies.
+fn template_spec(kind: EntityTypeKey) -> Option<&'static KindSpec> {
+    match TEMPLATE_SPECS.get() {
+        Some(specs) => {
+            let index = (u32::from(&kind) as usize).checked_sub(KINDS.len())?;
+            *specs.get(index)?
+        }
+        None => find_template_spec(kind),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn find_template_spec(kind: EntityTypeKey) -> Option<&'static KindSpec> {
+    let template = if let Some(cart) = minecart_type_by_key(kind) {
+        vt::vanilla_key(cart.template)?
+    } else if crate::projectiles::arrow_type_by_key(kind).is_some() {
+        vt::ARROW
+    } else {
+        crate::lan::track::template_kind(mod_api::__private::entity_type_name(kind)?)?
+    };
+    kind_spec(template)
+}
+
+/// The generated spec `kind` behaves as: its own, or its template's for a mod's type, whose
+/// Java class extends the template's. Its `id` is the template's then. A mod type without a
+/// template has none and is known by the body it holds.
 #[inline]
 pub fn behavior_spec(kind: EntityTypeKey) -> Option<&'static KindSpec> {
     kind_spec(kind).or_else(|| template_spec(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_template_that_cannot_bind_names_its_entity_and_template() {
+        crate::projectiles::register_test_types();
+        let errors = bind_template_specs(|_| None).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("ruby:hound") && error.contains("minecraft:wolf")),
+            "{errors:?}"
+        );
+        let errors = bind_template_specs(|_| Some(vt::MARKER)).unwrap_err();
+        assert!(
+            errors.iter().all(|error| error.contains("vanilla type's")),
+            "{errors:?}"
+        );
+    }
 }
