@@ -90,17 +90,81 @@ fn a_creative_stack_keeps_only_what_its_item_does_not_say() {
             Some(&sunrise_core::nbt::Tag::Int(7))
         );
 
-        let fresh = set(
+        // Moving the redacted copy to an empty slot restores the secret.
+        let moved = set(
             37,
             "minecraft:ender_pearl",
             "{\"minecraft:max_stack_size\":16}",
             None,
         );
+        assert_eq!(
+            moved.data().and_then(|data| data.other("example:secret")),
+            Some(&sunrise_core::nbt::Tag::Int(7))
+        );
+
+        // An unrelated stack of the same item, with different redacted
+        // components, does not inherit the secret.
+        let unrelated = set(
+            38,
+            "minecraft:ender_pearl",
+            "{\"minecraft:max_stack_size\":17}",
+            None,
+        );
         assert!(
-            fresh
+            unrelated
                 .data()
                 .and_then(|data| data.other("example:secret"))
                 .is_none()
+        );
+
+        // Swapping two same-item stacks keeps each secret with its stack:
+        // slot 36 holds max_stack_size 17 with secret 7, slot 37 holds
+        // max_stack_size 18 with secret 9, and the client writes each
+        // slot with the other's redacted copy in slot order.
+        let stack_with = |patch: &str| {
+            let (patch, _) = sunrise_core::nbt::parse_snbt(patch).unwrap();
+            let (damage, extra) = sunrise_items::item_data::decode_components(Some(&patch));
+            ItemStack {
+                damage,
+                extra,
+                ..ItemStack::new("minecraft:ender_pearl", 3)
+            }
+        };
+        let first = stack_with("{\"minecraft:max_stack_size\":17,\"example:secret\":7}");
+        let second = stack_with("{\"minecraft:max_stack_size\":18,\"example:secret\":9}");
+        let seeded = set(
+            37,
+            "minecraft:ender_pearl",
+            "{\"minecraft:max_stack_size\":18}",
+            Some(second),
+        );
+        assert_eq!(
+            seeded.data().and_then(|data| data.other("example:secret")),
+            Some(&sunrise_core::nbt::Tag::Int(9))
+        );
+        let swapped_first = set(
+            36,
+            "minecraft:ender_pearl",
+            "{\"minecraft:max_stack_size\":18}",
+            Some(first),
+        );
+        assert_eq!(
+            swapped_first
+                .data()
+                .and_then(|data| data.other("example:secret")),
+            Some(&sunrise_core::nbt::Tag::Int(9))
+        );
+        let swapped_second = set(
+            37,
+            "minecraft:ender_pearl",
+            "{\"minecraft:max_stack_size\":17}",
+            None,
+        );
+        assert_eq!(
+            swapped_second
+                .data()
+                .and_then(|data| data.other("example:secret")),
+            Some(&sunrise_core::nbt::Tag::Int(7))
         );
 
         let replaced = set(

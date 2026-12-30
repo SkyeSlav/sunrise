@@ -77,8 +77,7 @@ impl ServerGame<'_> {
             return;
         }
         if self.server.players.actor_conn().is_some() {
-            let mut content = sunrise_sim::lan::data::component_nbt(&text.component());
-            sunrise_protocol::item::custom::redact_server_only_text(&mut content);
+            let content = sunrise_sim::lan::data::component_nbt(&text.component());
             lp.pl
                 .out
                 .packets

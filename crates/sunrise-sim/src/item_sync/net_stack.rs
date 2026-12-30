@@ -842,31 +842,11 @@ pub(crate) fn network_stack_projecting(
                     sunrise_protocol::item::WrittenBook {
                         title: w.title.clone(),
                         title_filtered: w.title_filtered.clone(),
-                        pages_filtered: w
-                            .pages_filtered
-                            .iter()
-                            .map(|page| {
-                                page.clone().map(|mut page| {
-                                    sunrise_protocol::item::custom::redact_server_only_text(
-                                        &mut page,
-                                    );
-                                    page
-                                })
-                            })
-                            .collect(),
+                        pages_filtered: w.pages_filtered.clone(),
                         author: w.author.clone(),
                         generation: i32::from(w.generation),
                         pages: if w.page_tags.len() == w.pages.len() {
-                            w.page_tags
-                                .iter()
-                                .map(|page| {
-                                    let mut page = page.clone();
-                                    sunrise_protocol::item::custom::redact_server_only_text(
-                                        &mut page,
-                                    );
-                                    page
-                                })
-                                .collect()
+                            w.page_tags.clone()
                         } else {
                             w.pages
                                 .iter()

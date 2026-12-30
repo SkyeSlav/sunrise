@@ -845,7 +845,7 @@ impl ChunkEncoder {
         state: u32,
         entity: &BlockEntity,
     ) -> Option<Tag> {
-        let mut tag = match entity {
+        match entity {
             BlockEntity::Mod(m) => {
                 let tag = match (self.mod_update_tag, self.mod_send_level) {
                     (Some(tag), Some(pass)) => tag(
@@ -870,11 +870,7 @@ impl ChunkEncoder {
                 }
             }
             _ => entity_tag(entity, self.trial_active.contains(&state), &self.items),
-        };
-        if let Some(tag) = &mut tag {
-            sunrise_protocol::item::custom::redact_server_only_text(tag);
         }
-        tag
     }
     /// The tag of a block change at `pos`: [`Self::update_tag`] with a mod's
     /// queued one-shot fields taken and put over it. It takes them, so build it
@@ -906,8 +902,7 @@ impl ChunkEncoder {
             _ => Compound::new(),
         };
         merged.extend(fields);
-        let mut merged = Tag::Compound(merged);
-        sunrise_protocol::item::custom::redact_server_only_text(&mut merged);
+        let merged = Tag::Compound(merged);
         match TrustedCompound::validate(&merged) {
             Ok(()) => Some(merged),
             Err(e) => {
@@ -1530,11 +1525,7 @@ pub fn entity_tag(
             if let Some(d) = &t.next_spawn_data {
                 entries.push(("spawn_data", d.encode()));
             }
-            let mut tag = (!entries.is_empty()).then(|| Tag::compound(entries));
-            if let Some(tag) = &mut tag {
-                sunrise_protocol::item::custom::redact_server_only_text(tag);
-            }
-            tag
+            (!entries.is_empty()).then(|| Tag::compound(entries))
         }
         // SkullBlockEntity: the profile is the whole reason a head differs.
         BlockEntity::Skull(s) => {

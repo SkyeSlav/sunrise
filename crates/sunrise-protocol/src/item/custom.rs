@@ -263,14 +263,18 @@ fn redact_components_field(entries: &mut sunrise_core::nbt::Compound) {
     if !has_server_only() {
         return;
     }
-    let empty = match entries.get_str_mut("components") {
+    let (was_non_empty, now_empty) = match entries.get_str_mut("components") {
         Some(components) => {
+            let was_non_empty = !matches!(components, Tag::Compound(inner) if inner.is_empty());
             redact_server_only_patch(components);
-            matches!(components, Tag::Compound(inner) if inner.is_empty())
+            (
+                was_non_empty,
+                matches!(components, Tag::Compound(inner) if inner.is_empty()),
+            )
         }
-        None => false,
+        None => (false, false),
     };
-    if empty {
+    if was_non_empty && now_empty {
         entries.remove_str("components");
     }
 }
@@ -312,6 +316,15 @@ pub fn redact_server_only_text(tag: &mut Tag) {
         }
         _ => {}
     }
+}
+
+/// A clone with server-only entries redacted, when any server-only type is registered.
+pub(crate) fn redacted_text(tag: &Tag) -> Option<Tag> {
+    has_server_only().then(|| {
+        let mut tag = tag.clone();
+        redact_server_only_text(&mut tag);
+        tag
+    })
 }
 
 fn redact_server_only_hover(hover: &mut Tag) {
