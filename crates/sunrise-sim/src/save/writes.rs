@@ -2739,64 +2739,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_chunk_writes_benchmark_bound_writer() {
-        fn run(sync: bool) -> (std::time::Duration, std::time::Duration, std::time::Duration) {
-            let dir = tempfile::tempdir().unwrap();
-            let ownership = WorldOwnership::open(dir.path()).unwrap().shared();
-            let bound = bound_save(dir.path(), &ownership, sync);
-            let mut state = 0x1234_5678u32;
-            let blob: Vec<u8> = (0..8192)
-                .map(|_| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    (state >> 24) as u8
-                })
-                .collect();
-            let records = |marker: i32| -> Vec<((i32, i32), Option<NamedTag>)> {
-                (0..128i32)
-                    .flat_map(|x| {
-                        let blob = blob.clone();
-                        (0..2i32).map(move |z| {
-                            (
-                                (x, z),
-                                Some(NamedTag {
-                                    name: "".into(),
-                                    tag: Tag::compound([
-                                        ("marker", Tag::Int(marker)),
-                                        ("blob", Tag::ByteArray(blob.clone())),
-                                    ]),
-                                }),
-                            )
-                        })
-                    })
-                    .collect()
-            };
-            let started = std::time::Instant::now();
-            bound.write_records("region", records(1), false).unwrap();
-            bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
-            let first = started.elapsed();
-            let started = std::time::Instant::now();
-            bound.write_records("region", records(2), false).unwrap();
-            bound.wait_for_writes(&bound.admit().unwrap()).unwrap();
-            let resave = started.elapsed();
-            let started = std::time::Instant::now();
-            bound.flush().unwrap();
-            (first, resave, started.elapsed())
-        }
-        let mut report = String::new();
-        for sync in [true, false] {
-            for repeat in 0..3 {
-                let (first, resave, flush) = run(sync);
-                report.push_str(&format!(
-                    " sync-{}#{} first={first:?} resave={resave:?} flush={flush:?};",
-                    if sync { "on" } else { "off" },
-                    repeat
-                ));
-            }
-        }
-        panic!("BENCH bound writer 256 records/4 regions 8KiB blob:{report}");
-    }
-
-    #[test]
     fn sync_chunk_writes_off_settlement_forces_region_once() {
         let dir = tempfile::tempdir().unwrap();
         let gate = IoGate::count(GatePoint::RecordForce);
