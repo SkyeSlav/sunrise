@@ -1602,9 +1602,9 @@ impl DeferredSettlement {
                         match &entry.wanted {
                             Some(wanted) => match canonical.matches(wanted) {
                                 Ok(true) => Ok(()),
-                                Ok(false) => Err(io::Error::other(
-                                    "the prepared generation did not verify",
-                                )),
+                                Ok(false) => {
+                                    Err(io::Error::other("the prepared generation did not verify"))
+                                }
                                 Err(error) => Err(error),
                             },
                             None => Err(io::Error::other(
