@@ -71,6 +71,8 @@ pub enum EntityRenderPayload {
     Painting(PaintingRenderState),
     /// An item frame or glow item frame's frame.
     ItemFrame(ItemFrameRenderState),
+    /// A minecart's frame.
+    Minecart(MinecartRenderState),
     /// A general entity's immutable synced fields, including changes and removals received
     /// since pairing. The snapshot stays fixed for this frame.
     General(crate::EntityRenderAttachments),
@@ -125,6 +127,14 @@ impl EntityRenderState {
     pub fn item_frame(&self) -> Option<&ItemFrameRenderState> {
         match &self.payload {
             EntityRenderPayload::ItemFrame(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    /// A minecart's own frame ([`MinecartRenderState`]); none for any other entity.
+    pub fn minecart(&self) -> Option<&MinecartRenderState> {
+        match &self.payload {
+            EntityRenderPayload::Minecart(state) => Some(state),
             _ => None,
         }
     }
@@ -369,6 +379,29 @@ pub struct ItemFrameRenderState {
     pub has_item: bool,
     /// Whether that item is a filled map (vanilla draws the map on the face).
     pub has_map: bool,
+}
+
+/// What a minecart frame adds to [`EntityRenderState`]: hurt rock, display block, fuse, and rail pose.
+// no wire: lives in the native entity render state.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinecartRenderState {
+    /// `hurtTime - partial`: the hurt rock runs while this is positive.
+    pub hurt: f32,
+    /// `damage - partial`, clamped at 0: the hurt rock's strength.
+    pub damage: f32,
+    /// `hurtDir`: the hurt rock's direction sign.
+    pub hurt_dir: i32,
+    /// The display block state (custom display state wins, else the kind's default); none when the cart shows no block or the state cannot be converted.
+    pub display_block: Option<crate::BlockState>,
+    /// `getDisplayBlockOffset`: the display block's lift in sixteenths, before the -8 shift.
+    pub display_offset: i32,
+    /// A primed TNT cart's remaining fuse, `fuse - partial + 1`; none when unprimed or the cart is not a TNT cart.
+    pub fuse: Option<f32>,
+    /// The effective rail-following yaw, in degrees, vanilla draws the cart with; falls back to the entity yaw off a rail.
+    pub rail_yaw: f32,
+    /// The effective rail-following lift in blocks, vanilla raises the cart by on a slope; 0 off a slope.
+    pub rail_lift: f32,
 }
 
 /// A mod's entity renderer: NeoForge's `EntityRenderer`, held by the game for every entity of the

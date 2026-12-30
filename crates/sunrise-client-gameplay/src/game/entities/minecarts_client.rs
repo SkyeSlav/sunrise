@@ -480,7 +480,7 @@ impl ClientGame<'_> {
     }
     /// `AbstractMinecartRenderer` (old render): on the rail between the
     /// front and back points, pitched on slopes, with the display block.
-    pub(in crate::game::client_side) fn cart_geometry(
+    pub(in crate::game) fn cart_geometry(
         &self,
         lp: &mut crate::game::ClientTurn,
         camera: glam::DVec3,
@@ -489,16 +489,13 @@ impl ClientGame<'_> {
         run: &[EntityKey],
     ) {
         let a = alpha as f32;
-        let Some(uv) = self
+        let uv = self
             .client
             .gui
             .atlas
             .sprites
             .get("entity/minecart/minecart")
-            .map(|r| [r.u0, r.v0, r.u1, r.v1])
-        else {
-            return;
-        };
+            .map(|r| [r.u0, r.v0, r.u1, r.v1]);
         let scale = self.view_scale();
         let replicas = &self.client.replicas;
         let store = self.client.replica_store.view();
@@ -515,9 +512,11 @@ impl ClientGame<'_> {
             if self.hides_as_camera(lp, id) {
                 continue;
             }
-            let Some(model) = self.client.cart_models.models.get(&c.kind) else {
+            let resolved = super::native_entity_renderers::minecart_renderer(c.kind);
+            let model = self.client.cart_models.models.get(&c.kind);
+            if resolved.is_none() && (uv.is_none() || model.is_none()) {
                 continue;
-            };
+            }
             let lerp = self.remote_minecart_lerp(id, a);
             let new_render = self.minecart_improvements() || lerp.is_some();
             let (x, y, z) = if let Some((p, _, _)) = lerp {
@@ -556,6 +555,7 @@ impl ClientGame<'_> {
                     }
                 }
             }
+            let displayed = shown.unwrap_or_else(|| self.display_state(c));
             let mut yaw = mth::rot_lerp_f32(a, pose.old_yaw, base.yaw);
             let mut pitch = 0.0f32;
             let mut offset = glam::DVec3::ZERO;
@@ -580,21 +580,43 @@ impl ClientGame<'_> {
                 }
             }
             let render_position = Vec3::new(x + offset.x, y + offset.y, z + offset.z);
-            self.run_stock_render_state_modifiers(lp, c.id(), id, || {
-                super::native_render_state_modifiers::basic_entity_render_state(
+            let mut entity = None;
+            if resolved.is_some()
+                || super::native_render_state_modifiers::has_render_state_modifiers(c.kind.id())
+            {
+                let minecart = mod_api::__private::built::MinecartRenderState {
+                    hurt: c.hurt_time as f32 - a,
+                    damage: (c.damage - a).max(0.0),
+                    hurt_dir: c.hurt_dir,
+                    // Custom display state wins, else the kind's default; lit furnace shows lit=true.
+                    display_block: displayed.and_then(|state| state.try_into_api().ok()),
+                    display_offset: display_offset(c) as i32,
+                    fuse: (c.kind == CartKind::Tnt && c.fuse > -1)
+                        .then_some(c.fuse as f32 - a + 1.0),
+                    rail_yaw: yaw,
+                    rail_lift: offset.y as f32,
+                };
+                let mut state = mod_api::EntityRenderStateBuilder::new(
                     id,
                     a,
-                    a,
-                    yaw,
-                    pitch,
                     [render_position.x, render_position.y, render_position.z],
-                    [WIDTH as f32, HEIGHT as f32],
-                    (HEIGHT as f32) * 0.85,
-                    camera,
+                    camera.to_array(),
                 )
-            });
-            let has_display = shown.as_ref().is_some_and(Option::is_some)
-                || (shown.is_none() && self.display_state(c).is_some());
+                .age(a)
+                .rotation(yaw, pitch)
+                .size([WIDTH as f32, HEIGHT as f32], (HEIGHT as f32) * 0.85)
+                .payload(mod_api::EntityRenderPayload::Minecart(minecart.into()))
+                .build();
+                self.apply_render_state_modifiers(
+                    lp,
+                    c.kind.id(),
+                    None,
+                    (id != 0).then_some(id),
+                    &mut state,
+                );
+                entity = Some(state);
+            }
+            let has_display = displayed.is_some();
             let culling = self.entity_cull_decision_in_bounds(
                 lp,
                 key,
@@ -608,6 +630,43 @@ impl ClientGame<'_> {
                 entity_start,
                 sunrise_gameplay_common::game::MOTION_OBJECT | u64::from(id),
             );
+            if let (Some(resolved), Some(entity)) = (resolved, entity.as_ref()) {
+                let at = glam::DVec3::new(render_position.x, render_position.y, render_position.z);
+                let base_at = base.position();
+                let light = lp.common.lv.world.light(
+                    base_at.x.floor() as i32,
+                    (base_at.y + 0.35).floor() as i32,
+                    base_at.z.floor() as i32,
+                );
+                let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+                let block = [
+                    at.x.floor() as i32,
+                    at.y.floor() as i32,
+                    at.z.floor() as i32,
+                ];
+                if self.mod_entity_renderer_geometry_prepared(
+                    lp,
+                    &resolved,
+                    entity,
+                    c.kind.id(),
+                    at - camera,
+                    Some(at),
+                    camera,
+                    None,
+                    block,
+                    packed,
+                    out,
+                ) {
+                    self.finish_entity_occlusion(lp, culling, key, out, entity_start);
+                    continue;
+                }
+            }
+            let Some(uv) = uv else {
+                continue;
+            };
+            let Some(model) = model else {
+                continue;
+            };
             // The per-entity jitter (offsetSeed) that keeps stacked carts from z-fighting.
             let seed = i64::from(id).wrapping_mul(493_286_711);
             let seed = seed
@@ -645,7 +704,7 @@ impl ClientGame<'_> {
                 at.z.floor() as i32,
             );
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
-            if let Some(state) = shown.unwrap_or_else(|| self.display_state(c)) {
+            if let Some(state) = displayed {
                 let display = matrix
                     * glam::Mat4::from_scale(glam::Vec3::splat(0.75))
                     * glam::Mat4::from_translation(glam::Vec3::new(

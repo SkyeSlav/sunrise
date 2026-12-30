@@ -548,6 +548,43 @@ impl From<ItemFrameRenderState> for super::ItemFrameRenderState {
         }
     }
 }
+// exhaustive: the game builds it with a literal; mods only read it
+// no wire: lives in the native entity render state.
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct MinecartRenderState {
+    pub hurt: f32,
+    pub damage: f32,
+    pub hurt_dir: i32,
+    pub display_block: Option<crate::BlockState>,
+    pub display_offset: i32,
+    pub fuse: Option<f32>,
+    pub rail_yaw: f32,
+    pub rail_lift: f32,
+}
+impl From<MinecartRenderState> for super::MinecartRenderState {
+    fn from(v: MinecartRenderState) -> Self {
+        let MinecartRenderState {
+            hurt,
+            damage,
+            hurt_dir,
+            display_block,
+            display_offset,
+            fuse,
+            rail_yaw,
+            rail_lift,
+        } = v;
+        Self {
+            hurt,
+            damage,
+            hurt_dir,
+            display_block,
+            display_offset,
+            fuse,
+            rail_yaw,
+            rail_lift,
+        }
+    }
+}
 
 // exhaustive: the game builds it with a literal; mods only read it
 // no wire: borrowed game-to-hook adapter; its call fields cross separately.
