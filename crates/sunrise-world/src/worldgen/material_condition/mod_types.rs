@@ -3,14 +3,16 @@
 //! A decoded condition or rule runs on worldgen worker threads, so values are
 //! immutable, allocation-light, and a pure function of the evaluation context.
 use super::{
-    Context, MaterialCondition, MaterialConditionRegistry, MaterialRule, MaterialSurfaceQueries,
+    Compiled, Context, MaterialCondition, MaterialConditionRegistry, MaterialRule,
+    MaterialSurfaceQueries, rule::CompiledRule,
 };
 use crate::registry::{BlockStateId, BlockStateJsonCodec};
 use crate::worldgen::DecodeError;
-use std::collections::BTreeMap;
+use crate::worldgen::anchor::VerticalAnchor;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use sunrise_core::position::BlockPos;
-use sunrise_core::random::RandomSource;
+use sunrise_core::random::{PositionalRandom, RandomSource};
 
 /// Boxed decode or evaluation failure from a mod material type.
 pub type ModMaterialError = Box<dyn std::error::Error + Send + Sync>;
@@ -40,25 +42,142 @@ pub trait ModMaterialEvalContext {
     /// The surface position being decided.
     fn position(&self) -> BlockPos;
     /// Preliminary surface density of the current column.
-    fn density(&mut self) -> Result<f32, ModMaterialError>;
+    fn preliminary_surface(&mut self) -> Result<f32, ModMaterialError>;
     /// Preliminary surface density of column `(x, z)`.
-    fn density_at(&mut self, x: i32, z: i32) -> Result<f32, ModMaterialError>;
+    fn preliminary_surface_at(&mut self, x: i32, z: i32) -> Result<f32, ModMaterialError>;
     /// Biome name at the current position.
     fn biome(&mut self) -> Result<Option<Arc<str>>, ModMaterialError>;
-    /// Sample noise `name` at the current position.
-    fn noise(&mut self, name: &str, is_3d: bool) -> Result<f64, ModMaterialError>;
     /// Vanilla `surface_depth` of the current column.
     fn surface_depth(&mut self) -> i32;
-    /// Evaluate a decoded nested condition at the current position.
-    fn test_condition(
+    /// Vanilla `stoneDepthAbove` at the current position.
+    fn stone_depth_above(&mut self) -> i32;
+    /// Vanilla `stoneDepthBelow` at the current position.
+    fn stone_depth_below(&mut self) -> i32;
+    /// Vanilla `waterHeight` at the current column, `i32::MIN` when absent.
+    fn water_height(&mut self) -> i32;
+    /// Vanilla `getSurfaceSecondary` of the current column.
+    fn surface_secondary(&mut self) -> f64;
+    /// Vanilla `getMinSurfaceLevel` of the current column.
+    fn min_surface_level(&mut self) -> Result<i32, ModMaterialError>;
+    /// The horizontal surface gradient along X.
+    fn surface_gradient_x(&mut self) -> i32;
+    /// The horizontal surface gradient along Z.
+    fn surface_gradient_z(&mut self) -> i32;
+    /// Vanilla `getSeaLevel`.
+    fn sea_level(&mut self) -> i32;
+    /// Vanilla `getBand`: the terracotta band state at the current position.
+    fn band(&mut self) -> Result<BlockStateId, ModMaterialError>;
+    /// Sample bound noise `handle` at the current position.
+    fn noise(&mut self, handle: usize) -> Result<f64, ModMaterialError>;
+    /// Read bound density `handle` at the current position.
+    fn density(&mut self, handle: usize) -> Result<f32, ModMaterialError>;
+    /// Create a positional random at the current position from bound factory
+    /// `factory`. An unknown handle falls back to a deterministic positional
+    /// random from the worker root.
+    fn random(&mut self, factory: usize) -> Box<dyn ModMaterialRandom>;
+    /// Test a compiled condition at the current position.
+    fn test_compiled(
+        &mut self,
+        condition: &mut CompiledModCondition,
+    ) -> Result<bool, ModMaterialError>;
+    /// Apply a compiled rule at the current position. `None` falls through.
+    fn apply_compiled(
+        &mut self,
+        rule: &mut CompiledModRule,
+    ) -> Result<Option<BlockStateId>, ModMaterialError>;
+}
+
+/// A positional random source bound to one position, created by
+/// [`ModMaterialEvalContext::random`].
+pub trait ModMaterialRandom: Send + std::fmt::Debug {
+    /// Draw the next `f32` in `[0, 1)`.
+    fn next_float(&mut self) -> f32;
+    /// Draw the next `f64` in `[0, 1)`.
+    fn next_double(&mut self) -> f64;
+    /// Draw the next boolean.
+    fn next_boolean(&mut self) -> bool;
+    /// Draw the next `i32` in `[0, bound)`; `bound` must be positive.
+    fn next_int(&mut self, bound: i32) -> Result<i32, ModMaterialError>;
+}
+struct EngineRandom<R: RandomSource>(R);
+impl<R: RandomSource> std::fmt::Debug for EngineRandom<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineRandom").finish_non_exhaustive()
+    }
+}
+impl<R: RandomSource + Send> ModMaterialRandom for EngineRandom<R> {
+    fn next_float(&mut self) -> f32 {
+        RandomSource::next_float(&mut self.0)
+    }
+    fn next_double(&mut self) -> f64 {
+        RandomSource::next_double(&mut self.0)
+    }
+    fn next_boolean(&mut self) -> bool {
+        RandomSource::next_boolean(&mut self.0)
+    }
+    fn next_int(&mut self, bound: i32) -> Result<i32, ModMaterialError> {
+        self.0.next_int_bound(bound).map_err(boxed)
+    }
+}
+
+/// A compiled condition bound to one worker, vanilla's or a mod's.
+pub struct CompiledModCondition {
+    payload: Box<dyn std::any::Any + Send>,
+}
+impl CompiledModCondition {
+    pub(crate) fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
+        Self { payload }
+    }
+    fn payload_mut(&mut self) -> &mut (dyn std::any::Any + Send) {
+        &mut *self.payload
+    }
+}
+impl std::fmt::Debug for CompiledModCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledModCondition")
+            .finish_non_exhaustive()
+    }
+}
+
+/// A compiled rule bound to one worker, vanilla's or a mod's.
+pub struct CompiledModRule {
+    payload: Box<dyn std::any::Any + Send>,
+}
+impl CompiledModRule {
+    pub(crate) fn new(payload: Box<dyn std::any::Any + Send>) -> Self {
+        Self { payload }
+    }
+    fn payload_mut(&mut self) -> &mut (dyn std::any::Any + Send) {
+        &mut *self.payload
+    }
+}
+impl std::fmt::Debug for CompiledModRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledModRule").finish_non_exhaustive()
+    }
+}
+
+/// Compile-time lookups a mod type uses once per worker.
+pub trait ModMaterialCompileContext {
+    /// Bind noise `name` for this worker.
+    fn noise(&mut self, name: &str, is_3d: bool) -> Result<usize, ModMaterialError>;
+    /// Bind the random factory named `name`.
+    fn random_factory(&mut self, name: &str) -> Result<usize, ModMaterialError>;
+    /// The densities bound for this chunk when compile runs.
+    fn densities_in_chunk(&mut self) -> Result<Vec<usize>, ModMaterialError>;
+    /// Compile a nested condition for this worker.
+    fn condition(
         &mut self,
         condition: &Arc<MaterialCondition>,
-    ) -> Result<bool, ModMaterialError>;
-    /// Evaluate a decoded nested rule at the current position. `None` falls through.
-    fn apply_rule(
-        &mut self,
-        rule: &Arc<MaterialRule>,
-    ) -> Result<Option<BlockStateId>, ModMaterialError>;
+    ) -> Result<CompiledModCondition, ModMaterialError>;
+    /// Compile a nested rule for this worker.
+    fn rule(&mut self, rule: &Arc<MaterialRule>) -> Result<CompiledModRule, ModMaterialError>;
+    /// The world's sea level.
+    fn sea_level(&self) -> i32;
+    /// Resolve a vertical anchor to a Y coordinate once at compile.
+    fn resolve_anchor_y(&self, anchor: crate::worldgen::anchor::VerticalAnchor) -> i32;
+    /// The possible biomes at the compile position, if the level knows them.
+    fn possible_biomes(&mut self) -> Result<Option<BTreeSet<String>>, ModMaterialError>;
 }
 
 /// Decode-time lookups a mod type uses while noise settings load.
@@ -85,10 +204,21 @@ pub trait ModMaterialConditionType: Send + Sync {
     ) -> Result<Arc<dyn ModMaterialCondition>, ModMaterialError>;
 }
 
-/// A decoded material condition of a mod's type.
+/// A decoded material condition of a mod's type. The engine compiles it once
+/// per worker through [`ModMaterialCompileContext`], which binds noises,
+/// random factories, densities, nested conditions and anchor heights there.
 pub trait ModMaterialCondition: std::any::Any + Send + Sync + std::fmt::Debug {
+    /// Compile this condition for one worker.
+    fn compile(
+        &self,
+        context: &mut dyn ModMaterialCompileContext,
+    ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError>;
+}
+
+/// A compiled material condition evaluator bound to one worker.
+pub trait ModMaterialConditionEvaluator: Send + std::fmt::Debug {
     /// Answer whether the condition holds at the context's position.
-    fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError>;
+    fn test(&mut self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError>;
 }
 
 /// A material rule type's engine side.
@@ -104,9 +234,18 @@ pub trait ModMaterialRuleType: Send + Sync {
 /// A decoded material rule of a mod's type. `None` falls through to the next
 /// rule in the sequence.
 pub trait ModMaterialRule: std::any::Any + Send + Sync + std::fmt::Debug {
+    /// Compile this rule for one worker.
+    fn compile(
+        &self,
+        context: &mut dyn ModMaterialCompileContext,
+    ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError>;
+}
+
+/// A compiled material rule evaluator bound to one worker.
+pub trait ModMaterialRuleEvaluator: Send + std::fmt::Debug {
     /// Answer a block state, or `None` to fall through.
     fn apply(
-        &self,
+        &mut self,
         context: &mut dyn ModMaterialEvalContext,
     ) -> Result<Option<BlockStateId>, ModMaterialError>;
 }
@@ -197,6 +336,7 @@ pub struct MaterialDecodeScope<'a> {
     registry: Option<&'a MaterialConditionRegistry>,
     rules: Option<&'a dyn NestedRuleDecode>,
     depth: usize,
+    from_condition: bool,
 }
 impl<'a> MaterialDecodeScope<'a> {
     /// Scope with optional block lookup, nested condition decode and nested rule decode.
@@ -211,6 +351,7 @@ impl<'a> MaterialDecodeScope<'a> {
             registry: None,
             rules,
             depth: 0,
+            from_condition: false,
         }
     }
     /// Bind the accepted condition registry used while rules load.
@@ -230,11 +371,17 @@ impl<'a> MaterialDecodeScope<'a> {
             registry,
             rules: None,
             depth: 0,
+            from_condition: false,
         }
     }
     /// The nested decode depth this scope's standalone rule decode starts at.
     pub(super) fn with_depth(mut self, depth: usize) -> Self {
         self.depth = depth;
+        self
+    }
+    /// A condition type's scope: nested rule decode refuses at load.
+    pub(super) fn from_condition(mut self) -> Self {
+        self.from_condition = true;
         self
     }
 }
@@ -254,11 +401,18 @@ impl ModMaterialDecode for MaterialDecodeScope<'_> {
                 .map_err(boxed);
         }
         match self.registry {
-            Some(registry) => registry.decode_at_depth(json, self.depth).map_err(boxed),
-            None => MaterialCondition::from_json_at_depth(json, self.depth).map_err(boxed),
+            Some(registry) => registry
+                .decode_at_depth_nested(json, self.depth)
+                .map_err(boxed),
+            None => MaterialCondition::from_json_at_depth_nested(json, self.depth).map_err(boxed),
         }
     }
     fn rule(&self, json: &str) -> Result<MaterialRule, ModMaterialError> {
+        if self.from_condition {
+            return Err(boxed(std::io::Error::other(
+                "a nested material rule cannot be decoded inside a material condition type",
+            )));
+        }
         if let Some(rules) = self.rules {
             return rules.decode_nested_rule(json, self.depth).map_err(boxed);
         }
@@ -329,6 +483,75 @@ pub fn decode_mod_rule(
         })
 }
 
+/// Compile-time view over a worker's context: binds noises, factories,
+/// densities and nested handles for one mod type's compile.
+pub(super) struct CompileView<'a, R: RandomSource, S> {
+    context: &'a mut Context<R, S>,
+    root: &'a R::Positional,
+    depth: usize,
+}
+impl<'a, R: RandomSource, S> CompileView<'a, R, S> {
+    pub(super) fn new(
+        context: &'a mut Context<R, S>,
+        root: &'a R::Positional,
+        depth: usize,
+    ) -> Self {
+        Self {
+            context,
+            root,
+            depth,
+        }
+    }
+}
+impl<R, S> ModMaterialCompileContext for CompileView<'_, R, S>
+where
+    R: RandomSource + Send + 'static,
+    R::Positional: 'static + Send,
+    S: MaterialSurfaceQueries,
+{
+    fn noise(&mut self, name: &str, is_3d: bool) -> Result<usize, ModMaterialError> {
+        self.context.bind_noise(name, is_3d).map_err(boxed)
+    }
+    fn random_factory(&mut self, name: &str) -> Result<usize, ModMaterialError> {
+        self.context
+            .bind_random_factory(name, self.root)
+            .map_err(boxed)
+    }
+    fn densities_in_chunk(&mut self) -> Result<Vec<usize>, ModMaterialError> {
+        Ok((0..self.context.surface.bound_densities()).collect())
+    }
+    fn condition(
+        &mut self,
+        condition: &Arc<MaterialCondition>,
+    ) -> Result<CompiledModCondition, ModMaterialError> {
+        let compiled =
+            Compiled::compile((**condition).clone(), self.root, self.context, self.depth)
+                .map_err(boxed)?;
+        Ok(CompiledModCondition::new(Box::new(compiled)))
+    }
+    fn rule(&mut self, rule: &Arc<MaterialRule>) -> Result<CompiledModRule, ModMaterialError> {
+        let mut nodes = 0usize;
+        let compiled = CompiledRule::compile(
+            (**rule).clone(),
+            self.root,
+            self.context,
+            self.depth,
+            &mut nodes,
+        )
+        .map_err(boxed)?;
+        Ok(CompiledModRule::new(Box::new(compiled)))
+    }
+    fn sea_level(&self) -> i32 {
+        self.context.generation.sea_level
+    }
+    fn resolve_anchor_y(&self, anchor: VerticalAnchor) -> i32 {
+        anchor.resolve(self.context.generation)
+    }
+    fn possible_biomes(&mut self) -> Result<Option<BTreeSet<String>>, ModMaterialError> {
+        Ok(self.context.possible_biomes.clone())
+    }
+}
+
 pub(super) struct EvalView<'a, R: RandomSource, S> {
     context: &'a mut Context<R, S>,
     root: &'a R::Positional,
@@ -338,14 +561,24 @@ impl<'a, R: RandomSource, S> EvalView<'a, R, S> {
         Self { context, root }
     }
 }
-impl<R: RandomSource, S: MaterialSurfaceQueries> ModMaterialEvalContext for EvalView<'_, R, S> {
+
+impl<R, S> ModMaterialEvalContext for EvalView<'_, R, S>
+where
+    R: RandomSource + Send + 'static,
+    R::Positional: 'static + Send,
+    S: MaterialSurfaceQueries,
+{
     fn position(&self) -> BlockPos {
         self.context.position
     }
-    fn density(&mut self) -> Result<f32, ModMaterialError> {
-        self.density_at(self.context.position.x, self.context.position.z)
+    fn preliminary_surface(&mut self) -> Result<f32, ModMaterialError> {
+        let position = self.context.position;
+        self.context
+            .surface
+            .preliminary_surface(BlockPos::new(position.x, 0, position.z))
+            .map_err(boxed)
     }
-    fn density_at(&mut self, x: i32, z: i32) -> Result<f32, ModMaterialError> {
+    fn preliminary_surface_at(&mut self, x: i32, z: i32) -> Result<f32, ModMaterialError> {
         self.context
             .surface
             .preliminary_surface(BlockPos::new(x, 0, z))
@@ -354,44 +587,136 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> ModMaterialEvalContext for Eval
     fn biome(&mut self) -> Result<Option<Arc<str>>, ModMaterialError> {
         self.context.biome().map_err(boxed)
     }
-    fn noise(&mut self, name: &str, is_3d: bool) -> Result<f64, ModMaterialError> {
-        let index = self.context.bind_noise(name, is_3d).map_err(boxed)?;
-        Ok(self.context.noise(index))
-    }
     fn surface_depth(&mut self) -> i32 {
         self.context.depth
     }
-    fn test_condition(
-        &mut self,
-        condition: &Arc<MaterialCondition>,
-    ) -> Result<bool, ModMaterialError> {
+    fn stone_depth_above(&mut self) -> i32 {
+        self.context.stone_above
+    }
+    fn stone_depth_below(&mut self) -> i32 {
+        self.context.stone_below
+    }
+    fn water_height(&mut self) -> i32 {
+        self.context.water_height
+    }
+    fn surface_secondary(&mut self) -> f64 {
+        self.context.secondary()
+    }
+    fn min_surface_level(&mut self) -> Result<i32, ModMaterialError> {
+        self.context.minimum_surface_level().map_err(boxed)
+    }
+    fn surface_gradient_x(&mut self) -> i32 {
+        self.context.gradient[0]
+    }
+    fn surface_gradient_z(&mut self) -> i32 {
+        self.context.gradient[1]
+    }
+    fn sea_level(&mut self) -> i32 {
+        self.context.generation.sea_level
+    }
+    fn band(&mut self) -> Result<BlockStateId, ModMaterialError> {
+        let position = self.context.position;
+        self.context.surface.band(position).map_err(boxed)
+    }
+    fn noise(&mut self, handle: usize) -> Result<f64, ModMaterialError> {
+        if handle >= self.context.noises.len() {
+            return Err(boxed(std::io::Error::other(
+                "material noise handle out of range",
+            )));
+        }
+        Ok(self.context.noise(handle))
+    }
+    fn density(&mut self, handle: usize) -> Result<f32, ModMaterialError> {
+        let bound = self.context.surface.bound_densities();
+        if bound > 0 && handle >= bound {
+            return Err(boxed(std::io::Error::other(
+                "material density handle out of range",
+            )));
+        }
+        let position = self.context.position;
         self.context
-            .test_nested_condition(condition, self.root)
+            .surface
+            .density(handle, position)
             .map_err(boxed)
     }
-    fn apply_rule(
+    fn random(&mut self, factory: usize) -> Box<dyn ModMaterialRandom> {
+        let root = self.root;
+        let context = &mut *self.context;
+        let position = context.position;
+        let random = match context.factories.get(factory) {
+            Some(factory) => factory.at(position),
+            None => root
+                .from_hash_of("minecraft:invalid_material_random_factory")
+                .fork_positional()
+                .at(position),
+        };
+        Box::new(EngineRandom(random))
+    }
+    fn test_compiled(
         &mut self,
-        rule: &Arc<MaterialRule>,
+        condition: &mut CompiledModCondition,
+    ) -> Result<bool, ModMaterialError> {
+        let Some(compiled) = condition.payload_mut().downcast_mut::<Compiled<R>>() else {
+            return Err(boxed(std::io::Error::other(
+                "compiled material condition context mismatch",
+            )));
+        };
+        let root = self.root;
+        let context = &mut *self.context;
+        context
+            .with_nested(|context| compiled.test(context, root))
+            .map_err(boxed)
+    }
+    fn apply_compiled(
+        &mut self,
+        rule: &mut CompiledModRule,
     ) -> Result<Option<BlockStateId>, ModMaterialError> {
-        self.context
-            .apply_nested_rule(rule, self.root)
+        let position = self.context.position;
+        let Some(compiled) = rule.payload_mut().downcast_mut::<CompiledRule<R>>() else {
+            return Err(boxed(std::io::Error::other(
+                "compiled material rule context mismatch",
+            )));
+        };
+        let root = self.root;
+        let context = &mut *self.context;
+        context
+            .with_nested(|context| compiled.apply(position, context, root))
             .map_err(boxed)
     }
 }
 
-/// Evaluate a mod condition against the worker context.
-pub(super) fn test_mod_condition<R: RandomSource, S: MaterialSurfaceQueries>(
+/// Compile a mod condition for the worker context.
+pub(super) fn compile_mod_condition<R, S>(
     inner: &dyn ModMaterialCondition,
+    root: &R::Positional,
+    context: &mut Context<R, S>,
+    depth: usize,
+) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError>
+where
+    R: RandomSource + Send + 'static,
+    R::Positional: 'static + Send,
+    S: MaterialSurfaceQueries,
+{
+    let mut view = CompileView::new(context, root, depth);
+    inner.compile(&mut view)
+}
+
+/// Evaluate a compiled mod condition against the worker context.
+pub(super) fn test_mod_condition<R: RandomSource + Send + 'static, S: MaterialSurfaceQueries>(
+    evaluator: &mut dyn ModMaterialConditionEvaluator,
     context: &mut Context<R, S>,
     root: &R::Positional,
-) -> Result<bool, super::MaterialRuleError> {
-    let eval = |context: &mut Context<R, S>| {
+) -> Result<bool, super::MaterialRuleError>
+where
+    R::Positional: 'static + Send,
+{
+    let mut eval = |context: &mut Context<R, S>| {
         let mut view = EvalView::new(context, root);
-        inner
+        evaluator
             .test(&mut view)
             .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
     };
-    // Nested test_condition/apply_rule already counted this crossing.
+    // Nested compiled handles already counted this crossing.
     if context.nested_depth == 0 {
         context.with_nested(eval)
     } else {
@@ -399,19 +724,38 @@ pub(super) fn test_mod_condition<R: RandomSource, S: MaterialSurfaceQueries>(
     }
 }
 
-/// Evaluate a mod rule against the worker context.
-pub(super) fn apply_mod_rule<R: RandomSource, S: MaterialSurfaceQueries>(
+/// Compile a mod rule for the worker context.
+pub(super) fn compile_mod_rule<R, S>(
     inner: &dyn ModMaterialRule,
+    root: &R::Positional,
+    context: &mut Context<R, S>,
+    depth: usize,
+) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError>
+where
+    R: RandomSource + Send + 'static,
+    R::Positional: 'static + Send,
+    S: MaterialSurfaceQueries,
+{
+    let mut view = CompileView::new(context, root, depth);
+    inner.compile(&mut view)
+}
+
+/// Evaluate a compiled mod rule against the worker context.
+pub(super) fn apply_mod_rule<R: RandomSource + Send + 'static, S: MaterialSurfaceQueries>(
+    evaluator: &mut dyn ModMaterialRuleEvaluator,
     context: &mut Context<R, S>,
     root: &R::Positional,
-) -> Result<Option<BlockStateId>, super::MaterialRuleError> {
-    let eval = |context: &mut Context<R, S>| {
+) -> Result<Option<BlockStateId>, super::MaterialRuleError>
+where
+    R::Positional: 'static + Send,
+{
+    let mut eval = |context: &mut Context<R, S>| {
         let mut view = EvalView::new(context, root);
-        inner
+        evaluator
             .apply(&mut view)
             .map_err(|cause| super::MaterialRuleError::Mod(Arc::from(cause)))
     };
-    // Nested test_condition/apply_rule already counted this crossing.
+    // Nested compiled handles already counted this crossing.
     if context.nested_depth == 0 {
         context.with_nested(eval)
     } else {
@@ -501,14 +845,28 @@ mod tests {
     struct Slope {
         max_step: f32,
     }
+    #[derive(Debug)]
+    struct SlopeEvaluator {
+        max_step: f32,
+    }
     impl ModMaterialCondition for Slope {
-        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
-            let [x, _, z] = {
-                let p = context.position();
-                [p.x, p.y, p.z]
-            };
-            let here = context.density()?;
-            let east = context.density_at(x + 1, z)?;
+        fn compile(
+            &self,
+            _: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            Ok(Box::new(SlopeEvaluator {
+                max_step: self.max_step,
+            }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for SlopeEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            let p = context.position();
+            let here = context.preliminary_surface()?;
+            let east = context.preliminary_surface_at(p.x + 1, p.z)?;
             Ok((east - here).abs() <= self.max_step)
         }
     }
@@ -536,12 +894,34 @@ mod tests {
         threshold: f64,
         slope: Arc<dyn ModMaterialCondition>,
     }
+    #[derive(Debug)]
+    struct AshEvaluator {
+        block: BlockStateId,
+        noise: usize,
+        threshold: f64,
+        slope: Box<dyn ModMaterialConditionEvaluator>,
+    }
     impl ModMaterialRule for Ash {
-        fn apply(
+        fn compile(
             &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError> {
+            let noise = context.noise(&self.noise, false)?;
+            let slope = self.slope.compile(context)?;
+            Ok(Box::new(AshEvaluator {
+                block: self.block,
+                noise,
+                threshold: self.threshold,
+                slope,
+            }))
+        }
+    }
+    impl ModMaterialRuleEvaluator for AshEvaluator {
+        fn apply(
+            &mut self,
             context: &mut dyn ModMaterialEvalContext,
         ) -> Result<Option<BlockStateId>, ModMaterialError> {
-            if context.noise(&self.noise, false)? < self.threshold {
+            if context.noise(self.noise)? < self.threshold {
                 return Ok(None);
             }
             if !self.slope.test(context)? {
@@ -760,10 +1140,31 @@ mod tests {
         vanilla: Arc<MaterialCondition>,
         nested_mod: Arc<MaterialCondition>,
     }
+    #[derive(Debug)]
+    struct NestedEvaluator {
+        vanilla: CompiledModCondition,
+        nested_mod: CompiledModCondition,
+    }
     impl ModMaterialCondition for Nested {
-        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
-            Ok(context.test_condition(&self.vanilla)?
-                && context.test_condition(&self.nested_mod)?)
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            let vanilla = context.condition(&self.vanilla)?;
+            let nested_mod = context.condition(&self.nested_mod)?;
+            Ok(Box::new(NestedEvaluator {
+                vanilla,
+                nested_mod,
+            }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for NestedEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            Ok(context.test_compiled(&mut self.vanilla)?
+                && context.test_compiled(&mut self.nested_mod)?)
         }
     }
     struct NestedType;
@@ -796,9 +1197,25 @@ mod tests {
     struct HoleWrap {
         inner: Arc<MaterialCondition>,
     }
+    #[derive(Debug)]
+    struct HoleWrapEvaluator {
+        inner: CompiledModCondition,
+    }
     impl ModMaterialCondition for HoleWrap {
-        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
-            context.test_condition(&self.inner)
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            let inner = context.condition(&self.inner)?;
+            Ok(Box::new(HoleWrapEvaluator { inner }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for HoleWrapEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            context.test_compiled(&mut self.inner)
         }
     }
     struct HoleWrapType;
@@ -822,8 +1239,18 @@ mod tests {
 
     #[derive(Debug)]
     struct Keep;
+    #[derive(Debug)]
+    struct KeepEvaluator;
     impl ModMaterialCondition for Keep {
-        fn test(&self, _: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+        fn compile(
+            &self,
+            _: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            Ok(Box::new(KeepEvaluator))
+        }
+    }
+    impl ModMaterialConditionEvaluator for KeepEvaluator {
+        fn test(&mut self, _: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
             Ok(true)
         }
     }
@@ -872,8 +1299,18 @@ mod tests {
     }
     #[derive(Debug)]
     struct FailEval;
+    #[derive(Debug)]
+    struct FailEvalEvaluator;
     impl ModMaterialCondition for FailEval {
-        fn test(&self, _: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+        fn compile(
+            &self,
+            _: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            Ok(Box::new(FailEvalEvaluator))
+        }
+    }
+    impl ModMaterialConditionEvaluator for FailEvalEvaluator {
+        fn test(&mut self, _: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
             Err(Box::new(CauseOuter { source: CauseInner }))
         }
     }
@@ -892,12 +1329,25 @@ mod tests {
     struct NestedSeq {
         rule: Arc<MaterialRule>,
     }
+    #[derive(Debug)]
+    struct NestedSeqEvaluator {
+        rule: CompiledModRule,
+    }
     impl ModMaterialRule for NestedSeq {
-        fn apply(
+        fn compile(
             &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError> {
+            let rule = context.rule(&self.rule)?;
+            Ok(Box::new(NestedSeqEvaluator { rule }))
+        }
+    }
+    impl ModMaterialRuleEvaluator for NestedSeqEvaluator {
+        fn apply(
+            &mut self,
             context: &mut dyn ModMaterialEvalContext,
         ) -> Result<Option<BlockStateId>, ModMaterialError> {
-            context.apply_rule(&self.rule)
+            context.apply_compiled(&mut self.rule)
         }
     }
     struct NestedSeqType;
@@ -920,9 +1370,19 @@ mod tests {
     }
     #[derive(Debug)]
     struct FallThrough;
+    #[derive(Debug)]
+    struct FallThroughEvaluator;
     impl ModMaterialRule for FallThrough {
-        fn apply(
+        fn compile(
             &self,
+            _: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError> {
+            Ok(Box::new(FallThroughEvaluator))
+        }
+    }
+    impl ModMaterialRuleEvaluator for FallThroughEvaluator {
+        fn apply(
+            &mut self,
             _: &mut dyn ModMaterialEvalContext,
         ) -> Result<Option<BlockStateId>, ModMaterialError> {
             Ok(None)
@@ -1247,18 +1707,34 @@ mod tests {
     struct Cycle {
         slot: Arc<std::sync::OnceLock<Arc<MaterialCondition>>>,
     }
+    #[derive(Debug)]
+    struct CycleEvaluator {
+        inner: CompiledModCondition,
+    }
     impl ModMaterialCondition for Cycle {
-        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
             let inner = self
                 .slot
                 .get()
                 .ok_or_else(|| boxed(std::io::Error::other("cycle slot empty")))?;
-            context.test_condition(inner)
+            let inner = context.condition(inner)?;
+            Ok(Box::new(CycleEvaluator { inner }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for CycleEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            context.test_compiled(&mut self.inner)
         }
     }
 
     #[test]
-    fn evaluation_crossing_mod_boundaries_refuses_past_the_depth_limit() {
+    fn compilation_crossing_mod_boundaries_refuses_past_the_depth_limit() {
         let slot = Arc::new(std::sync::OnceLock::new());
         let cycle = MaterialCondition::Mod {
             id: "example:cycle".into(),
@@ -1277,15 +1753,15 @@ mod tests {
                 densities: 0,
             },
         );
-        let index = worker.add(cycle).unwrap();
-        worker.update_xz(0, 0, 0, 0);
-        worker.update_y(0, 0, 0, 64);
-        let err = worker.test(index).unwrap_err();
-        assert!(
-            err.to_string().contains("nested material evaluation depth")
-                || err.to_string().contains("depth"),
-            "{err}"
-        );
+        let err = match worker.add(cycle) {
+            Err(err) => err.to_string(),
+            Ok(index) => {
+                worker.update_xz(0, 0, 0, 0);
+                worker.update_y(0, 0, 0, 64);
+                worker.test(index).unwrap_err().to_string()
+            }
+        };
+        assert!(err.contains("depth") || err.contains("size"), "{err}");
 
         let mut deep = MaterialCondition::Hole;
         for _ in 0..256 {
@@ -1298,12 +1774,16 @@ mod tests {
             inner: Arc::new(Cycle { slot: wrap_slot }),
             config: Arc::new(serde_json::json!({"type": "example:cycle"})),
         };
-        let stored_index = worker.add(stored).unwrap();
-        worker.update_xz(0, 0, 0, 0);
-        worker.update_y(0, 0, 0, 64);
-        let compile_err = worker.test(stored_index).unwrap_err();
+        let compile_err = match worker.add(stored) {
+            Err(err) => err.to_string(),
+            Ok(stored_index) => {
+                worker.update_xz(0, 0, 0, 0);
+                worker.update_y(0, 0, 0, 64);
+                worker.test(stored_index).unwrap_err().to_string()
+            }
+        };
         assert!(
-            compile_err.to_string().contains("depth") || compile_err.to_string().contains("size"),
+            compile_err.contains("depth") || compile_err.contains("size"),
             "{compile_err}"
         );
     }
@@ -1318,14 +1798,46 @@ mod tests {
         }
     }
 
+    struct ReadFailsSurface;
+    impl MaterialSurfaceQueries for ReadFailsSurface {
+        fn bind_noise(
+            &mut self,
+            _: &str,
+        ) -> Result<Arc<dyn sunrise_core::noise::Noise>, DecodeError> {
+            Ok(Arc::new(HighNoise))
+        }
+        fn surface_depth(&mut self, _: i32, _: i32) -> i32 {
+            0
+        }
+        fn surface_secondary(&mut self, _: i32, _: i32) -> f64 {
+            0.0
+        }
+    }
+
     #[derive(Debug)]
     struct ReadInputs;
+    #[derive(Debug)]
+    struct ReadInputsEvaluator {
+        noise: usize,
+    }
     impl ModMaterialCondition for ReadInputs {
-        fn test(&self, context: &mut dyn ModMaterialEvalContext) -> Result<bool, ModMaterialError> {
-            let _ = context.density()?;
-            let _ = context.density_at(1, 0)?;
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            let noise = context.noise("minecraft:surface", false)?;
+            Ok(Box::new(ReadInputsEvaluator { noise }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for ReadInputsEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            let _ = context.preliminary_surface()?;
+            let _ = context.preliminary_surface_at(1, 0)?;
             let _ = context.biome()?;
-            let _ = context.noise("minecraft:surface", false)?;
+            let _ = context.noise(self.noise)?;
             Ok(true)
         }
     }
@@ -1341,14 +1853,27 @@ mod tests {
     }
     #[derive(Debug)]
     struct ReadInputsRule;
+    #[derive(Debug)]
+    struct ReadInputsRuleEvaluator {
+        noise: usize,
+    }
     impl ModMaterialRule for ReadInputsRule {
-        fn apply(
+        fn compile(
             &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError> {
+            let noise = context.noise("minecraft:surface", false)?;
+            Ok(Box::new(ReadInputsRuleEvaluator { noise }))
+        }
+    }
+    impl ModMaterialRuleEvaluator for ReadInputsRuleEvaluator {
+        fn apply(
+            &mut self,
             context: &mut dyn ModMaterialEvalContext,
         ) -> Result<Option<BlockStateId>, ModMaterialError> {
-            let _ = context.density()?;
+            let _ = context.preliminary_surface()?;
             let _ = context.biome()?;
-            let _ = context.noise("minecraft:surface", false)?;
+            let _ = context.noise(self.noise)?;
             Ok(None)
         }
     }
@@ -1382,6 +1907,18 @@ mod tests {
                 random.fork_positional(),
                 FailSurface,
             );
+            let compile_err = worker.add(decoded.clone()).unwrap_err().to_string();
+            assert!(
+                compile_err.contains("example:read_inputs")
+                    && compile_err.contains("missing material noise provider"),
+                "{compile_err}"
+            );
+            let mut random = LegacyRandom::new(0);
+            let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                random.fork_positional(),
+                ReadFailsSurface,
+            );
             let index = worker.add(decoded).unwrap();
             worker.update_xz(0, 0, 0, 0);
             worker.update_y(0, 0, 0, 64);
@@ -1407,6 +1944,21 @@ mod tests {
                 random.fork_positional(),
                 FailSurface,
             );
+            let compile_err = worker
+                .add_rule(library.rule("example:surface").unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                compile_err.contains("example:read_inputs_rule")
+                    && compile_err.contains("missing material noise provider"),
+                "{compile_err}"
+            );
+            let mut random = LegacyRandom::new(0);
+            let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                random.fork_positional(),
+                ReadFailsSurface,
+            );
             let rule_index = worker
                 .add_rule(library.rule("example:surface").unwrap())
                 .unwrap();
@@ -1417,6 +1969,381 @@ mod tests {
                     .try_apply(rule_index, BlockPos::new(0, 64, 0))
                     .is_err()
             );
+        });
+    }
+
+    #[derive(Debug)]
+    struct FixtureNoise {
+        ridge: bool,
+    }
+    impl sunrise_core::noise::Noise for FixtureNoise {
+        fn range(&self) -> Result<[f32; 2], sunrise_core::noise::NanRange> {
+            Ok([-8.0, 8.0])
+        }
+        fn get2(&self, x: f64, z: f64) -> f32 {
+            ((x + z) / 16.0) as f32
+        }
+        fn get3(&self, x: f64, y: f64, z: f64) -> f32 {
+            if self.ridge {
+                ((x + y * 2.0 + z) / 32.0) as f32
+            } else {
+                ((x + z) / 16.0) as f32
+            }
+        }
+    }
+
+    struct FixtureSurface {
+        densities: usize,
+        names: Vec<String>,
+    }
+    impl MaterialSurfaceQueries for FixtureSurface {
+        fn preliminary_surface(
+            &mut self,
+            position: BlockPos,
+        ) -> Result<f32, crate::worldgen::material_condition::MaterialRuleError> {
+            Ok(60.0 + position.x as f32 * 0.5 - position.z as f32)
+        }
+        fn biome(
+            &mut self,
+            _: BlockPos,
+        ) -> Result<Option<Arc<str>>, crate::worldgen::material_condition::MaterialRuleError>
+        {
+            Ok(Some(Arc::from("minecraft:plains")))
+        }
+        fn possible_biomes(&self) -> Option<BTreeSet<String>> {
+            Some(BTreeSet::from(["minecraft:plains".to_owned()]))
+        }
+        fn bind_noise(
+            &mut self,
+            name: &str,
+        ) -> Result<Arc<dyn sunrise_core::noise::Noise>, DecodeError> {
+            self.names.push(name.to_owned());
+            match name {
+                "minecraft:surface" => Ok(Arc::new(FixtureNoise { ridge: false })),
+                "minecraft:ridge" => Ok(Arc::new(FixtureNoise { ridge: true })),
+                _ => Err(DecodeError::Field("unexpected fixture noise")),
+            }
+        }
+        fn bind_density(
+            &mut self,
+            _: Arc<dyn sunrise_core::density::DensitySampler>,
+            _: bool,
+        ) -> Result<usize, DecodeError> {
+            let index = self.densities;
+            self.densities += 1;
+            Ok(index)
+        }
+        fn bound_densities(&self) -> usize {
+            self.densities
+        }
+        fn density(
+            &mut self,
+            _: usize,
+            _: BlockPos,
+        ) -> Result<f32, crate::worldgen::material_condition::MaterialRuleError> {
+            Ok(0.25)
+        }
+        fn surface_depth(&mut self, x: i32, z: i32) -> i32 {
+            (x + z).rem_euclid(5)
+        }
+        fn surface_secondary(&mut self, x: i32, z: i32) -> f64 {
+            ((x * 3 + z).rem_euclid(7) as f64) / 7.0 - 0.5
+        }
+        fn band(
+            &mut self,
+            _: BlockPos,
+        ) -> Result<BlockStateId, crate::worldgen::material_condition::MaterialRuleError> {
+            Ok(BlockStateId(1))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FixtureReport {
+        possible_biomes: Option<usize>,
+        densities: usize,
+        sea_level: i32,
+        anchor_y: i32,
+        compiles: usize,
+    }
+
+    #[derive(Debug)]
+    struct FixtureCondition {
+        report: Arc<std::sync::Mutex<FixtureReport>>,
+    }
+    #[derive(Debug)]
+    struct FixtureConditionEvaluator {
+        surface_noise: usize,
+        ridge_noise: usize,
+        random_factory: usize,
+        anchor_y: i32,
+        sea_level: i32,
+        possible_biomes: usize,
+        densities: usize,
+    }
+    impl ModMaterialCondition for FixtureCondition {
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialConditionEvaluator>, ModMaterialError> {
+            let surface_noise = context.noise("surface", false)?;
+            let ridge_noise = context.noise("minecraft:ridge", true)?;
+            let random_factory = context.random_factory("example:fixture")?;
+            let anchor_y = context.resolve_anchor_y(VerticalAnchor::RelativeToSeaLevel(2));
+            let sea_level = context.sea_level();
+            let possible_biomes = context.possible_biomes()?;
+            let densities = context.densities_in_chunk()?;
+            {
+                let mut report = self.report.lock().unwrap();
+                report.possible_biomes = possible_biomes.as_ref().map(BTreeSet::len);
+                report.densities = densities.len();
+                report.sea_level = sea_level;
+                report.anchor_y = anchor_y;
+                report.compiles += 1;
+            }
+            Ok(Box::new(FixtureConditionEvaluator {
+                surface_noise,
+                ridge_noise,
+                random_factory,
+                anchor_y,
+                sea_level,
+                possible_biomes: possible_biomes.map_or(0, |set| set.len()),
+                densities: densities.len(),
+            }))
+        }
+    }
+    impl ModMaterialConditionEvaluator for FixtureConditionEvaluator {
+        fn test(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<bool, ModMaterialError> {
+            let position = context.position();
+            let steep = context.surface_gradient_x() <= -4 || context.surface_gradient_z() >= 4;
+            let stone = context.stone_depth_above() <= 3 && context.stone_depth_below() <= 15;
+            let water = context.water_height();
+            let water_ok = water == i32::MIN || position.y >= water;
+            let secondary_ok = context.surface_secondary() >= -0.4;
+            let minimum_ok = position.y >= context.min_surface_level()? + 8;
+            let preliminary_ok = context.preliminary_surface()? >= 55.0;
+            let noise_ok =
+                context.noise(self.surface_noise)? > 0.25 && context.noise(self.ridge_noise)? > 4.6;
+            let mut random = context.random(self.random_factory);
+            let random_ok = random.next_float() < 0.9;
+            let anchor_ok = position.y >= self.anchor_y - 40;
+            let sea_ok = self.sea_level == 63;
+            let _ = (self.possible_biomes, self.densities);
+            Ok(steep
+                && stone
+                && water_ok
+                && secondary_ok
+                && minimum_ok
+                && preliminary_ok
+                && noise_ok
+                && random_ok
+                && anchor_ok
+                && sea_ok)
+        }
+    }
+    struct FixtureConditionType {
+        report: Arc<std::sync::Mutex<FixtureReport>>,
+    }
+    impl ModMaterialConditionType for FixtureConditionType {
+        fn decode(
+            &self,
+            _: &serde_json::Value,
+            _: &dyn ModMaterialDecode,
+        ) -> Result<Arc<dyn ModMaterialCondition>, ModMaterialError> {
+            Ok(Arc::new(FixtureCondition {
+                report: self.report.clone(),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixtureRule {
+        block: BlockStateId,
+        condition: Arc<MaterialCondition>,
+    }
+    #[derive(Debug)]
+    struct FixtureRuleEvaluator {
+        block: BlockStateId,
+        condition: CompiledModCondition,
+        noise: usize,
+    }
+    impl ModMaterialRule for FixtureRule {
+        fn compile(
+            &self,
+            context: &mut dyn ModMaterialCompileContext,
+        ) -> Result<Box<dyn ModMaterialRuleEvaluator>, ModMaterialError> {
+            let condition = context.condition(&self.condition)?;
+            let noise = context.noise("surface", false)?;
+            Ok(Box::new(FixtureRuleEvaluator {
+                block: self.block,
+                condition,
+                noise,
+            }))
+        }
+    }
+    impl ModMaterialRuleEvaluator for FixtureRuleEvaluator {
+        fn apply(
+            &mut self,
+            context: &mut dyn ModMaterialEvalContext,
+        ) -> Result<Option<BlockStateId>, ModMaterialError> {
+            if context.test_compiled(&mut self.condition)? && context.noise(self.noise)? >= -1.0 {
+                Ok(Some(self.block))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    struct FixtureRuleType;
+    impl ModMaterialRuleType for FixtureRuleType {
+        fn decode(
+            &self,
+            config: &serde_json::Value,
+            context: &dyn ModMaterialDecode,
+        ) -> Result<Arc<dyn ModMaterialRule>, ModMaterialError> {
+            let block = context.decode_block_state(
+                &config
+                    .get("result_state")
+                    .ok_or_else(|| boxed(std::io::Error::other("missing result_state")))?
+                    .to_string(),
+            )?;
+            let condition = context.condition(
+                &config
+                    .get("condition")
+                    .ok_or_else(|| boxed(std::io::Error::other("missing condition")))?
+                    .to_string(),
+            )?;
+            Ok(Arc::new(FixtureRule {
+                block,
+                condition: Arc::new(condition),
+            }))
+        }
+    }
+
+    #[test]
+    fn custom_condition_and_rule_read_surface_getters_over_a_chunk_grid() {
+        // Expected values are hand-derived from the fixture formulas, not from code under test.
+        use sunrise_core::random::PositionalRandom;
+
+        let report = Arc::new(std::sync::Mutex::new(FixtureReport::default()));
+        let mut condition_types = ModMaterialConditionTypes::new();
+        condition_types.insert(
+            "example:fixture_condition".into(),
+            Arc::new(FixtureConditionType {
+                report: report.clone(),
+            }),
+        );
+        let mut rule_types = ModMaterialRuleTypes::new();
+        rule_types.insert("example:fixture_rule".into(), Arc::new(FixtureRuleType));
+        with_test_material_types(&condition_types, &rule_types, || {
+            let blocks = blocks();
+            let registry = MaterialConditionRegistry::default();
+            let condition_json = r#"{"type":"example:fixture_condition"}"#;
+            let condition = registry.decode(condition_json).unwrap();
+            let definitions = BTreeMap::from([(
+                "example:surface".to_owned(),
+                format!(
+                    r#"{{"type":"minecraft:sequence","sequence":[{{"type":"example:fixture_rule","result_state":"minecraft:dirt","condition":{condition_json}}},{{"type":"minecraft:block","result_state":"minecraft:stone"}}]}}"#
+                ),
+            )]);
+            let mut library = MaterialRuleLibrary::from_json(
+                &definitions,
+                &registry,
+                &blocks,
+                DensityRegistry::from_json(&BTreeMap::new(), &BTreeMap::new()).unwrap(),
+                0,
+                false,
+            )
+            .unwrap();
+            let mut random = LegacyRandom::new(0);
+            let root = random.fork_positional();
+            let mut worker = MaterialConditions::<LegacyRandom, _>::new(
+                WorldGenerationContext::new(-64, 384, 63),
+                root,
+                FixtureSurface {
+                    densities: 0,
+                    names: Vec::new(),
+                },
+            );
+            let condition_index = worker.add(condition).unwrap();
+            let rule_index = worker
+                .add_rule(library.rule("example:surface").unwrap())
+                .unwrap();
+
+            let mut expected_random = LegacyRandom::new(0);
+            let expected_root = expected_random.fork_positional();
+            let expected_factory = expected_root
+                .from_hash_of("example:fixture")
+                .fork_positional();
+            let ys = [56, 60, 63, 64, 70, 80];
+            let mut dirt = 0usize;
+            let mut stone = 0usize;
+            for x in 0..16 {
+                for z in 0..16 {
+                    worker.update_xz(x, z, x - 8, 8 - z);
+                    let depth = (x + z).rem_euclid(5);
+                    let preliminary = 60.0 + x as f32 * 0.5 - z as f32;
+                    for y in ys {
+                        let stone_above = (70 - y).max(0);
+                        let stone_below = (y - 60).max(0);
+                        let water_height = if (x + z) % 3 == 0 { i32::MIN } else { 63 };
+                        worker.update_y(stone_above, stone_below, water_height, y);
+                        let expected_float =
+                            expected_factory.at(BlockPos::new(x, y, z)).next_float();
+                        let secondary = ((x * 3 + z).rem_euclid(7) as f64) / 7.0 - 0.5;
+                        let minimum_surface = preliminary.floor() as i32 + depth - 8;
+                        let surface_noise = f64::from(((x + z) as f64 / 16.0) as f32);
+                        let ridge_noise =
+                            f64::from(((x as f64 + y as f64 * 2.0 + z as f64) / 32.0) as f32);
+                        let expected_condition = (x - 8 <= -4 || 8 - z >= 4)
+                            && stone_above <= 3
+                            && stone_below <= 15
+                            && (water_height == i32::MIN || y >= water_height)
+                            && secondary >= -0.4
+                            && y >= minimum_surface + 8
+                            && preliminary >= 55.0
+                            && surface_noise > 0.25
+                            && ridge_noise > 4.6
+                            && expected_float < 0.9
+                            && y >= (63 + 2) - 40
+                            && 63 == 63;
+                        assert_eq!(
+                            worker.test(condition_index).unwrap(),
+                            expected_condition,
+                            "condition at ({x},{y},{z})"
+                        );
+                        let expected_block = if expected_condition {
+                            dirt += 1;
+                            BlockStateId(1)
+                        } else {
+                            stone += 1;
+                            BlockStateId(0)
+                        };
+                        assert_eq!(
+                            worker
+                                .try_apply(rule_index, BlockPos::new(x, y, z))
+                                .unwrap(),
+                            Some(expected_block),
+                            "rule at ({x},{y},{z})"
+                        );
+                    }
+                }
+            }
+            assert!(dirt > 0);
+            assert!(stone > 0);
+            let surface = worker.surface_mut();
+            assert_eq!(
+                surface.names,
+                vec!["minecraft:surface".to_owned(), "minecraft:ridge".to_owned()]
+            );
+            assert_eq!(surface.densities, 0);
+            let recorded = report.lock().unwrap();
+            assert_eq!(recorded.possible_biomes, Some(1));
+            assert_eq!(recorded.densities, 0);
+            assert_eq!(recorded.sea_level, 63);
+            assert_eq!(recorded.anchor_y, 65);
+            assert!(recorded.compiles >= 2);
         });
     }
 }

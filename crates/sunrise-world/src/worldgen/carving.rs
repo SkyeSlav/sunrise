@@ -73,7 +73,8 @@ pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: Terrain
     filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R::Positional: Clone,
+    R: Send + 'static,
+    R::Positional: Clone + Send + 'static,
 {
     apply_carving_mask_shared(
         chunk, mask, &rule, &mut None, inputs, aquifer, blocks, filter,
@@ -96,7 +97,8 @@ pub fn apply_carving_mask_shared<
     filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R::Positional: Clone,
+    R: Send + 'static,
+    R::Positional: Clone + Send + 'static,
 {
     if mask.is_empty() {
         return Ok(());
@@ -149,7 +151,8 @@ fn carve_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStat
     mut filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R::Positional: Clone,
+    R: Send + 'static,
+    R::Positional: Clone + Send + 'static,
 {
     let rule = worker.add_shared_rule(rule, shared)?;
     let cx = chunk.position().x.wrapping_shl(4);

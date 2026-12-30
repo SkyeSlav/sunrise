@@ -16,9 +16,22 @@ pub mod tests {
     pub(crate) fn duplicate_builtin_and_invalid_material_types_refuse_registration() {
         #[derive(Debug)]
         struct Always;
+        #[derive(Debug)]
+        struct AlwaysEvaluator;
         impl mod_api::MaterialCondition for Always {
-            fn test(
+            fn compile(
                 &self,
+                _: &mut dyn mod_api::MaterialCompileContext,
+            ) -> Result<
+                Box<dyn mod_api::MaterialConditionEvaluator>,
+                mod_api::MaterialRuleError,
+            > {
+                Ok(Box::new(AlwaysEvaluator))
+            }
+        }
+        impl mod_api::MaterialConditionEvaluator for AlwaysEvaluator {
+            fn test(
+                &mut self,
                 _: &mut dyn mod_api::MaterialEvalContext,
             ) -> Result<bool, mod_api::MaterialRuleError> {
                 Ok(true)
@@ -37,9 +50,19 @@ pub mod tests {
         }
         #[derive(Debug)]
         struct FallThrough;
+        #[derive(Debug)]
+        struct FallThroughEvaluator;
         impl mod_api::MaterialRule for FallThrough {
-            fn apply(
+            fn compile(
                 &self,
+                _: &mut dyn mod_api::MaterialCompileContext,
+            ) -> Result<Box<dyn mod_api::MaterialRuleEvaluator>, mod_api::MaterialRuleError> {
+                Ok(Box::new(FallThroughEvaluator))
+            }
+        }
+        impl mod_api::MaterialRuleEvaluator for FallThroughEvaluator {
+            fn apply(
+                &mut self,
                 _: &mut dyn mod_api::MaterialEvalContext,
             ) -> Result<Option<mod_api::BlockState>, mod_api::MaterialRuleError> {
                 Ok(None)

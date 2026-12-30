@@ -176,7 +176,10 @@ pub(super) enum CompiledRule<R: RandomSource> {
         rule: Box<Self>,
     },
     Bandlands,
-    Mod(Arc<dyn super::mod_types::ModMaterialRule>),
+    Mod {
+        inner: Arc<dyn super::mod_types::ModMaterialRule>,
+        compiled: Option<Box<dyn super::mod_types::ModMaterialRuleEvaluator>>,
+    },
 }
 impl<R: RandomSource> CompiledRule<R> {
     pub(super) fn compile<S: MaterialSurfaceQueries>(
@@ -185,7 +188,11 @@ impl<R: RandomSource> CompiledRule<R> {
         context: &mut Context<R, S>,
         depth: usize,
         nodes: &mut usize,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, DecodeError>
+    where
+        R: Send + 'static,
+        R::Positional: 'static + Send,
+    {
         *nodes += 1;
         if depth >= 256 || *nodes > 65536 {
             return Err(DecodeError::Field("material rule size"));
@@ -225,7 +232,18 @@ impl<R: RandomSource> CompiledRule<R> {
                 }
             }
             MaterialRule::Bandlands => Self::Bandlands,
-            MaterialRule::Mod { inner, .. } => Self::Mod(inner),
+            MaterialRule::Mod { id, inner } => {
+                let evaluator =
+                    super::mod_types::compile_mod_rule(inner.as_ref(), root, context, depth + 1)
+                        .map_err(|source| DecodeError::Mod {
+                            id: id.to_string(),
+                            source,
+                        })?;
+                Self::Mod {
+                    inner,
+                    compiled: Some(evaluator),
+                }
+            }
             MaterialRule::Condition { if_true, then_run } => {
                 // Compile the predicate before the nested rule, regardless of
                 // whether the predicate will match any subsequent position.
@@ -262,7 +280,11 @@ impl<R: RandomSource> CompiledRule<R> {
         position: BlockPos,
         context: &mut Context<R, S>,
         root: &R::Positional,
-    ) -> Result<Option<BlockStateId>, MaterialRuleError> {
+    ) -> Result<Option<BlockStateId>, MaterialRuleError>
+    where
+        R: Send + 'static,
+        R::Positional: 'static + Send,
+    {
         match self {
             Self::Empty => Ok(None),
             Self::Block(block) => Ok(Some(*block)),
@@ -300,7 +322,24 @@ impl<R: RandomSource> CompiledRule<R> {
                 }
             }
             Self::Bandlands => context.surface.band(position).map(Some),
-            Self::Mod(inner) => super::mod_types::apply_mod_rule(inner.as_ref(), context, root),
+            Self::Mod { inner, compiled } => {
+                if compiled.is_none() {
+                    let inner = inner.clone();
+                    let evaluator = super::mod_types::compile_mod_rule(
+                        inner.as_ref(),
+                        root,
+                        context,
+                        context.nested_depth + 1,
+                    )
+                    .map_err(|cause| MaterialRuleError::Mod(Arc::from(cause)))?;
+                    *compiled = Some(evaluator);
+                }
+                super::mod_types::apply_mod_rule(
+                    compiled.as_deref_mut().expect("compiled above"),
+                    context,
+                    root,
+                )
+            }
             Self::Condition { condition, rule } => {
                 if condition.test(context, root)? {
                     rule.apply(position, context, root)
@@ -341,7 +380,7 @@ impl<R: RandomSource> CompiledRule<R> {
             | Self::Block(_)
             | Self::OreVein { .. }
             | Self::Bandlands
-            | Self::Mod(_) => {}
+            | Self::Mod { .. } => {}
         }
     }
 }
@@ -358,7 +397,10 @@ where
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
             Self::Bandlands => Self::Bandlands,
-            Self::Mod(inner) => Self::Mod(inner.clone()),
+            Self::Mod { inner, .. } => Self::Mod {
+                inner: inner.clone(),
+                compiled: None,
+            },
             Self::OreVein {
                 blocks,
                 raw_ore_chance,
@@ -419,7 +461,10 @@ where
             Self::Empty => Self::Empty,
             Self::Block(block) => Self::Block(*block),
             Self::Bandlands => Self::Bandlands,
-            Self::Mod(inner) => Self::Mod(inner.clone()),
+            Self::Mod { inner, .. } => Self::Mod {
+                inner: inner.clone(),
+                compiled: None,
+            },
             Self::OreVein {
                 blocks,
                 raw_ore_chance,
@@ -501,7 +546,7 @@ where
         match self {
             Self::Block(_) | Self::Bandlands => true,
             Self::Sequence(children) => children.iter().any(Self::always_produces),
-            Self::Empty | Self::OreVein { .. } | Self::Condition { .. } | Self::Mod(_) => false,
+            Self::Empty | Self::OreVein { .. } | Self::Condition { .. } | Self::Mod { .. } => false,
         }
     }
     /// The first y of each band in which this rule specialises differently
@@ -971,7 +1016,11 @@ where
         &mut self,
         rule: &MaterialRule,
         shared: &mut Option<CompiledSurfaceRule<R>>,
-    ) -> Result<usize, DecodeError> {
+    ) -> Result<usize, DecodeError>
+    where
+        R: Send + 'static,
+        R::Positional: 'static + Send,
+    {
         let fresh = self.rules.is_empty() && self.context.noises.is_empty();
         if !fresh || self.rules.len() >= 8192 {
             return self.add_rule(rule.clone());
@@ -1108,7 +1157,11 @@ impl<R: RandomSource, T: MaterialSurfaceQueries> MaterialConditions<R, MaterialD
 impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
     /// Compile all children in order, even after an unconditional block rule.
     /// Failed compilation never adds a partial rule to this worker.
-    pub fn add_rule(&mut self, rule: MaterialRule) -> Result<usize, DecodeError> {
+    pub fn add_rule(&mut self, rule: MaterialRule) -> Result<usize, DecodeError>
+    where
+        R: Send + 'static,
+        R::Positional: 'static + Send,
+    {
         if self.rules.len() >= 8192 {
             return Err(DecodeError::Field("material rule count"));
         }
@@ -1123,7 +1176,11 @@ impl<R: RandomSource, S: MaterialSurfaceQueries> MaterialConditions<R, S> {
         &mut self,
         index: usize,
         position: BlockPos,
-    ) -> Result<Option<BlockStateId>, MaterialRuleError> {
+    ) -> Result<Option<BlockStateId>, MaterialRuleError>
+    where
+        R: Send + 'static,
+        R::Positional: 'static + Send,
+    {
         self.rules
             .get_mut(index)
             .ok_or(MaterialRuleError::UnknownRule)?
@@ -1444,9 +1501,26 @@ mod tests {
 
     #[derive(Debug)]
     struct BoundStub;
+    #[derive(Debug)]
+    struct BoundRuleEvaluator;
+    #[derive(Debug)]
+    struct BoundConditionEvaluator;
     impl crate::worldgen::material_condition::mod_types::ModMaterialRule for BoundStub {
-        fn apply(
+        fn compile(
             &self,
+            _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialCompileContext,
+        ) -> Result<
+            Box<dyn crate::worldgen::material_condition::mod_types::ModMaterialRuleEvaluator>,
+            crate::worldgen::material_condition::mod_types::ModMaterialError,
+        > {
+            Ok(Box::new(BoundRuleEvaluator))
+        }
+    }
+    impl crate::worldgen::material_condition::mod_types::ModMaterialRuleEvaluator
+        for BoundRuleEvaluator
+    {
+        fn apply(
+            &mut self,
             _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialEvalContext,
         ) -> Result<
             Option<BlockStateId>,
@@ -1456,8 +1530,21 @@ mod tests {
         }
     }
     impl crate::worldgen::material_condition::mod_types::ModMaterialCondition for BoundStub {
-        fn test(
+        fn compile(
             &self,
+            _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialCompileContext,
+        ) -> Result<
+            Box<dyn crate::worldgen::material_condition::mod_types::ModMaterialConditionEvaluator>,
+            crate::worldgen::material_condition::mod_types::ModMaterialError,
+        > {
+            Ok(Box::new(BoundConditionEvaluator))
+        }
+    }
+    impl crate::worldgen::material_condition::mod_types::ModMaterialConditionEvaluator
+        for BoundConditionEvaluator
+    {
+        fn test(
+            &mut self,
             _: &mut dyn crate::worldgen::material_condition::mod_types::ModMaterialEvalContext,
         ) -> Result<bool, crate::worldgen::material_condition::mod_types::ModMaterialError>
         {

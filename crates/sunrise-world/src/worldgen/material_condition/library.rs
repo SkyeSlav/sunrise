@@ -236,14 +236,19 @@ impl RuleSession<'_, '_> {
                 "material rule definition must be direct",
             ));
         }
-        let decoded = self.node(&raw, depth + 1);
+        let decoded = self.node(&raw, depth + 1, false);
         let mut loader = self.loader.borrow_mut();
         loader.active.remove(name);
         let value = decoded?;
         loader.values.insert(name.to_owned(), value.clone());
         Ok(value)
     }
-    fn node(&self, raw: &RawValue, depth: usize) -> Result<Arc<Definition>, DecodeError> {
+    fn node(
+        &self,
+        raw: &RawValue,
+        depth: usize,
+        allow_nbt: bool,
+    ) -> Result<Arc<Definition>, DecodeError> {
         {
             let mut loader = self.loader.borrow_mut();
             loader.nodes += 1;
@@ -277,15 +282,21 @@ impl RuleSession<'_, '_> {
                 Definition::Sequence(
                     children
                         .iter()
-                        .map(|child| self.node(child, depth + 1))
+                        .map(|child| self.node(child, depth + 1, allow_nbt))
                         .collect::<Result<_, _>>()?,
                 )
             }
             "minecraft:condition" => {
                 let conditions = self.loader.borrow().conditions;
+                let if_true = required(&object, "if_true")?.get();
+                let condition = if allow_nbt {
+                    conditions.decode_at_depth_nested(if_true, depth + 1)?
+                } else {
+                    conditions.decode_at_depth(if_true, depth + 1)?
+                };
                 Definition::Condition(
-                    conditions.decode_at_depth(required(&object, "if_true")?.get(), depth + 1)?,
-                    self.node(required(&object, "then_run")?, depth + 1)?,
+                    condition,
+                    self.node(required(&object, "then_run")?, depth + 1, allow_nbt)?,
                 )
             }
             "minecraft:ore_vein" => {
@@ -338,7 +349,7 @@ impl RuleSession<'_, '_> {
             return Err(DecodeError::Field("material rule depth"));
         }
         let raw: Box<RawValue> = serde_json::from_str(json)?;
-        let definition = self.node(&raw, depth)?;
+        let definition = self.node(&raw, depth, true)?;
         // A mod rule is already decoded; deferring it would hide the inner
         // type from MaterialRuleRef::downcast_ref until the library fills.
         if let Definition::Mod { id, inner } = definition.as_ref() {
@@ -371,7 +382,7 @@ pub(super) fn decode_rule_without_library(
     depth: usize,
 ) -> Result<MaterialRule, DecodeError> {
     let raw: Box<RawValue> = serde_json::from_str(json)?;
-    decode_standalone_rule(&raw, depth, &mut 0, blocks, conditions, registry)
+    decode_standalone_rule(&raw, depth, &mut 0, blocks, conditions, registry, true)
 }
 
 fn decode_standalone_rule(
@@ -381,10 +392,14 @@ fn decode_standalone_rule(
     blocks: Option<&BlockStateJsonCodec<'_>>,
     conditions: Option<&dyn super::mod_types::NestedConditionDecode>,
     registry: Option<&MaterialConditionRegistry>,
+    allow_nbt: bool,
 ) -> Result<MaterialRule, DecodeError> {
     *nodes += 1;
     if depth >= 256 || *nodes > 65536 {
         return Err(DecodeError::Field("material rule size"));
+    }
+    if raw.get().starts_with('"') {
+        return Err(DecodeError::Field("material rule library is unavailable"));
     }
     if raw.get().starts_with('"') {
         return Err(DecodeError::Field("material rule library is unavailable"));
@@ -418,6 +433,7 @@ fn decode_standalone_rule(
                             blocks,
                             conditions,
                             registry,
+                            allow_nbt,
                         )
                     })
                     .collect::<Result<_, _>>()?,
@@ -428,7 +444,13 @@ fn decode_standalone_rule(
             let condition = if let Some(conditions) = conditions {
                 conditions.decode_nested_condition(if_true, depth + 1)?
             } else if let Some(registry) = registry {
-                registry.decode_at_depth(if_true, depth + 1)?
+                if allow_nbt {
+                    registry.decode_at_depth_nested(if_true, depth + 1)?
+                } else {
+                    registry.decode_at_depth(if_true, depth + 1)?
+                }
+            } else if allow_nbt {
+                MaterialCondition::from_json_at_depth_nested(if_true, depth + 1)?
             } else {
                 MaterialCondition::from_json_at_depth(if_true, depth + 1)?
             };
@@ -441,6 +463,7 @@ fn decode_standalone_rule(
                     blocks,
                     conditions,
                     registry,
+                    allow_nbt,
                 )?),
             }
         }

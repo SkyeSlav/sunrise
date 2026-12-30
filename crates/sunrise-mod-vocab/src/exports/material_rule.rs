@@ -1,6 +1,9 @@
 pub use world::material_rule::{
-    MaterialCondition, MaterialConditionRef, MaterialConditionType, MaterialDecodeContext,
-    MaterialEvalContext, MaterialRule, MaterialRuleError, MaterialRuleRef, MaterialRuleType,
+    CompiledMaterialCondition, CompiledMaterialRule, MaterialCompileContext, MaterialCondition,
+    MaterialConditionEvaluator, MaterialConditionRef, MaterialConditionType,
+    MaterialDecodeContext, MaterialDensity, MaterialEvalContext, MaterialNoise, MaterialRandom,
+    MaterialRandomFactory, MaterialRule, MaterialRuleError, MaterialRuleEvaluator,
+    MaterialRuleRef, MaterialRuleType, MaterialVerticalAnchor,
 };
 mod __private {
     /// The registered material condition and rule types, and the handles the
