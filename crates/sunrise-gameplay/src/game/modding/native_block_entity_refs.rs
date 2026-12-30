@@ -9,11 +9,12 @@ use mod_api::{
 use sunrise_core::nbt::{Compound, Tag};
 use sunrise_core::position::BlockPos;
 use sunrise_game_data::block_entity_nbt;
-use sunrise_gameplay_common::game::api_values::slot_write;
+use sunrise_gameplay_common::game::api_values::{slot_keeps, slot_write};
 use sunrise_gameplay_common::game::container_loot_level::LootTarget;
 use sunrise_gameplay_common::game::native_block_entity_read::{
     loaded_block_entity, mod_item_slots, mod_payload, save_with_metadata, save_without_metadata,
 };
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_level::block_entities::TakenType;
 use sunrise_level::containers::{BlockEntity, ModBlockEntity};
 use sunrise_sim::save;
@@ -188,22 +189,19 @@ impl ServerGame<'_> {
                 .home_of(level.dimension_id())
                 .map(|l| &l.common.block_ticks)?
         };
-        let registry = self.common.pack.assets.registry;
         Some(
             world
                 .block_entities_in_box(min, max)?
                 .into_iter()
                 .filter_map(|(x, y, z)| {
                     let pos = (x, y, z);
-                    let block = || registry.state(world.block(x, y, z)).map(|s| &*s.name);
                     let id = match world.block_entities.taken_type(&pos) {
                         // Taken out: it keeps its own type, whatever stands there now.
                         Some(TakenType::Mod(kind)) => {
                             return Some(BlockEntityAt::new([x, y, z], kind?));
                         }
                         Some(TakenType::Vanilla(id)) => id,
-                        Some(TakenType::Container(id)) => save::chest_backed_id(id, block()?),
-                        None => save::block_entity_id(world.block_entities.get(&pos)?, block()?),
+                        None => world.block_entities.get(&pos)?.id(),
                     };
                     let kind = mod_api::__private::block_entity_type_key(id)?;
                     Some(BlockEntityAt::new([x, y, z], kind))
@@ -431,7 +429,7 @@ impl ServerGame<'_> {
         {
             return Err(BlockEntityItemError::InvalidStack);
         }
-        if held == stack.as_ref() && !block_entity.has_opaque_item_slot(index) {
+        if slot_keeps(held, stack.as_ref()) && !block_entity.has_opaque_item_slot(index) {
             return Ok(false);
         }
         // A slot of a list already its full length: the journal keeps that slot, not the
@@ -679,7 +677,7 @@ impl ServerGame<'_> {
             .native_block_entity_write_key(lp, entity)
             .ok_or(BlockEntityError::Stale)?;
         // A first-load callback can run before the block entity pass has built its tables.
-        self.ensure_block_entity_tables(lp);
+        self.ensure_ticking_states(lp);
         // Only a ticker on the shared list can be stopped or started (not a shulker box's lid).
         let state = lp.common.lv.world.block(key.0, key.1, key.2);
         if !lp.common.lv.world.block_entities.ticks_at(key, state.0) {
@@ -752,6 +750,8 @@ impl ServerGame<'_> {
                 .remove(&[effects.pos.0, effects.pos.1, effects.pos.2]);
         }
         let at = BlockPos::new(effects.pos.0, effects.pos.1, effects.pos.2);
+        // BlockEntity.setRemoved: notify subscribed mod parts before template removal effects.
+        self.flush_retired_block_entities(lp);
         // (iii) BlockEntity.setRemoved subclass effects: JukeboxBlockEntity stops its
         // song, BeaconBlockEntity plays its deactivation sound.
         if effects.jukebox {
@@ -974,9 +974,7 @@ impl ServerGame<'_> {
         if self.handle_is_installed(lp, level)
             && !self.server.players.actor_fake()
             && !self.common.spectator(&lp.common)
-            && lp.common.pl.container.is_some_and(|open| {
-                open == key || self.common.chest_other_half(&lp.common, open) == Some(key)
-            })
+            && self.host_container_holds(lp, key, fields.generation)
             && let Some(player) = self.native_acting_player(lp)
             && !viewers.contains(&player)
         {
@@ -1168,7 +1166,7 @@ fn nameable(
     block: &str,
     items: &sunrise_items::items::Items,
 ) -> bool {
-    let mut tag = save::block_entity_encode::encode(pos, entity, block, items);
+    let mut tag = encoding_live(|| save::block_entity_encode::encode(pos, entity, block, items));
     if let Tag::Compound(map) = &mut tag {
         map.insert("CustomName".into(), Tag::String("x".into()));
     }
@@ -1193,9 +1191,26 @@ mod tests {
     use sunrise_world::registry::BlockStateId;
 
     #[test]
+    fn asking_whether_a_block_is_nameable_encodes_no_stack_for_a_save() {
+        use sunrise_items::item_data::encoder_cache::with_cached_encodings_for_tests;
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.data_mut().set_other("test:engine", Some(Tag::Int(1)));
+        let mut slots = vec![None; 27];
+        slots[0] = Some(stack);
+        let chest = BlockEntity::Chest(slots.into());
+        let items = Default::default();
+        with_cached_encodings_for_tests(&[("test:engine", Default::default())], || {
+            assert!(nameable((1, 64, 2), &chest, "minecraft:chest", &items));
+            assert_eq!(items.encoder_cache().len(), 0);
+            save::block_entity_encode::encode((1, 64, 2), &chest, "minecraft:chest", &items);
+            assert_eq!(items.encoder_cache().len(), 1, "a save does");
+        });
+    }
+
+    #[test]
     fn saved_data_omits_metadata_but_keeps_contents() {
         let world = World::new(BlockStateId(0), 0);
-        let entity = BlockEntity::Chest(vec![None; 27]);
+        let entity = BlockEntity::Chest(vec![None; 27].into());
         let data = save_without_metadata(
             &world,
             (1, 64, 2),
@@ -1319,7 +1334,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert(key, BlockEntity::Chest(vec![None; 27]));
+                    .insert(key, BlockEntity::Chest(vec![None; 27].into()));
                 lp.common.lv.world.open_block_log();
                 let holder = game.block_entity(lp, level, pos).unwrap();
                 let (lease, entity) = lp.common.lv.world.block_entities.take(&key).unwrap();
@@ -1360,7 +1375,7 @@ mod tests {
                 world.block_entities.remove(&key);
                 world
                     .block_entities
-                    .insert(key, BlockEntity::Chest(vec![None; 27]));
+                    .insert(key, BlockEntity::Chest(vec![None; 27].into()));
                 assert_eq!(holder.sync(&mut game.at(lp)), Err(LevelWriteError::Stale));
                 assert_eq!(
                     game.native_level_world(lp, level)
@@ -1438,7 +1453,7 @@ mod tests {
                         .lv
                         .world
                         .block_entities
-                        .insert(pos, BlockEntity::Chest(vec![]));
+                        .insert(pos, BlockEntity::Chest(vec![].into()));
                     assert_eq!(original.data_slots(&game.at_ref(lp)), None);
                     tentative = game.block_entity(lp, level, [1, 64, 1]);
                     Err(())
@@ -1497,7 +1512,9 @@ mod tests {
         let mut world = World::new(BlockStateId(0), 0);
         let pos = [-1, 64, 0];
         let key = (-1, 64, 0);
-        world.block_entities.insert(key, BlockEntity::Chest(vec![]));
+        world
+            .block_entities
+            .insert(key, BlockEntity::Chest(vec![].into()));
         assert!(loaded_block_entity(&world, pos).is_none());
         world.chunks.insert((-1, 0), Arc::new(Chunk::empty(-1, 0)));
         assert!(matches!(
@@ -1668,7 +1685,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert(chest_key, BlockEntity::Chest(chest_slots));
+                    .insert(chest_key, BlockEntity::Chest(chest_slots.into()));
                 let chest_ref = game.block_entity(lp, level, chest_pos).unwrap();
                 assert_eq!(
                     chest_ref.set_name(&mut game.at(lp), Some("Stash")),
@@ -1715,7 +1732,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert((3, 64, 1), BlockEntity::Chest(vec![None; 27]));
+                    .insert((3, 64, 1), BlockEntity::Chest(vec![None; 27].into()));
                 assert_eq!(
                     level.set_block_property(
                         &mut game.at(lp),
@@ -1792,7 +1809,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert(refuse_key, BlockEntity::Chest(vec![None; 27]));
+                    .insert(refuse_key, BlockEntity::Chest(vec![None; 27].into()));
                 let refuse_ref = game.block_entity(lp, level, refuse_pos).unwrap();
                 let (lease, taken) = lp.common.lv.world.block_entities.take(&refuse_key).unwrap();
                 assert_eq!(
@@ -2155,7 +2172,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert((3, 64, 1), BlockEntity::Chest(chest_slots));
+                    .insert((3, 64, 1), BlockEntity::Chest(chest_slots.into()));
                 let suppress_ref = game.block_entity(lp, level, suppress_pos).unwrap();
                 let items_before = lp.common.lv.bodies.items.len();
 
@@ -2187,7 +2204,7 @@ mod tests {
                     .lv
                     .world
                     .block_entities
-                    .insert((4, 64, 1), BlockEntity::Chest(replay_slots));
+                    .insert((4, 64, 1), BlockEntity::Chest(replay_slots.into()));
 
                 let host: &mut dyn ServerHost = &mut game.at(lp);
                 let committed: Result<(), TransactionError<()>> = host.transaction(|host, _| {
@@ -2350,9 +2367,9 @@ mod tests {
                         Default::default(),
                     ))),
                 );
-                // The block entity pass has not run: no table is built yet.
+                // The block entity pass has not run: only the ticking states are missing.
                 assert!(!lp.common.lv.world.block_entities.has_states());
-                // The first-load callback stops the ticker, which must build every machine table.
+                // The first-load callback stops the ticker, which builds the ticking states.
                 game.fire_pending_block_entity_loads(lp);
                 assert!(lp.common.lv.world.block_entities.has_states());
                 assert!(lp.common.lv.world.block_entities.has_mod_energy_table());

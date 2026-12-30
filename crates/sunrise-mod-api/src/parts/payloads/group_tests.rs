@@ -189,6 +189,17 @@ impl crate::prelude::PayloadsBackendMut for Double {
         self.sent_bundles.push((record_id(player), entries));
         Ok(PayloadAccepted::Queued)
     }
+    fn player_send_presentation(
+        &mut self,
+        player: PlayerRef,
+        _sends: &[crate::PresentationSend],
+        _bundle: bool,
+    ) -> Result<(), crate::SendPresentationError> {
+        if self.refused.contains(&player) {
+            return Err(crate::SendPresentationError::Stale);
+        }
+        Ok(())
+    }
 }
 impl Double {
     fn validate_bundle(

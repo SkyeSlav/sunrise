@@ -651,6 +651,8 @@ struct BlockFile {
     #[serde(default)]
     connects_to: Option<String>,
     #[serde(default)]
+    keep_block_entity_from: Option<String>,
+    #[serde(default)]
     thickness: Option<f32>,
     #[serde(default)]
     wood_type: Option<String>,
@@ -794,6 +796,9 @@ pub struct Block {
     /// without the chorus plant's rules): the block tag, without `#`, whose
     /// blocks it joins besides itself (a cable's machines).
     pub connects_to: Option<String>,
+    /// Block tag, without `#`, of prior blocks whose block entity survives when
+    /// replaced by this block (`BlockBehaviour.shouldChangedStateKeepBlockEntity`).
+    pub keep_block_entity_from: Option<String>,
     /// A connecting block's width in pixels (2 to 14): its shapes, the
     /// chorus plant's (10) when unset.
     pub thickness: Option<f32>,
@@ -1285,14 +1290,16 @@ pub const DYE_COLORS: [&str; 16] = [
 /// the vanilla entity types a mod's type may copy: thrown item
 /// projectiles (`ThrowableItemProjectile`), arrows ([`ARROW_TEMPLATE`]),
 /// minecarts ([`MINECART_TEMPLATES`]), then living mobs ([`LIVING_TEMPLATES`]).
-pub const ENTITY_TEMPLATES: [&str; 11] = [
+pub const ENTITY_TEMPLATES: [&str; 13] = [
     "minecraft:snowball",
     ARROW_TEMPLATE,
     "minecraft:hopper_minecart",
     "minecraft:cat",
     "minecraft:drowned",
+    "minecraft:magma_cube",
     "minecraft:parrot",
     "minecraft:skeleton",
+    "minecraft:slime",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -1329,12 +1336,15 @@ fn names_damage(bytes: &[u8]) -> bool {
 /// The skeleton is the ranged one (`AbstractSkeleton`): a type copying it
 /// draws and shoots a bow it holds, shuns the sun and flees wolves. The
 /// drowned is the aquatic fighter: a type copying it swims, goes to water,
-/// and fights with a trident or in melee.
-pub const LIVING_TEMPLATES: [&str; 8] = [
+/// and fights with a trident or in melee. Slimes and magma cubes keep their
+/// cube size, hopping movement, squish and split behaviour.
+pub const LIVING_TEMPLATES: [&str; 10] = [
     "minecraft:cat",
     "minecraft:drowned",
+    "minecraft:magma_cube",
     "minecraft:parrot",
     "minecraft:skeleton",
+    "minecraft:slime",
     "minecraft:villager",
     "minecraft:wandering_trader",
     "minecraft:wolf",
@@ -1381,10 +1391,7 @@ pub struct MenuType {
     /// Append the 36 player inventory slots (default: true).
     #[serde(default = "yes")]
     pub player_inventory: bool,
-    /// Append the opening player's armour and off hand after the inventory slots
-    /// (default: false): four `ArmorSlot`s from head to feet over `Inventory` 39 to 36,
-    /// then the off hand (40), as `InventoryMenu` adds them. Needs `player_inventory`.
-    /// Only a block's menu shows them; a blockless open is refused.
+    /// Append the player's armour (head to feet, `Inventory` 39..36) and off hand (40) after the inventory (default: false; needs `player_inventory`).
     #[serde(default)]
     pub player_equipment: bool,
     /// Number of integer data slots synced by the menu (`ContainerData`), 0 by default.
@@ -2100,6 +2107,15 @@ impl Content {
                     "{name}: connects_to is a block tag, #namespace:path"
                 ));
             }
+            if file
+                .keep_block_entity_from
+                .as_ref()
+                .is_some_and(|t| !t.starts_with('#'))
+            {
+                return Err(format!(
+                    "{name}: keep_block_entity_from is a block tag, #namespace:path"
+                ));
+            }
             let block = Block {
                 id: block,
                 template: file.template,
@@ -2124,6 +2140,9 @@ impl Content {
                 suspicious_stew_effects: file.suspicious_stew_effects,
                 connects_to: file
                     .connects_to
+                    .map(|t| t.trim_start_matches('#').to_owned()),
+                keep_block_entity_from: file
+                    .keep_block_entity_from
                     .map(|t| t.trim_start_matches('#').to_owned()),
                 thickness: file.thickness,
                 wood_type: file.wood_type,
@@ -2773,6 +2792,19 @@ fn check_block(file: &Block) -> Result<(), String> {
             .is_some_and(|(ns, path)| valid(ns) && valid(path))
         {
             return Err("connects_to is a block tag, #namespace:path".into());
+        }
+    }
+    if let Some(tag) = &file.keep_block_entity_from {
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-./".contains(c))
+        };
+        if !tag
+            .split_once(':')
+            .is_some_and(|(ns, path)| valid(ns) && valid(path))
+        {
+            return Err("keep_block_entity_from is a block tag, #namespace:path".into());
         }
     }
     match file.thickness {
@@ -3513,6 +3545,45 @@ capabilities = ["registries"]
     }
 
     #[test]
+    fn keep_block_entity_from_parses_tag_on_any_template_and_rejects_bad_tags() {
+        let block = |json: &str| {
+            let files: &[(&str, &[u8])] =
+                &[("data/ruby/sunrise/block/stage.json", json.as_bytes())];
+            smod("keep-be", MANIFEST_TEXT, files)
+        };
+        let content = block(
+            r##"{"template": "minecraft:hopper", "keep_block_entity_from": "#ruby:stages"}"##,
+        )
+        .unwrap();
+        assert_eq!(
+            content.blocks[0].keep_block_entity_from.as_deref(),
+            Some("ruby:stages")
+        );
+        for bad in ["ruby:stages", "#stages", "#ruby:BAD", "#ruby:", "#:stages"] {
+            let json =
+                format!(r#"{{"template": "minecraft:hopper", "keep_block_entity_from": "{bad}"}}"#);
+            let e = block(&json).unwrap_err();
+            assert!(e.contains("keep_block_entity_from"), "{bad}: {e}");
+        }
+        let mut declared = Content::declared("ruby");
+        declared
+            .declare(
+                &[Block {
+                    id: "ruby:stage".into(),
+                    template: "minecraft:hopper".into(),
+                    keep_block_entity_from: Some("ruby:stages".into()),
+                    ..Block::default()
+                }],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            declared.blocks[0].keep_block_entity_from.as_deref(),
+            Some("ruby:stages")
+        );
+    }
+
+    #[test]
     fn content_only_mod_round_trips() {
         let files: &[(&str, &[u8])] = &[
             ("data/ruby/sunrise/block/ruby_block.json", BLOCK),
@@ -3555,6 +3626,7 @@ capabilities = ["registries"]
                 components: BTreeMap::new(),
                 suspicious_stew_effects: None,
                 connects_to: None,
+                keep_block_entity_from: None,
                 thickness: None,
                 wood_type: None,
                 wall_block: None,

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use sunrise_core::equipment_slot::EquipmentSlot;
 use sunrise_core::identifier::Identifier;
-use sunrise_core::nbt::{Compound, Tag};
+use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_game_data::tags::TagGeneration;
 use sunrise_world::loot::access::{
     LootEntityFacts, LootError, LootItems, LootRegistries, LootRootModifier, LootSequences,
@@ -33,6 +33,52 @@ const CONTAINER_SLOTS: i32 = 256;
 /// The candidate for a resident stack, for callers outside this crate that hold an `ItemStack`.
 pub fn stack_candidate(stack: ItemStack) -> LootCandidate {
     LootCandidate::from_stack(stack)
+}
+
+/// Rebuild an engine stack from a registered slot copy, keeping damage and the component patch.
+pub fn stack_from_slot_copy(
+    copy: &sunrise_world::loot::access::RegisteredSlotCopy,
+) -> Result<ItemStack, LootError> {
+    let count = u32::try_from(copy.count).map_err(|_| {
+        LootError::Registered(format!(
+            "slot source count {} is not a stack count",
+            copy.count
+        ))
+    })?;
+    let mut stack = ItemStack::new(copy.item.as_str(), count);
+    stack.damage = u32::try_from(copy.damage).map_err(|_| {
+        LootError::Registered(format!("slot source damage {} is negative", copy.damage))
+    })?;
+    if let Some(patch) = &copy.components {
+        let (decoded_damage, extra) = crate::item_data::decode_components_compound(patch);
+        stack.extra = extra;
+        let named_damage = patch.contains_key(&JavaString::from("minecraft:damage"))
+            || patch.contains_key(&JavaString::from("!minecraft:damage"));
+        if named_damage {
+            stack.damage = decoded_damage;
+        }
+    }
+    Ok(stack)
+}
+
+/// A registered slot copy as a slot holds it: air and zero counts are empty, and a count above
+/// the stack's own maximum is refused.
+pub fn slot_from_copy(
+    copy: &sunrise_world::loot::access::RegisteredSlotCopy,
+    items: &Items,
+) -> Result<Option<ItemStack>, LootError> {
+    if copy.count == 0 || copy.item == AIR {
+        return Ok(None);
+    }
+    let stack = stack_from_slot_copy(copy)?;
+    let maximum = stack.max_stack_size(items.get(&stack.item));
+    if stack.count > maximum {
+        return Err(LootError::Registered(format!(
+            "slot source count {} of {} is above its maximum stack size {maximum}",
+            stack.count, stack.item
+        )));
+    }
+    Ok(Some(stack))
 }
 
 /// A root modifier's live output list, owned so a `&mut dyn LootListAccess` can downcast to it.
@@ -627,6 +673,14 @@ impl<'a> LootItems for ItemCaps<'a> {
     }
 
     /// A fresh candidate carrying everything the view reads.
+    fn from_slot_copy(
+        &self,
+        copy: &sunrise_world::loot::access::RegisteredSlotCopy,
+    ) -> Result<LootCandidate, LootError> {
+        Ok(LootCandidate::from_stack(stack_from_slot_copy(copy)?))
+    }
+
+    /// A fresh candidate carrying everything the view reads.
     fn from_view(&self, view: &dyn LootStackAccess) -> Result<LootCandidate, LootError> {
         let mut c = LootCandidate::from_item(view.item_id(), view.count());
         c.set_components(view.components().to_vec());
@@ -730,6 +784,31 @@ mod tests {
     use super::*;
     use sunrise_core::random::LegacyRandom;
     use sunrise_game_data::tags::TagSources;
+
+    #[test]
+    fn slot_copies_empty_or_refuse_what_no_slot_holds() {
+        let items = Items::for_tests(Default::default());
+        let copy = |item: &str, count, damage| sunrise_world::loot::access::RegisteredSlotCopy {
+            item: item.into(),
+            count,
+            damage,
+            components: Some(Compound::from([(
+                "minecraft:max_stack_size".into(),
+                Tag::Int(16),
+            )])),
+        };
+        let stick = "minecraft:stick";
+        assert!(slot_from_copy(&copy(AIR, 5, 0), &items).unwrap().is_none());
+        assert!(
+            slot_from_copy(&copy(stick, 0, 0), &items)
+                .unwrap()
+                .is_none()
+        );
+        let full = slot_from_copy(&copy(stick, 16, 0), &items).unwrap();
+        assert_eq!(full.map(|stack| stack.count), Some(16));
+        assert!(slot_from_copy(&copy(stick, 17, 0), &items).is_err());
+        assert!(slot_from_copy(&copy(stick, 1, -1), &items).is_err());
+    }
 
     /// Without `options` the enchant functions draw from the whole registry in `Identifier` order,
     /// a pack's entries sorted in by path and those outside `#in_enchanting_table` included.

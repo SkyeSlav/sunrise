@@ -174,9 +174,13 @@ pub trait ClientViewClientHost {
     /// Side: client.
     /// Whether the server tracks any waypoint for this client
     /// (`ClientWaypointManager.hasWaypoints`), the waypoints the locator bar draws. The HUD's
-    /// contextual bar reads the same fact. Which bar the HUD shows is not exposed: vanilla's
-    /// `Hud.nextContextualInfoState` is private.
+    /// contextual bar reads the same fact. Which bar the HUD shows is
+    /// [`Self::current_contextual_bar`].
     fn has_waypoints(&self) -> bool;
+    /// Which contextual bar the HUD shows above the hotbar now (`Hud.nextContextualInfoState`): the jump bar while a controlled jumpable mount charges, recharges, or is ridden with no tracked waypoints, else the experience bar while experience changed in the last 100 ticks, else the locator bar while the server tracks waypoints, else the experience bar in survival and adventure, else `Empty`; `Empty` outside a client world, and this reports the choice the `minecraft:contextual_info_bar` layer body branches on, not whether the HUD is drawn (F1 and visibility gates still apply). Side: client.
+    fn current_contextual_bar(&self) -> ContextualBar {
+        ContextualBar::Empty
+    }
     /// Side: client.
     /// The ticks left before the local player's next block starts breaking
     /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks or creative's instant break

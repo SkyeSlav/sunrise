@@ -104,6 +104,16 @@
     "category": "set-once socket",
     "reason": "Frozen sorted list of custom component IDs registered with per_stack_instance_identity, installed once during register_components so mod_api::ItemStack::split strips them on a partial split."
   },
+  "item/shared_component.rs::SHARED_COMPONENTS": {
+    "type": "OnceLock<Vec<ComponentId>>",
+    "category": "set-once socket",
+    "reason": "Frozen sorted list of custom component IDs registered with shared_value, installed once during register_components so that setting or reading one on a stack makes a shared value."
+  },
+  "item/shared_component.rs::TEST_SHARED": {
+    "type": "std::cell::RefCell<Option<Vec<ComponentId>>>",
+    "category": "test-support",
+    "reason": "Per-thread stand-in for SHARED_COMPONENTS while with_shared_components runs a test."
+  },
   "parts/attachment_types.rs::attachment_sync_projection::COMPONENTS": {
     "type": "std::cell::RefCell<[String;2]>",
     "category": "scratch buffer",
@@ -118,6 +128,11 @@
     "type": "RefCell<Option<ListenScope>>",
     "category": "Parts lookup table",
     "reason": "Per-thread listen snapshot a tick phase's worker answers routing questions from, in force only for the phase's work."
+  },
+  "parts/blocks.rs::LISTEN_SCOPES": {
+    "type": "AtomicUsize",
+    "category": "Parts lookup table",
+    "reason": "Count of active per-thread ListenScope guards across all threads so callers skip the thread-local lookup when no tick-phase worker scope is in force."
   },
   "parts/datapack_registries.rs::PROCESS_DECLARATIONS": {
     "type": "OnceLock<Vec<DatapackRegistryDeclaration>>",

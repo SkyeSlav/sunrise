@@ -68,6 +68,23 @@ impl ClientGame<'_> {
             self.experience_recent(lp),
         )
     }
+    /// `Hud.nextContextualInfoState` as a mod reads it:
+    /// `Empty` outside a client world.
+    pub(in crate::game) fn current_contextual_bar(
+        &self,
+        lp: &crate::game::ClientTurn,
+    ) -> mod_api::ContextualBar {
+        use sunrise_client::locator_bar::ContextualBar as Bar;
+        if !self.common.native_window() || lp.common.pl.player.is_none() {
+            return mod_api::ContextualBar::Empty;
+        }
+        match self.contextual_bar(lp) {
+            Bar::Empty => mod_api::ContextualBar::Empty,
+            Bar::Experience => mod_api::ContextualBar::Experience,
+            Bar::Locator => mod_api::ContextualBar::Locator,
+            Bar::JumpableVehicle => mod_api::ContextualBar::JumpableVehicle,
+        }
+    }
     /// `LocalPlayer.jumpableVehicle` as a handle: the mount whose jump bar `contextual_bar` shows.
     pub(in crate::game) fn jumpable_vehicle(
         &self,

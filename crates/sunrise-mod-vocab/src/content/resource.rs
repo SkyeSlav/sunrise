@@ -218,10 +218,8 @@ impl ItemResource {
                 .map(crate::item::item_stack::unsigned_tag);
         }
         self.0
-            .components()?
-            .as_nbt()
-            .get(&JavaString::from(id.as_str()))
-            .cloned()
+            .component_value(id.as_str())
+            .map(std::borrow::Cow::into_owned)
     }
     /// This item's value of component `id` (`ItemResource.get`): its own, else the item's default
     /// (`host.item_default_component`), none where it has the component removed or the item
@@ -230,13 +228,13 @@ impl ItemResource {
         self.value_id(host, id.as_str())
     }
     pub(crate) fn value_id(&self, host: &dyn Host, id: &str) -> Option<Tag> {
-        if let Some(patch) = self.0.components().map(|patch| patch.as_nbt()) {
-            if let Some(own) = patch.get(&JavaString::from(id)) {
-                return Some(own.clone());
-            }
-            if patch.contains_key(&JavaString::from(format!("!{id}").as_str())) {
-                return None;
-            }
+        if let Some(own) = self.0.component_value(id) {
+            return Some(own.into_owned());
+        }
+        if let Some(patch) = self.0.components().map(|patch| patch.as_nbt())
+            && patch.contains_key(&JavaString::from(format!("!{id}").as_str()))
+        {
+            return None;
         }
         if id == "minecraft:damage"
             && let Some(damage) = self.0.damage_component()
@@ -553,12 +551,13 @@ impl PartialEq for ItemResource {
 impl Eq for ItemResource {}
 
 /// By what [`PartialEq`] compares: the item, its damage and its component patch, so a resource
-/// keys a map (a store's kinds) without a count ever entering the key.
+/// keys a map (a store's kinds) without a count ever entering the key. Shared component values are
+/// compared but not hashed, so changing one in place never loses a map's entry.
 impl std::hash::Hash for ItemResource {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.item().hash(state);
         self.0.damage_component().hash(state);
-        self.0.components().map(|c| c.as_nbt()).hash(state);
+        self.0.components().map(|c| c.unshared_nbt()).hash(state);
     }
 }
 
@@ -566,6 +565,16 @@ impl fmt::Debug for ItemResource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("ItemResource").field(&self.0.item()).finish()
     }
+}
+
+/// A handler's signed read narrowed for a Java int query.
+pub(crate) fn read_as_int(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// A handler's signed read bounded for an unsigned stack count or a single transfer.
+pub(crate) fn transfer_amount(value: i64) -> u32 {
+    value.clamp(0, i64::from(u32::MAX)) as u32
 }
 
 /// The contents of one holder (a block entity as one side reaches it, an item where it lives),
@@ -619,20 +628,17 @@ pub trait ResourceHandler<R> {
     }
     /// What index `index` holds, if anything.
     fn resource(&self, host: &mut dyn ServerHost, index: usize) -> Option<R>;
-    /// How much of it.
-    fn amount(&self, host: &mut dyn ServerHost, index: usize) -> u32;
-    /// The amount as a signed int, capped at `i32::MAX` (`getAmountAsInt`).
+    /// How much of it (`getAmountAsLong`; `i64::MAX` when unbounded).
+    fn amount(&self, host: &mut dyn ServerHost, index: usize) -> i64;
+    /// The amount clamped to the signed int range (`getAmountAsInt`).
     fn amount_int(&self, host: &mut dyn ServerHost, index: usize) -> i32 {
-        self.amount(host, index).min(i32::MAX as u32) as i32
+        read_as_int(self.amount(host, index))
     }
-    /// How much of `resource` index `index` can hold, regardless of what it holds now
-    /// (`getCapacityAsLong`). Pass `None` for the index's general capacity. Use `u32::MAX`
-    /// when that general limit is unknown, and 0 when the index can hold nothing. Capacity
-    /// is not free space or permission to insert: contents and access rules can still refuse it.
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> u32;
-    /// The capacity as a signed int, capped at `i32::MAX` (`getCapacityAsInt`).
+    /// Capacity for `resource` (`getCapacityAsLong`; `None` general, `i64::MAX` unbounded, not free space).
+    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> i64;
+    /// The capacity clamped to the signed int range (`getCapacityAsInt`).
     fn capacity_int(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> i32 {
-        self.capacity(host, index, resource).min(i32::MAX as u32) as i32
+        read_as_int(self.capacity(host, index, resource))
     }
     /// Whether `resource` may go in index `index` at all (`isValid`). The default uses capacity;
     /// a handler with separate acceptance rules overrides this and enforces them in `insert_at`.

@@ -9,6 +9,7 @@ use sunrise_core::nbt::{Compound, JavaString, Tag};
 use sunrise_game_data::text::Text;
 use sunrise_gameplay_common::game::native_entity_base::owned;
 use sunrise_gameplay_common::game::potions_common::area_effect_cloud_to_nbt;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 #[allow(unused_imports)]
 use sunrise_level::containers::BlockEntity;
 #[allow(unused_imports)]
@@ -187,6 +188,23 @@ impl crate::game::ServerGame<'_> {
         // `TypedEntityData.loadInto`). `sunrise:finalize` is worldgen's, and
         // `Game::load_mob` would run the finalize it asks for on the next load.
         strip_finalize_tree(&mut tag);
+        let kind = self.target_type(lp, t);
+        // What the write left alone is not read anew from here, though a mod it names be away.
+        let old = self
+            .names_an_absent_mod(&tag)
+            .then(|| self.entity_tag_in_level(lp, t, false))
+            .flatten();
+        self.settle_entity_items(&kind, &mut tag, &|name, given| match old
+            .as_ref()
+            .and_then(|old| old.get(name))
+        {
+            Some(Tag::List(stacks)) => stacks.contains(given),
+            Some(Tag::Compound(slots)) if name == "equipment" => {
+                slots.iter().any(|(_, stack)| stack == given)
+            }
+            Some(stack) => stack == given,
+            None => false,
+        });
         // `Entity.load`'s `setPos` moves the entity in its section storage like any other write.
         let before = self.target_position(lp, t);
         // Entity.load does not read Passengers: the live riders stay, and the
@@ -425,9 +443,15 @@ impl crate::game::ServerGame<'_> {
             }
             Target::Item(id) => {
                 let at = entity_nbt::position(&tag).ok_or_else(stale)?;
-                let mut new =
+                let Some(mut new) =
                     entity_nbt::item_entity_from_nbt(&tag, at, 0.0, self.common.res.items())
-                        .ok_or_else(stale)?;
+                else {
+                    // `ItemEntity.readAdditionalSaveData` discards one without a stack.
+                    if let Some(key) = entity_key(lp, id) {
+                        self.discard_item_body(lp, key, "discarded");
+                    }
+                    return Ok(());
+                };
                 if let Some(key) = entity_key(lp, id)
                     && let Some(slot) = lp.common.lv.bodies.items.get_mut(key)
                 {
@@ -1645,8 +1669,10 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         let name = self.common.data_block_name(&lp.common, pos);
-        let before =
-            sunrise_sim::save::block_entity_encode::encode(key, e, &name, self.common.res.items());
+        // Compared as they are: the encoder cache could answer the old value for the new one.
+        let before = encoding_live(|| {
+            sunrise_sim::save::block_entity_encode::encode(key, e, &name, self.common.res.items())
+        });
         if let Tag::Compound(c) = &mut tag {
             for k in ["id", "x", "y", "z"] {
                 if let Some(v) = before.get(k) {
@@ -1661,12 +1687,14 @@ impl crate::game::ServerGame<'_> {
             return false;
         };
         let rolled = self.take_loot_table(lp, key, &tag, &mut new);
-        let after = sunrise_sim::save::block_entity_encode::encode(
-            key,
-            &new,
-            &name,
-            self.common.res.items(),
-        );
+        let after = encoding_live(|| {
+            sunrise_sim::save::block_entity_encode::encode(
+                key,
+                &new,
+                &name,
+                self.common.res.items(),
+            )
+        });
         if let (BlockEntity::Mod(entity), Tag::Compound(c)) = (&new, &mut tag)
             && !entity.lockable()
         {
@@ -1908,6 +1936,7 @@ mod drop_chances_tests;
 #[path = "data/fire_tests_server.rs"]
 pub mod fire_tests;
 
+use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
 use sunrise_gameplay_common::game::tables::GameItems as _;
 
 use sunrise_gameplay_common::game::entity_sections::EntitySectionsGameExt1 as _;

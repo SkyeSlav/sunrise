@@ -35,6 +35,41 @@ pub fn declared(manifest: &Manifest) -> bool {
             .is_some_and(|native| !native.mixin.is_empty() || !native.r#loop.is_empty())
 }
 
+fn mixin_id(target: &str) -> String {
+    format!("{PREFIX}fn:{target}")
+}
+
+fn loop_id(name: &str) -> String {
+    format!("{PREFIX}loop:{name}")
+}
+
+fn internal_id(path: &str, kind: Option<&str>) -> String {
+    format!("{PREFIX}internal:{}:{path}", kind.unwrap_or("any"))
+}
+
+/// The declared game-code items that have no fingerprint in the pinned build.
+pub fn missing_fingerprints<'a>(
+    manifest: &Manifest,
+    recorded: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let recorded: std::collections::BTreeSet<_> = recorded.into_iter().collect();
+    let mixins = manifest.native.iter().flat_map(|native| &native.mixin);
+    let loops = manifest.native.iter().flat_map(|native| &native.r#loop);
+    mixins
+        .map(|row| mixin_id(&row.target))
+        .chain(loops.map(|row| loop_id(&row.name)))
+        .chain(
+            manifest
+                .internals
+                .iter()
+                .map(|row| internal_id(&row.path, row.kind.as_deref())),
+        )
+        .filter(|id| !recorded.contains(id.as_str()))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// A declared piece of game code in one build.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Now {
@@ -216,9 +251,14 @@ pub struct Data {
 impl Data {
     /// Read and validate all build-data files for `build` before issuing fit verdicts.
     pub fn read(dir: &Path, build: &str) -> Result<Self, ReadError> {
-        let index = function_index(dir, build);
-        let internals = published_internals(dir, build);
-        let loops = published_loops(dir, build);
+        Self::read_slices(dir, dir, build)
+    }
+
+    /// Read build data from the verified SDK slices that native check already prepared.
+    pub fn read_slices(api: &Path, engine: &Path, build: &str) -> Result<Self, ReadError> {
+        let index = function_index(engine, build);
+        let internals = published_internals(api, build);
+        let loops = published_loops(api, build);
         // A schema we do not read does not hide missing files, corrupt data, or a wrong build.
         match (index, internals, loops) {
             (Ok(index), Ok(internals), Ok(loops)) => Ok(Self {
@@ -250,7 +290,7 @@ impl Data {
         let mut entries = Vec::new();
         for row in mixins {
             entries.push((
-                format!("{PREFIX}fn:{}", row.target),
+                mixin_id(&row.target),
                 if let Some(refused) = self.mixin_refusal(&row.target) {
                     Now::Refused {
                         code: refused.code.name(),
@@ -295,7 +335,7 @@ impl Data {
                     }
                 }
             };
-            entries.push((format!("{PREFIX}loop:{}", row.name), now));
+            entries.push((loop_id(&row.name), now));
         }
         for declared in &manifest.internals {
             let found = internals::resolve(
@@ -306,11 +346,7 @@ impl Data {
             );
             // The id is what the mod declares, so a record is found again whatever the item became;
             // the kind it resolved to is part of the fingerprint.
-            let id = format!(
-                "{PREFIX}internal:{}:{}",
-                declared.kind.as_deref().unwrap_or("any"),
-                declared.path
-            );
+            let id = internal_id(&declared.path, declared.kind.as_deref());
             let now = match found {
                 Err(_) => Now::Gone,
                 Ok(internal) => match internal.kind.as_str() {

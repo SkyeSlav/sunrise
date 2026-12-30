@@ -7,8 +7,11 @@ use crate::{
     enchant::Enchantments,
     items::{ItemStack, Items},
 };
-use sunrise_core::random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash};
-use sunrise_world::loot::PackOverlay;
+use sunrise_core::{
+    mth,
+    random::{RandomSource, XoroshiroRandom, mix_stafford13, seed_from_hash},
+};
+use sunrise_world::loot::{PackOverlay, number::int_value};
 mod loot;
 mod offer;
 pub use loot::{
@@ -617,22 +620,19 @@ pub struct TradeContext<'a> {
     pub variant: &'a str,
     pub loot: &'a dyn TradeLoot,
 }
+/// A whole number as `Codec.INT` reads it: any JSON number, by its `intValue()`.
+fn codec_int(v: &Value) -> Option<i32> {
+    v.as_number().map(|n| int_value(n) as i32)
+}
 fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
     match v {
-        Value::Number(n) => n.as_i64().unwrap_or(0) as i32,
+        Value::Number(n) => int_value(n) as i32,
         Value::Object(o) => match o.get("type").and_then(Value::as_str).unwrap_or("") {
             "minecraft:uniform" => {
-                let (min, max) = (
-                    o["min"].as_i64().unwrap_or(0) as i32,
-                    o["max"].as_i64().unwrap_or(0) as i32,
-                );
-                if min >= max {
-                    min
-                } else {
-                    min + random.next_int_bound(max - min + 1).unwrap_or(0)
-                }
+                let min = int_provider(&o["min"], random);
+                let max = int_provider(&o["max"], random);
+                mth::next_int_between(random, min, max).unwrap_or(min)
             }
-            "minecraft:constant" => o["value"].as_i64().unwrap_or(0) as i32,
             // Sum: inputs in order, summed in a long and clamped.
             "minecraft:add" => {
                 let mut total = 0i64;
@@ -646,7 +646,7 @@ fn int_provider<R: RandomSource>(v: &Value, random: &mut R) -> i32 {
                 let p = float_provider(&o["p"], random);
                 (0..n).filter(|_| random.next_float() < p).count() as i32
             }
-            _ => o.get("value").and_then(Value::as_i64).unwrap_or(0) as i32,
+            _ => o.get("value").and_then(codec_int).unwrap_or(0),
         },
         _ => 0,
     }
@@ -702,10 +702,12 @@ impl Trades {
             return None;
         }
         let gives = &t["gives"];
-        let given = ItemStack::new(
-            gives["id"].as_str()?,
-            gives["count"].as_u64().unwrap_or(1) as u32,
-        );
+        // ItemStackTemplate.MAP_CODEC refuses a count outside 1..=99.
+        let count = match gives.get("count") {
+            Some(v) => codec_int(v).filter(|n| (1..=99).contains(n))?,
+            None => 1,
+        };
+        let given = ItemStack::new(gives["id"].as_str()?, count as u32);
         let (result, mut additional) = self.modified(ops, id, given, random)?;
         if let Some(Value::String(tag)) = t.get("double_trade_price_enchantments")
             && result
@@ -1091,6 +1093,92 @@ mod tests {
                 .iter()
                 .all(|o| o.max_uses == 12 && (o.price_multiplier - 0.2).abs() < 1e-6)
         );
+    }
+
+    /// `Codec.INT` takes any JSON number by its `intValue()`, so a trade file may write
+    /// its whole numbers as floats: `2.0` is 2 and a fraction is cut toward zero.
+    #[test]
+    fn trade_files_read_whole_numbers_like_codec_int() {
+        let offers = |amount: &str, trade: &str| {
+            let root = tempfile::tempdir().unwrap();
+            for (path, text) in [
+                ("villager_trade/a.json", trade.to_owned()),
+                (
+                    "trade_set/s.json",
+                    format!(r#"{{"trades":["t:a"],"allow_duplicates":true,"amount":{amount}}}"#),
+                ),
+            ] {
+                let path = root.path().join("data/t").join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let trades = Trades::load(root.path(), &PackOverlay::NONE).unwrap();
+            let items = items();
+            let enchantments = crate::enchant::tests::sample();
+            let loot = DetachedLoot::new(&items, &trades, [0.0; 3]).unwrap();
+            let ctx = TradeContext {
+                items: &items,
+                enchantments: &enchantments,
+                variant: "minecraft:plains",
+                loot: &loot,
+            };
+            trades
+                .offers_from_set(&ctx, "t:s", &mut sequence_random(1, "x"))
+                .iter()
+                .map(|o| {
+                    [
+                        o.base_cost_a.stack.count as i32,
+                        o.cost_b.as_ref().map_or(0, |b| b.stack.count as i32),
+                        o.result.count as i32,
+                        o.max_uses,
+                        o.xp,
+                    ]
+                })
+                .collect::<Vec<_>>()
+        };
+        let trade = |n: [&str; 5]| {
+            format!(
+                r#"{{"wants":{{"id":"minecraft:emerald","count":{}}},"additional_wants":{{"id":"minecraft:book","count":{}}},"gives":{{"id":"minecraft:stick","count":{}}},"max_uses":{},"xp":{}}}"#,
+                n[0], n[1], n[2], n[3], n[4]
+            )
+        };
+        let whole = trade(["5.0", "6.0", "4.0", "12.0", "3.0"]);
+        assert_eq!(offers("2.0", &whole), [[5, 6, 4, 12, 3]; 2]);
+        let cut = trade(["5.9", "6.5", "4.5", "12.99", "3.5"]);
+        assert_eq!(offers("2.5", &cut), [[5, 6, 4, 12, 3]; 2]);
+        assert_eq!(offers("0.9", &whole).len(), 0);
+        assert_eq!(offers("-2.5", &whole).len(), 0);
+        // Java narrows a number past the int range to its low 32 bits.
+        assert_eq!(offers("4294967298", &whole).len(), 2);
+        // A uniform count, a constant one and the floors of `max_uses` and `xp`.
+        let provided = trade([
+            r#"{"type":"minecraft:uniform","min":7.0,"max":7.9}"#,
+            r#"{"type":"minecraft:constant","value":2.5}"#,
+            "99.9",
+            "-1.5",
+            "-0.5",
+        ]);
+        let two = r#"{"type":"minecraft:uniform","min":2.0,"max":{"type":"minecraft:constant","value":2.5}}"#;
+        assert_eq!(offers(two, &provided), [[7, 2, 99, 1, 0]; 2]);
+        // The result's count must be 1 to 99 once it is read.
+        for refused in ["0", "0.9", "-1", "100.0"] {
+            let trade = trade(["1", "1", refused, "1", "1"]);
+            assert_eq!(offers("1", &trade).len(), 0, "count {refused}");
+        }
+    }
+
+    /// Float-written bounds draw exactly as their whole numbers do.
+    #[test]
+    fn uniform_trade_numbers_draw_the_same_for_float_bounds() {
+        let read = |spec: Value| {
+            let mut random = sequence_random(7, "x");
+            let drawn: Vec<i32> = (0..32).map(|_| int_provider(&spec, &mut random)).collect();
+            (drawn, random.next_long())
+        };
+        let whole = read(json!({"type":"minecraft:uniform","min":-3,"max":9}));
+        let float = read(json!({"type":"minecraft:uniform","min":-3.7,"max":9.0}));
+        assert!(whole.0.iter().any(|n| *n != whole.0[0]));
+        assert_eq!(whole, float);
     }
 
     #[test]

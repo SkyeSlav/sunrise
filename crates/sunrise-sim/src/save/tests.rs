@@ -65,12 +65,12 @@ fn saved_preset_editor_stems_supply_shapes_and_facts_below_pack_stems() {
 
 #[test]
 fn an_ender_chest_saves_none_of_the_players_items() {
-    use crate::containers::BlockEntity;
+    use crate::containers::{BlockEntity, ItemContainer, ItemContainerKind};
     let mut slots = vec![None; 27];
     slots[0] = Some(crate::items::ItemStack::new("minecraft:diamond", 3));
     let chest = super::block_entity_encode::encode(
         (1, 2, 3),
-        &BlockEntity::Chest(slots.clone()),
+        &BlockEntity::Chest(slots.clone().into()),
         "minecraft:chest",
         &Default::default(),
     );
@@ -80,7 +80,10 @@ fn an_ender_chest_saves_none_of_the_players_items() {
     );
     let ender = super::block_entity_encode::encode(
         (1, 2, 3),
-        &BlockEntity::Chest(slots),
+        &BlockEntity::Chest(ItemContainer {
+            kind: ItemContainerKind::EnderChest,
+            items: slots,
+        }),
         "minecraft:ender_chest",
         &Default::default(),
     );
@@ -712,9 +715,10 @@ fn chunk_attachments_survive_save_and_load() {
     let pos = (33, 64, 50);
     let chest = assets.registry.default_state("minecraft:chest").unwrap();
     chunk.set(1, 64, 2, chest.0);
-    chunk
-        .block_entities
-        .push((pos, crate::containers::BlockEntity::Chest(vec![None; 27])));
+    chunk.block_entities.push((
+        pos,
+        crate::containers::BlockEntity::Chest(vec![None; 27].into()),
+    ));
     extras.block_entity_attachments.push((pos, block_data));
     chunk.saved = Some(Arc::new(extras));
     let saved = encode(&chunk, assets.registry, &biomes, &Default::default());
@@ -760,7 +764,7 @@ fn unopened_pending_containers_save_their_loot_table() {
     chunk.set(1, 64, 2, chest.0);
     chunk.block_entities.push((
         (1, 64, 2),
-        crate::containers::BlockEntity::Chest(slots.clone()),
+        crate::containers::BlockEntity::Chest(slots.clone().into()),
     ));
     let pending = PendingContainerLoot {
         table: string("minecraft:chests/simple_dungeon"),
@@ -1020,7 +1024,7 @@ fn save_batch_preserves_order_coordinates_and_ownership() {
     for x in [i32::MIN, -17, -16, -1, 0, 15, 16, i32::MAX] {
         for z in [-17, -16, -1, 0, 15, 16] {
             let p = (x, 64, z);
-            entities.insert(p, BlockEntity::Chest(vec![None; 27]));
+            entities.insert(p, BlockEntity::Chest(vec![None; 27].into()));
             names.insert(p, string(&format!("container {x},{z}")));
         }
     }
@@ -1029,7 +1033,7 @@ fn save_batch_preserves_order_coordinates_and_ownership() {
     let mut source = Chunk::empty(-1, -1);
     source
         .block_entities
-        .push(((99, 0, 99), BlockEntity::Chest(vec![])));
+        .push(((99, 0, 99), BlockEntity::Chest(vec![].into())));
     source.block_names.push(((99, 0, 99), string("stale")));
     source.saved = Some(Arc::new(ChunkExtras::default()));
     let source = Arc::new(source);
@@ -1878,6 +1882,47 @@ fn invalid_container_loot_tables_leave_saved_items_intact() {
     }
 }
 
+/// `BlockEntity.saveWithFullMetadata` and `loadStatic`: a container is saved and loaded by its own
+/// type under a block whose template is another container's.
+#[test]
+fn a_kept_container_saves_its_own_type_under_another_types_template() {
+    use crate::{
+        block_entity_types::{BlockEntityTypes, scope},
+        containers::{BlockEntity, ItemContainer, ItemContainerKind},
+    };
+    const CRATE: &str = "test:crate";
+    let kinds = [
+        ItemContainerKind::Chest,
+        ItemContainerKind::Barrel,
+        ItemContainerKind::TrappedChest,
+    ];
+    let mut types = BlockEntityTypes::new(
+        [].into(),
+        kinds.map(|kind| kind.type_id().to_owned()).into(),
+        [],
+    );
+    let trapped = "minecraft:trapped_chest";
+    types.template(CRATE.into(), trapped.into(), trapped.into());
+    for kind in kinds {
+        types.add_valid(CRATE, kind.type_id()).unwrap();
+    }
+    let _types = scope(types);
+    for kind in kinds {
+        let mut kept = ItemContainer::empty(kind);
+        kept[3] = Some(crate::items::ItemStack::new("minecraft:diamond", 7));
+        let entity = BlockEntity::Chest(kept.clone());
+        assert!(entity.fits(CRATE), "{kind:?}");
+        let tag = block_entity_encode::encode((1, 64, 2), &entity, CRATE, &Default::default());
+        assert_eq!(tag.get("id"), Some(&Tag::String(kind.type_id().into())));
+        let (at, loaded) = decode_block_entity_for_block(&tag, CRATE, &Default::default()).unwrap();
+        assert_eq!(at, (1, 64, 2));
+        assert!(
+            matches!(&loaded, BlockEntity::Chest(container) if *container == kept),
+            "{kind:?}: {loaded:?}"
+        );
+    }
+}
+
 /// `LockCode`: a chest's `lock` is not in Sunrise's model, so `data get`
 /// takes it from the tag the block entity was loaded (or set) with.
 #[test]
@@ -2557,7 +2602,7 @@ fn mod_block_entity_item_slots_round_trip_as_unsigned_bytes() {
     chest_slots[1] = Some(dirt);
     let chest = block_entity_encode::encode(
         pos,
-        &BlockEntity::Chest(chest_slots),
+        &BlockEntity::Chest(chest_slots.into()),
         "minecraft:chest",
         &Default::default(),
     );
@@ -4739,7 +4784,7 @@ fn a_block_entity_attachment_encode_failure_skips_only_that_key_and_saves_the_ch
         chunk.set(1, 64, 1, chest.0);
         chunk.block_entities.push((
             (1, 64, 1),
-            crate::containers::BlockEntity::Chest(vec![None; 27]),
+            crate::containers::BlockEntity::Chest(vec![None; 27].into()),
         ));
         chunk.saved = Some(Arc::new(ChunkExtras {
             attachments: make_map(chunk_value, 1, Holder::Chunk([0, 0]), &never),
@@ -5685,6 +5730,65 @@ fn a_legacy_top_level_inventory_migrates_to_the_declared_path_through_a_chunk_sa
         reloaded.items[1],
         Some(ItemStack::new("minecraft:gold_ingot", 5))
     );
+}
+
+/// A slot's cached component whose key stays the same is saved with its new value, not with the one the chunk was loaded with.
+#[test]
+fn a_chunk_save_writes_a_changed_value_of_an_equal_encoder_cache_key() {
+    use crate::{containers::BlockEntity, items::Items};
+    use mod_api::EncodingKey;
+    use sunrise_items::item_data::encoder_cache::with_cached_encodings_for_tests;
+    const ENGINE: &str = "test:engine";
+    let _declared = DeclaredContainer::new(9, &[]);
+    let (reg, biomes) = loot_tests::fixture();
+    let chest = reg.default_state("minecraft:chest").unwrap();
+    let source = sunrise_core::nbt::parse_snbt(
+        r#"{id:"test:machine",x:1,y:64,z:2,Items:[{Slot:0b,id:"minecraft:stone",count:1,components:{"test:engine":{serial:1,energy:10}}}]}"#,
+    )
+    .unwrap()
+    .0;
+    // A chunk as loading it leaves it, with its saved block entity as the source.
+    let open = |saved: Tag| {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(1, 64, 2, chest.0);
+        let (pos, entity) = decode_block_entity(&saved, &Default::default()).unwrap();
+        chunk.block_entities.push((pos, entity));
+        chunk.saved = Some(Arc::new(ChunkExtras {
+            block_entity_sources: vec![(pos, saved)],
+            ..ChunkExtras::default()
+        }));
+        chunk
+    };
+    // Each opened world has an encoder cache of its own.
+    let save_and_reopen = |chunk: &Chunk| {
+        let items = Items::default();
+        let shape = LevelShape::OVERWORLD;
+        let saved = encode_with(chunk, &reg, &biomes, None, shape, &items);
+        let Some(Tag::List(list)) = saved.tag.get("block_entities") else {
+            panic!("no block entities");
+        };
+        open(list[0].clone())
+    };
+    fn slot(chunk: &mut Chunk) -> &mut Option<crate::items::ItemStack> {
+        match &mut chunk.block_entities[0].1 {
+            BlockEntity::Mod(machine) => machine.item_slot_mut(0),
+            _ => panic!("not a mod's"),
+        }
+    }
+    let energy = |chunk: &mut Chunk| {
+        let stack = slot(chunk).as_ref().unwrap();
+        let value = stack.data().unwrap().value(ENGINE).unwrap();
+        value.get("energy").cloned()
+    };
+    let by_serial = [(ENGINE, EncodingKey::fields(["serial"]))];
+    with_cached_encodings_for_tests(&by_serial, || {
+        let mut reopened = save_and_reopen(&open(source));
+        assert_eq!(energy(&mut reopened), Some(Tag::Int(10)));
+        let engine = Tag::compound([("serial", Tag::Int(1)), ("energy", Tag::Int(30))]);
+        let stack = slot(&mut reopened).as_mut().unwrap();
+        stack.data_mut().set_other(ENGINE, Some(engine));
+        assert_eq!(energy(&mut save_and_reopen(&reopened)), Some(Tag::Int(30)));
+    });
 }
 
 #[test]

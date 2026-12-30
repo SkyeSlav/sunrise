@@ -258,6 +258,29 @@ pub enum Origin {
     Local,
 }
 
+/// Makes a field of a component when it is written, or None to write it as it is.
+type WriteField = dyn Fn() -> Option<Value> + Send + Sync;
+
+/// What a node of the canonical source has besides its JSON.
+#[derive(Clone, Default)]
+struct Node {
+    origin: Origin,
+    write: Option<std::sync::Arc<WriteField>>,
+}
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.origin.fmt(f)
+    }
+}
+impl From<Origin> for Node {
+    fn from(origin: Origin) -> Self {
+        Self {
+            origin,
+            write: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Span {
     pub(crate) origin: Origin,
@@ -405,21 +428,23 @@ impl TextSpanScratch {
 pub struct Text {
     pub(crate) rendered: RenderedText,
     // JSON pointers identify nodes in the canonical source. Missing entries are remote.
-    origins: std::sync::Arc<BTreeMap<String, Origin>>, // LOOKUP
+    origins: std::sync::Arc<BTreeMap<String, Node>>, // LOOKUP
     source: Option<std::sync::Arc<Value>>,
 }
 // Uniform origins are shared singletons: plain text and layout leaves must not
 // allocate a provenance record per node (or even per line).
-fn remote_origins() -> std::sync::Arc<BTreeMap<String, Origin>> {
+fn remote_origins() -> std::sync::Arc<BTreeMap<String, Node>> {
     // LOOKUP
-    static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Origin>>> =
+    static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Node>>> =
         std::sync::LazyLock::new(|| std::sync::Arc::new(BTreeMap::new()));
     ORIGINS.clone()
 }
-fn local_origins() -> std::sync::Arc<BTreeMap<String, Origin>> {
+fn local_origins() -> std::sync::Arc<BTreeMap<String, Node>> {
     // LOOKUP
-    static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Origin>>> =
-        std::sync::LazyLock::new(|| std::sync::Arc::new([(String::new(), Origin::Local)].into()));
+    static ORIGINS: std::sync::LazyLock<std::sync::Arc<BTreeMap<String, Node>>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new([(String::new(), Origin::Local.into())].into())
+        });
     ORIGINS.clone()
 }
 impl Default for Text {
@@ -546,7 +571,7 @@ impl Text {
         t.origins = if args.is_empty() {
             local_origins()
         } else {
-            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]); // LOOKUP
+            let mut origins = BTreeMap::from([(String::new(), Origin::Local.into())]); // LOOKUP
             for (i, arg) in args.iter().enumerate() {
                 arg.copy_origins(&format!("/with/{i}"), &mut origins);
             }
@@ -590,7 +615,7 @@ impl Text {
         t.origins = if args.is_empty() {
             local_origins()
         } else {
-            let mut origins = BTreeMap::from([(String::new(), Origin::Local)]); // LOOKUP
+            let mut origins = BTreeMap::from([(String::new(), Origin::Local.into())]); // LOOKUP
             for (i, arg) in args.iter().enumerate() {
                 arg.copy_origins(&format!("/with/{i}"), &mut origins);
             }
@@ -806,6 +831,32 @@ impl Text {
         }
         done.pop().expect("scheduled component")
     }
+    /// [`Self::component`] as a codec writes it to a client or a save, with the fields that [`Self::written_as`] makes.
+    pub fn written_component(&self) -> Value {
+        let mut component = self.component();
+        if self.source.is_some() {
+            // ORDER-FREE: a BTreeMap, in pointer order
+            for (path, node) in self.origins.iter() {
+                if let Some(write) = &node.write
+                    && let Some(field) = component.pointer_mut(path)
+                    && let Some(written) = write()
+                {
+                    *field = written;
+                }
+            }
+        }
+        component
+    }
+    /// Have [`Self::written_component`] make the field at `pointer` with `write`, also once this text is part of another.
+    pub fn written_as(
+        mut self,
+        pointer: &str,
+        write: impl Fn() -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        let nodes = std::sync::Arc::make_mut(&mut self.origins);
+        nodes.entry(pointer.to_owned()).or_default().write = Some(std::sync::Arc::new(write));
+        self
+    }
     /// A translation argument: vanilla passes numbers as numbers, which
     /// Sunrise formats into unstyled literals.
     fn argument(&self) -> Value {
@@ -853,22 +904,26 @@ impl Text {
     /// The origin of a source node, addressed by its JSON pointer.
     pub fn node_origin(&self, pointer: &str) -> Origin {
         if self.source.is_some() {
-            self.origins.get(pointer).copied().unwrap_or_default()
+            self.origins
+                .get(pointer)
+                .map_or_else(Origin::default, |node| node.origin)
         } else {
             // Provenance queries are boundary work, never text layout work.
             let mut origins = BTreeMap::new(); // LOOKUP
             self.copy_origins("", &mut origins);
-            origins.get(pointer).copied().unwrap_or_default()
+            origins
+                .get(pointer)
+                .map_or_else(Origin::default, |node| node.origin)
         }
     }
-    fn copy_origins(&self, prefix: &str, into: &mut BTreeMap<String, Origin>) {
+    fn copy_origins(&self, prefix: &str, into: &mut BTreeMap<String, Node>) {
         let mut pending = vec![(self, prefix.to_owned())];
         while let Some((text, prefix)) = pending.pop() {
             if text.source.is_some() {
                 into.extend(
                     text.origins
                         .iter()
-                        .map(|(p, o)| (format!("{prefix}{p}"), *o)),
+                        .map(|(p, node)| (format!("{prefix}{p}"), node.clone())),
                 );
             } else {
                 for (i, span) in text.rendered.spans.iter().enumerate() {
@@ -877,7 +932,7 @@ impl Text {
                     } else {
                         format!("{prefix}/extra/{i}")
                     };
-                    into.insert(path.clone(), span.origin);
+                    into.insert(path.clone(), span.origin.into());
                     if let Some(hover) = &span.style.hover {
                         pending.push((hover, format!("{path}/hover_event/value")));
                     }
@@ -891,8 +946,8 @@ impl Text {
         };
         let mut local = FxHashSet::default(); // LOOKUP
         // ORDER-FREE: fills a lookup set
-        for (path, origin) in self.origins.iter() {
-            if *origin == Origin::Local
+        for (path, node) in self.origins.iter() {
+            if node.origin == Origin::Local
                 && let Some(node) = source.pointer(path)
             {
                 local.insert(node as *const Value);
@@ -951,7 +1006,7 @@ impl Text {
         let mut pending = vec![(value, String::new())];
         while let Some((node, path)) = pending.pop() {
             if origin(node) == Origin::Local {
-                origins.insert(path.clone(), Origin::Local);
+                origins.insert(path.clone(), Origin::Local.into());
             }
             match node {
                 Value::Object(fields) => {
@@ -1608,6 +1663,32 @@ mod tests {
             origins(kept.spans[0].style.hover.as_ref().unwrap()),
             [Origin::Remote]
         );
+    }
+
+    #[test]
+    fn a_field_written_as_another_value_follows_its_text_into_others() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static WRITES: AtomicI32 = AtomicI32::new(0);
+        let hover = json!({"action": "show_item", "id": "minecraft:stone", "components": {"a": 0}});
+        let name = Text::translate("chat.square_brackets", &[Text::literal("Stone")])
+            .with_component_fields(vec![("hover_event".into(), hover)])
+            .written_as("/hover_event/components", || {
+                Some(json!({"a": WRITES.fetch_add(1, Ordering::Relaxed) + 1}))
+            });
+        let given = Text::translate("commands.give.success.single", &[Text::literal("1"), name]);
+        let mut line = Text::literal("[12:00:00] ")
+            .append(Text::translate("chat.type.admin", &[Text::literal("Ada"), given]).italic());
+        line.push(Text::literal("!"));
+        let at = |component: &Value| {
+            component
+                .pointer("/extra/0/with/1/with/1/hover_event/components/a")
+                .cloned()
+        };
+        assert_eq!(at(&line.component()), Some(json!(0)));
+        assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+        assert_eq!(at(&line.written_component()), Some(json!(1)));
+        assert_eq!(at(&line.clone().written_component()), Some(json!(2)));
+        assert_eq!(at(&line.component()), Some(json!(0)));
     }
 
     #[test]

@@ -23,6 +23,20 @@ use sunrise_level::datapack::DataPack;
 
 /// A resource root whose `ruby` mod declares the item `ruby:gem` and one entity type `ruby:<name>` per `(name, json)`, their templates and thrown types registered for the process (bind the thrown keys once the game has resolved its registries).
 pub fn ruby_types_root(dir: &Path, types: &[(&str, &str)]) -> std::path::PathBuf {
+    let base = crate::prepared_test_root::prepared_root(&[
+        sunrise_core::prepared_test_support::SERVER_INPUTS,
+        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
+        &["gameplay-facts.json"],
+    ]);
+    ruby_types_root_from(&base, dir, types)
+}
+
+/// Installs the fixture declarations from an already prepared resource root.
+pub(in crate::game) fn ruby_types_root_from(
+    base: &Path,
+    dir: &Path,
+    types: &[(&str, &str)],
+) -> std::path::PathBuf {
     use sunrise_mod_package::{Package, content::Content};
     let path = dir.join("ruby.smod");
     let manifest = "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
@@ -46,13 +60,8 @@ pub fn ruby_types_root(dir: &Path, types: &[(&str, &str)]) -> std::path::PathBuf
         content: Content::read(&path, &package.manifest).unwrap(),
         jars: Vec::new(),
     }];
-    let base = crate::prepared_test_root::prepared_root(&[
-        sunrise_core::prepared_test_support::SERVER_INPUTS,
-        sunrise_core::prepared_test_support::WORLDGEN_INPUTS,
-        &["gameplay-facts.json"],
-    ]);
     let root =
-        sunrise_sim::mod_content::test_fixtures::resource_root_fixture(&base, dir, &mods, dir)
+        sunrise_sim::mod_content::test_fixtures::resource_root_fixture(base, dir, &mods, dir)
             .unwrap();
     let declared = sunrise_sim::mod_content::entity_types(&mods);
     assert!(sunrise_sim::lan::track::register_templates(

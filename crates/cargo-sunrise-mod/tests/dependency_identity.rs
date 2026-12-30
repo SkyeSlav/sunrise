@@ -217,7 +217,9 @@ impl mod_api::Hooks for Addon {
     fn register(&self, _: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
         assert_eq!(native::magic(), 1729);
         println!("addon registered with its library");
-        std::process::exit(0);
+        if std::env::args().any(|arg| arg == "--dedicated") {
+            std::process::exit(0);
+        }
     }
 }
 "#;

@@ -93,6 +93,11 @@ pub fn slot_write(
     }
 }
 
+/// [`EngineStack::slot_keeps`].
+pub fn slot_keeps(held: Option<&EngineStack>, stack: Option<&EngineStack>) -> bool {
+    EngineStack::slot_keeps(held, stack)
+}
+
 /// Resolve an API item to the registry's shared identity and definition.
 pub(in crate::game) fn stack_item_definition(
     item: mod_api::ItemKey,

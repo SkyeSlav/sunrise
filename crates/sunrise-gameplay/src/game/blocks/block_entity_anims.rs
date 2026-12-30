@@ -29,6 +29,43 @@ use sunrise_sim::{
 };
 
 impl ServerGame<'_> {
+    fn shulker_for_openers(
+        lp: &mut crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> &mut Shulker {
+        let generation = lp
+            .common
+            .lv
+            .world
+            .block_entities
+            .generation(&(pos[0], pos[1], pos[2]));
+        if let Some(generation) = generation
+            && lp.lv.shulker_opener_entities.get(&pos) != Some(&generation)
+        {
+            lp.lv.anims.remove_shulker(pos);
+            lp.common.lv.world.shulkers.remove(&pos);
+            lp.lv.shulker_opener_entities.insert(pos, generation);
+        }
+        lp.lv.anims.ensure_shulker(pos)
+    }
+
+    pub(in crate::game::server_side) fn stale_shulker(
+        lp: &crate::game::server_side::ServerTurn,
+        pos: [i32; 3],
+    ) -> bool {
+        lp.lv
+            .shulker_opener_entities
+            .get(&pos)
+            .is_some_and(|&known| {
+                lp.common
+                    .lv
+                    .world
+                    .block_entities
+                    .generation(&(pos[0], pos[1], pos[2]))
+                    != Some(known)
+            })
+    }
+
     /// A player opened (`open`) or closed the container at `key`: the opener
     /// count block event (`ContainerOpenersCounter` / `ShulkerBoxBlockEntity`
     /// `startOpen`/`stopOpen`) for chests, ender chests and shulker boxes,
@@ -88,7 +125,7 @@ impl ServerGame<'_> {
                 self.barrel_openers_changed(lp, key, open)
             }
             Some(Ticker::Shulker { .. }) => {
-                let shulker = lp.lv.anims.ensure_shulker(pos);
+                let shulker = Self::shulker_for_openers(lp, pos);
                 let (count, edge) = if open {
                     shulker.start_open()
                 } else {
@@ -167,7 +204,7 @@ impl ServerGame<'_> {
                 .lv
                 .lid_opener_entities
                 .get(&key)
-                .is_some_and(|known| *known != generation)
+                .is_none_or(|known| *known != generation)
             {
                 lp.lv.lid_openers.remove(&key);
             }
@@ -330,12 +367,13 @@ impl ServerGame<'_> {
         let Some(Ticker::Shulker { facing }) = self.server.be_anims.ticker(state) else {
             return true;
         };
-        let closed = lp
-            .lv
-            .anims
-            .shulkers
-            .get(&pos)
-            .is_none_or(|s| s.status == ShulkerStatus::Closed);
+        let closed = Self::stale_shulker(lp, pos)
+            || lp
+                .lv
+                .anims
+                .shulkers
+                .get(&pos)
+                .is_none_or(|s| s.status == ShulkerStatus::Closed);
         if !closed {
             return true;
         }
@@ -544,10 +582,7 @@ impl ServerGame<'_> {
             if d >= range * range || !(in_water || g.in_rain(lp, at, top)) {
                 return;
             }
-            let power = EffectInstance {
-                ambient: true,
-                ..EffectInstance::new("conduit_power", 260, 0)
-            };
+            let power = EffectInstance::new("conduit_power", 260, 0).with_flags(true, true);
             g.add_player_effect(lp, power);
         });
     }
@@ -832,7 +867,7 @@ impl ServerGame<'_> {
         }
         match self.server.be_anims.ticker(state) {
             Some(Ticker::Shulker { .. }) => {
-                if lp.lv.anims.ensure_shulker(pos).trigger_event(a, b) {
+                if Self::shulker_for_openers(lp, pos).trigger_event(a, b) {
                     // Publish shulker lid status change to the collision snapshot immediately.
                     Self::sync_shulker(lp, pos);
                 }

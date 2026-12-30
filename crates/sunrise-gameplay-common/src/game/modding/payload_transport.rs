@@ -4,7 +4,8 @@ use mod_api::{
     __private::game::CallbackFailure, ConfigurationTaskError, HandlerThread, IPayloadContext,
     Identifier, PayloadAccepted, PayloadBundle, PayloadBytes, PayloadContextError,
     PayloadDirection, PayloadId, PayloadProtocol, PayloadSendError, PayloadWork, PayloadWorkStatus,
-    PlayerRef, Text, TransactionContext, TransactionScopeError, TransactionUnavailable,
+    PlayerRef, PresentationSend, SendPresentationError, Text, TransactionContext,
+    TransactionScopeError, TransactionUnavailable,
 };
 use std::sync::Arc;
 use sunrise_protocol::payload_negotiation::Phase;
@@ -81,6 +82,35 @@ pub trait PayloadTransportGameExt1<'__sg>: crate::game::SideGame<'__sg> {
                     .is_ok()
             })
             .count() as u32)
+    }
+    fn player_send_presentation(
+        &mut self,
+        lp: &mut crate::game::Turn<Self::TurnSide>,
+        player: PlayerRef,
+        sends: &[PresentationSend],
+        bundle: bool,
+    ) -> Result<(), SendPresentationError> {
+        // The count cap is checked before the list is validated, bundled or not.
+        if sends.len() > sunrise_sim::raw_payloads::PACKET_BUNDLE_LIMIT {
+            return Err(SendPresentationError::ListTooLong { len: sends.len() });
+        }
+        let sender = self
+            .side_online_player_sender(lp, player)
+            .ok_or(SendPresentationError::Stale)?;
+        let endpoint = Endpoint::server(sender);
+        let epoch = endpoint
+            .transport()
+            .epoch()
+            .ok_or(SendPresentationError::NoConnection)?;
+        if sends.is_empty() {
+            return Ok(());
+        }
+        let prepared = endpoint.prepare_presentation(&epoch, sends, bundle)?;
+        self.after_commit(
+            lp,
+            super::transactions::After::Payload(Deferred { epoch, prepared }),
+        );
+        Ok(())
     }
     fn queue_checked_bundle_to_player(
         &mut self,

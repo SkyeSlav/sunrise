@@ -4,6 +4,7 @@ use mod_api::__private::entity_types as vt;
 use sunrise_core::by_id::ById;
 use sunrise_protocol::entity_data::Value;
 use sunrise_protocol::registry::Builtin;
+use sunrise_sim::minecart_types::behavior_spec;
 #[cfg(test)]
 use sunrise_sim::mobs::villager::VILLAGER_TYPES;
 use sunrise_sim::mobs::{
@@ -12,9 +13,7 @@ use sunrise_sim::mobs::{
     tame, zombie_villager,
 };
 use sunrise_sim::store::base::EntityBase;
-use sunrise_sim::store::classes_generated::{
-    AgeableMobC, ClassId, PiglinC, ZoglinC, ZombieC, kind_spec,
-};
+use sunrise_sim::store::classes_generated::{AgeableMobC, ClassId, PiglinC, ZoglinC, ZombieC};
 use sunrise_sim::store::entity_store::EntityStore;
 use sunrise_sim::store::key::EntityKey;
 use sunrise_sim::store::occupant::ClientOccupant;
@@ -668,7 +667,7 @@ impl ClientGame<'_> {
 
 /// Whether `values` carry `AbstractCubeMob.ID_SIZE`, whose update turns the body to the head (`setYRot(yHeadRot)`).
 fn is_cube_size_entry(m: &Mob, values: &[(u8, i32, Value)]) -> bool {
-    kind_spec(m.kind.type_key).is_some_and(|k| k.has_class(ClassId::AbstractCubeMob))
+    behavior_spec(m.kind.type_key).is_some_and(|k| k.has_class(ClassId::AbstractCubeMob))
         && values
             .iter()
             .any(|(index, _, value)| *index == slot::CUBE_SIZE && matches!(value, Value::Int(_)))
@@ -688,7 +687,7 @@ pub(in crate::game) fn client_defaults(m: &mut Mob) {
         bat::set_resting(m, false);
     }
     // A horse's jump strength until the server syncs its own: the type's (llamas are not ridden-jumped).
-    if kind_spec(m.kind.type_key)
+    if behavior_spec(m.kind.type_key)
         .is_some_and(|k| k.has_class(ClassId::AbstractHorse) && !k.has_class(ClassId::Llama))
     {
         m.extra.vector[0] = m.kind.jump_strength;
@@ -1809,6 +1808,59 @@ pub mod tests {
             tick(&mut r);
         }
         assert!(r.mob.anim.v[tame::INTEREST] < 0.001);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn content_slime_receives_size_through_its_template_layout() {
+        let test = concat!(
+            module_path!(),
+            "::content_slime_receives_size_through_its_template_layout"
+        );
+        const CHILD: &str = "SUNRISE_TEST_CONTENT_SLIME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let scratch = tempfile::tempdir().unwrap();
+            let name = sunrise_gameplay_common::game::test_fixtures::child_test_name(
+                test.split_once("::").unwrap().1,
+            );
+            let output = mod_api::testing::fresh_case_command(&name, CHILD, "size")
+                .current_dir(scratch.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && output.stdout.windows(9).any(|w| w == b"1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        const ID: &str = "ruby:slime";
+        mod_api::__private::resolve_entity_types(
+            vt::VANILLA_NAMES.iter().copied().chain([ID]),
+            |_| None,
+        )
+        .unwrap();
+        assert!(sunrise_sim::lan::track::register_templates([(
+            ID.into(),
+            "minecraft:slime".into()
+        )]));
+        sunrise_sim::minecart_types::bind_template_specs(
+            mod_api::__private::resolved_entity_type_key,
+        )
+        .unwrap();
+
+        let mut content_slime = fixture_mob("minecraft:slime");
+        let kind = std::sync::Arc::make_mut(&mut content_slime.kind);
+        kind.id = ID.into();
+        kind.type_key = mod_api::__private::resolved_entity_type_key(ID).unwrap();
+        let mut replica = Replica::new(content_slime);
+        assert_eq!(replica.mob.extra.size, 1);
+        receive(
+            &mut replica,
+            &[(super::slot::CUBE_SIZE, s::INT, Value::Int(4))],
+        );
+        assert_eq!(replica.mob.extra.size, 4);
     }
 
     #[test]

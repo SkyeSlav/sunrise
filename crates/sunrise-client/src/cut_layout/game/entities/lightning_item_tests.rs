@@ -62,7 +62,8 @@ fn lightning_items_take_five_damage_per_strike() {
                     (0, ItemStack::new("minecraft:stone", 2)),
                     (1, ItemStack::new("minecraft:dirt", 1)),
                     (2, ItemStack::new("minecraft:glass", 3)),
-                ];
+                ]
+                .into();
                 game.spawn_item_own(lp, box_stack, [0.0, 64.0, 0.0], 10);
                 game.spawn_item_own(
                     lp,

@@ -110,6 +110,7 @@ pub struct PartRegistrar {
         HashMap<&'static str, HashMap<&'static str, crate::RegisteredAttachment>>,
     pub(crate) custom_stats: Vec<String>,
     pub(crate) custom_stat_owners: Vec<&'static str>,
+    pub(crate) sound_events: Vec<SoundEventDeclaration>,
     pub(crate) mob_effects: Vec<MobEffectDeclaration>,
     pub(crate) enchanting_table_offsets: Vec<[i32; 3]>,
     pub(crate) mod_id: &'static str,
@@ -156,12 +157,14 @@ pub struct PartRegistrar {
     pub(crate) loot_modifier_serializers: Vec<LootModifierSerializerInfo>,
     pub(crate) loot_function_types: Vec<LootFunctionTypeInfo>,
     pub(crate) loot_condition_types: Vec<LootConditionTypeInfo>,
+    pub(crate) slot_source_types: Vec<SlotSourceTypeInfo>,
     pub(crate) dimensions: Vec<DimensionInfo>,
     pub(crate) world_clocks: Vec<Box<str>>,
     pub(crate) dimension_shape: fn(&crate::DimensionSettings) -> bool,
     pub(crate) chunk_generators: Vec<ChunkGeneratorInfo>,
     pub(crate) biome_sources: Vec<BiomeSourceInfo>,
     pub(crate) refused: Vec<String>,
+    pub(crate) failed_mods: Vec<String>,
 }
 
 impl PartRegistrar {
@@ -192,6 +195,7 @@ impl PartRegistrar {
             attachment_types: HashMap::new(),
             custom_stats: Vec::new(),
             custom_stat_owners: Vec::new(),
+            sound_events: Vec::new(),
             mob_effects: Vec::new(),
             enchanting_table_offsets: Vec::new(),
             mod_id,
@@ -231,12 +235,14 @@ impl PartRegistrar {
             loot_modifier_serializers: Vec::new(),
             loot_function_types: Vec::new(),
             loot_condition_types: Vec::new(),
+            slot_source_types: Vec::new(),
             dimensions: Vec::new(),
             world_clocks: Vec::new(),
             dimension_shape: |_| false,
             chunk_generators: Vec::new(),
             biome_sources: Vec::new(),
             refused: Vec::new(),
+            failed_mods: Vec::new(),
         }
     }
     /// `part`, of kind `kind`, for tag `tag`; none if it is refused.
@@ -351,6 +357,7 @@ pub(crate) fn register_all(
             for reason in registrar.refused[first_refusal..].iter().chain(&refusals) {
                 log::warn!("mod {} hook register refused: {reason}", registrar.mod_id);
             }
+            registrar.failed_mods.push(registrar.mod_id.to_owned());
             rollback(&mut registrar);
             continue;
         }
@@ -476,6 +483,7 @@ pub(crate) fn install_registrar(
         attachment_types: registrar.attachment_types,
         custom_stats: registrar.custom_stats,
         custom_stat_owners: registrar.custom_stat_owners,
+        sound_events: registrar.sound_events,
         mob_effects: registrar.mob_effects,
         enchanting_table_offsets: registrar.enchanting_table_offsets,
         keys: registrar.parts,
@@ -520,6 +528,7 @@ pub(crate) fn install_registrar(
         loot_modifier_serializers: registrar.loot_modifier_serializers,
         loot_function_types: registrar.loot_function_types,
         loot_condition_types: registrar.loot_condition_types,
+        slot_source_types: registrar.slot_source_types,
         dimensions: registrar.dimensions,
         world_clocks: registrar.world_clocks,
         chunk_generators: registrar.chunk_generators,

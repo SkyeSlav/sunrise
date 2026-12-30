@@ -56,7 +56,7 @@ fn a_piglin_converting_as_its_admiring_ends_drops_its_stash_and_is_replaced_befo
                     finalize::OFFHAND,
                     ItemStack::new("minecraft:gold_block", 1),
                 );
-                m.extra.using_item = 1;
+                m.extra.piglin.held_admire.set(0);
                 // One tick from converting, and walking.
                 m.extra.counter2 = 300;
                 let mut base = *lp.common.lv.store.base(key).unwrap();

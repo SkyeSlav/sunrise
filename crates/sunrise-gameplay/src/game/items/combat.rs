@@ -933,7 +933,7 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         if let Some(lan) = &self.server.lan {
-            let content = sunrise_sim::lan::data::component_nbt(&message.component());
+            let content = sunrise_sim::lan::data::component_nbt(&message.written_component());
             lan.hub.system_message_to_player(uuid, content);
         } else {
             self.server_system_message(lp, message);

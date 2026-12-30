@@ -15,6 +15,7 @@ pub struct GuestList {
     rows: Vec<Guest>,
     bodies: BodyDirectory,
     simulation: Vec<usize>,
+    menu_openings: FxHashMap<u64, usize>,      // LOOKUP
     connections: FxHashMap<u32, usize>,        // LOOKUP
     identities: FxHashMap<(u128, u32), usize>, // LOOKUP
     /// Block positions currently viewed through an open block-backed mod menu, mapped to row
@@ -40,11 +41,13 @@ impl GuestList {
     /// not scan the collection or rebuild its indexes.
     pub fn update<T>(&mut self, index: usize, update: impl FnOnce(&mut Guest) -> T) -> T {
         let before = index_fields(&self.rows[index]);
+        let opening = self.rows[index].menu_generation;
         let before_block_menu = block_mod_menu_pos(&self.rows[index]);
         let edit = Edit {
             list: self,
             index,
             before,
+            opening,
             before_block_menu,
         };
         update(&mut edit.list.rows[index])
@@ -171,6 +174,35 @@ impl GuestList {
         Some(&mut self.rows.get_mut(index)?.native_menu)
     }
 
+    pub(super) fn menu_viewer(&self, opening: u64) -> Option<&Guest> {
+        let index = *self.menu_openings.get(&opening)?;
+        Some(&self.rows[index])
+    }
+
+    /// Read the attachment map of the player whose active menu opening is `window`/`opening`.
+    pub fn menu_attachments(
+        &self,
+        window: i32,
+        opening: u64,
+    ) -> Result<
+        Option<&sunrise_mod_runtime::attachments::Attachments>,
+        sunrise_mod_runtime::attachments::AttachmentError,
+    > {
+        self.menu_viewer(opening)
+            .ok_or(sunrise_mod_runtime::attachments::AttachmentError::MissingHolder)?
+            .menu_attachments(window, opening)
+    }
+
+    /// Borrow the attachment map of the player whose active menu opening is `window`/`opening`.
+    pub fn menu_attachments_mut(
+        &mut self,
+        window: i32,
+        opening: u64,
+    ) -> Option<&mut sunrise_mod_runtime::attachments::Attachments> {
+        let index = *self.menu_openings.get(&opening)?;
+        self.rows[index].menu_attachments_mut(window, opening)
+    }
+
     /// Borrow a body without exposing the guest's indexed fields or row replacement.
     pub fn motion_mut<'a>(
         &mut self,
@@ -218,6 +250,7 @@ impl GuestList {
     /// `ServerLevel.removePlayerImmediately` for a respawn: the listener keeps the old body and the row starts a fresh one.
     pub fn retain_body(&mut self, index: usize, pose: BodyPose) -> PlayerBodyId {
         let id = self.bodies.retain(&mut self.rows[index], pose);
+        self.rows[index].component_hashes = Default::default();
         self.reindex();
         id
     }
@@ -284,6 +317,7 @@ impl GuestList {
         slab.set_link(guest.player, GuestLink::Listed);
         let index = self.rows.len();
         self.connections.entry(guest.conn).or_insert(index);
+        self.menu_openings.insert(guest.menu_generation, index);
         self.identities
             .entry((guest.uuid, guest.entity_id as u32))
             .or_insert(index);
@@ -353,6 +387,7 @@ impl GuestList {
         self.bodies.clear();
         self.simulation.clear();
         self.connections.clear();
+        self.menu_openings.clear();
         self.identities.clear();
         self.block_mod_menus.clear();
     }
@@ -363,6 +398,7 @@ impl GuestList {
     fn reindex(&mut self) {
         self.simulation.clear();
         self.connections.clear();
+        self.menu_openings.clear();
         self.identities.clear();
         self.block_mod_menus.clear();
         for (index, guest) in self.rows.iter().enumerate() {
@@ -370,6 +406,7 @@ impl GuestList {
                 self.simulation.push(index);
             }
             self.connections.entry(guest.conn).or_insert(index);
+            self.menu_openings.insert(guest.menu_generation, index);
             self.identities
                 .entry((guest.uuid, guest.entity_id as u32))
                 .or_insert(index);
@@ -402,6 +439,7 @@ struct Edit<'a> {
     list: &'a mut GuestList,
     index: usize,
     before: (u32, u128, i32, bool),
+    opening: u64,
     before_block_menu: Option<crate::block_entities::Pos>,
 }
 fn index_fields(guest: &Guest) -> (u32, u128, i32, bool) {
@@ -426,7 +464,14 @@ impl Drop for Edit<'_> {
         let after_block_menu = block_mod_menu_pos(&self.list.rows[self.index]);
         if after != self.before {
             self.list.reindex();
-        } else if after_block_menu != self.before_block_menu {
+            return;
+        }
+        let opening = self.list.rows[self.index].menu_generation;
+        if self.opening != opening {
+            self.list.menu_openings.remove(&self.opening);
+            self.list.menu_openings.insert(opening, self.index);
+        }
+        if after_block_menu != self.before_block_menu {
             if let Some(old_pos) = self.before_block_menu {
                 self.list.remove_block_mod_menu(old_pos, self.index);
             }
@@ -482,6 +527,36 @@ mod tests {
     }
 
     #[test]
+    fn a_respawn_forgets_the_component_hashes_kept_of_the_old_body() {
+        let mut list = GuestList::default();
+        list.push(guest(1), &mut ThreadSlab);
+        let mut stack = sunrise_items::items::ItemStack::new("minecraft:stone", 1);
+        let named = sunrise_core::nbt::Tag::String("named".into());
+        stack.data_mut().custom_name = Some(named);
+        let compared = |list: &mut GuestList, mut hash: i32| {
+            let items = sunrise_items::items::Items::default();
+            let hashes = [("minecraft:custom_name", &mut hash)];
+            let known = list.update(0, |g| {
+                (g.component_hashes).kept(&stack, &items, hashes, |_, _| None)
+            });
+            assert!(known);
+            hash
+        };
+        assert_eq!(compared(&mut list, 7), 7);
+        assert_eq!(compared(&mut list, 8), 7);
+        let position = [0.0, 64.0, 0.0];
+        let pose = BodyPose {
+            position,
+            previous_position: position,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        list.retain_body(0, pose);
+        list.adopt_body(0);
+        assert_eq!(compared(&mut list, 8), 8);
+    }
+
+    #[test]
     fn an_exact_body_handle_resolves_the_same_in_every_lifecycle_state() {
         let mut list = GuestList::default();
         list.push(guest(1), &mut ThreadSlab);
@@ -534,6 +609,10 @@ mod tests {
     fn check(list: &GuestList) {
         for (index, guest) in list.iter().enumerate() {
             assert_eq!(list.connection_index(guest.conn), Some(index));
+            assert_eq!(
+                list.menu_viewer(guest.menu_generation).map(|g| g.conn),
+                Some(guest.conn)
+            );
             assert_eq!(
                 list.identity_index(guest.uuid, guest.entity_id as u32),
                 Some(index)
@@ -730,6 +809,7 @@ mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
             mod_type: Some(layout),
             craft: None,
@@ -754,6 +834,7 @@ mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
             mod_type: Some(layout),
             craft: None,

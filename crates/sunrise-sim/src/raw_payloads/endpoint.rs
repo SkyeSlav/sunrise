@@ -8,6 +8,8 @@ use mod_api::{PayloadBytes, PayloadFrameStage, PayloadId, PayloadSendError, Text
 use std::sync::{Arc, Weak};
 use sunrise_protocol::{connection::Framing, frame, payload_negotiation::Phase};
 
+mod presentation;
+
 /// The write side of one physical connection: where a prepared reply goes.
 pub trait Output: Send + Sync {
     fn transport(&self) -> &Arc<Transport>;
@@ -52,6 +54,21 @@ pub trait Admission: Send {
             .map(|(id, _)| id.clone())
             .unwrap_or_else(|| PayloadId("minecraft:bundle_delimiter".into()));
         Err(PayloadSendError::WrongProtocol(id))
+    }
+    /// Reserve a whole list of encoded packet bodies as one atomic
+    /// publication, wrapped in `delimiter` on both sides when one is given.
+    /// Only server play outputs support packet lists.
+    fn prepare_packets(
+        self: Box<Self>,
+        _delimiter: Option<Vec<u8>>,
+        bodies: Vec<(usize, PayloadId, Vec<u8>)>,
+    ) -> Result<Box<dyn PreparedSend>, (usize, PayloadSendError)> {
+        let (index, id) = bodies
+            .into_iter()
+            .next()
+            .map(|(index, id, _)| (index, id))
+            .unwrap_or_else(|| (0, PayloadId("minecraft:bundle_delimiter".into())));
+        Err((index, PayloadSendError::WrongProtocol(id)))
     }
 }
 
@@ -436,3 +453,6 @@ fn preflight(
     }
     Ok(())
 }
+
+/// Vanilla's per-bundle packet limit (`BundlerInfo.BUNDLE_SIZE_LIMIT`).
+pub const PACKET_BUNDLE_LIMIT: usize = 4096;

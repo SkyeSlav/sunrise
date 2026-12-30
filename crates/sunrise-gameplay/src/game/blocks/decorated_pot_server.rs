@@ -10,6 +10,7 @@ use sunrise_gameplay_common::game::decorated_pot::WOBBLE_NEGATIVE;
 use sunrise_gameplay_common::game::decorated_pot::WOBBLE_POSITIVE;
 use sunrise_gameplay_common::game::global_loot_modifiers::root_caps_with;
 use sunrise_gameplay_common::game::spill_common as spill;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_level::loot_caps::LevelLootEffects;
 use sunrise_level::world::loan::RandomLoan;
 use sunrise_sim::save::PendingContainerLoot;
@@ -250,10 +251,8 @@ impl ServerGame<'_> {
         }
         let [stack] = slots;
         if let (Some(stack), Tag::Compound(map)) = (stack, tag) {
-            map.insert(
-                "item".into(),
-                save::item_to_nbt(&stack, self.common.res.items()),
-            );
+            let item = encoding_live(|| save::item_to_nbt(&stack, self.common.res.items()));
+            map.insert("item".into(), item);
         }
     }
     /// The pot's item or empty-hand method, on the captured block state.
@@ -317,10 +316,8 @@ impl ServerGame<'_> {
         };
         let pitch_bend = inserted.count as f32 / self.common.max_stack(inserted) as f32;
         if let (Tag::Compound(map), Some(item)) = (&mut tag, &pot_item) {
-            map.insert(
-                "item".into(),
-                save::item_to_nbt(item, self.common.res.items()),
-            );
+            let item = encoding_live(|| save::item_to_nbt(item, self.common.res.items()));
+            map.insert("item".into(), item);
         }
         spill::put_saved_entity(&mut lp.common.lv.world, pos, tag);
         // The sherds and item go to the guests (BlockEntityData).

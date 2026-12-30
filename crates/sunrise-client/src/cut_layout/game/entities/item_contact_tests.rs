@@ -1224,7 +1224,7 @@ fn step_on_hurts_the_stepping_body_and_guards_its_block_writes() {
                                 )
                             })
                             .collect();
-                        stack.data_mut().container = contents.clone();
+                        stack.data_mut().container = contents.clone().into();
                         clear_items(game, lp);
                         game.spawn_item(lp, stack, [4.5, 64.25, 4.5], [0.0, -0.96, 0.0], 20);
                         let id = game.server.next_entity;

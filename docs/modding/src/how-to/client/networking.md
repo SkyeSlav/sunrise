@@ -530,3 +530,28 @@ For chat and commands, call `send_chat`; the game owns signing. There are no typ
 for chat, signed commands, chat sessions, login/configuration, keep-alive, pong or custom
 payload packets. Registered and engine-reserved custom-payload channels use their payload
 or service API.
+
+## Sending a player presentation packets
+
+From the server, `PlayerRef::send_presentation(host, sends, bundle)` sends one
+player a list of `PresentationSend` values. The bounded typed set is
+`SystemChat { text, overlay }`, `ActionBar(Text)`, `Title(Text)`,
+`Subtitle(Text)`, `ClearTitles { reset_timings }`,
+`TitlesAnimation { fade_in, stay, fade_out }`, `TabList { header, footer }`,
+`Sound { sound, source, position, volume, pitch, seed }` and
+`StopSound { sound, source }`. Sends reach that player's client in list order,
+as the server sends its own; nothing is applied on the server. With `bundle`
+set and at least two sends, the list is wrapped in two bundle delimiters so
+the client applies it in one frame; a single send is never wrapped. An empty
+list is accepted, stages nothing and sends nothing.
+
+The whole list is checked before the first send, and any refusal sends
+nothing: `SendPresentationError` names the refused send by index. More than
+4096 sends refuses with `SendPresentationError::ListTooLong` before any
+validation, bundled or not. The count cap, per-frame and aggregate budgets run
+before any text or sound is encoded. Invalid sound fields refuse with
+`SendPresentationError::InvalidSound` and text that cannot be encoded refuses
+with `SendPresentationError::InvalidText`. `Ok` means the list was atomically
+enqueued for root-commit publication, not delivered; an abort or closing
+connection publishes nothing. There is no raw packet body or custom-payload
+path here: payloads use the payload API.

@@ -268,6 +268,11 @@ jobs:
         run: >-
           cargo test --locked -p cargo-sunrise-mod --test addon --
           --ignored --exact builds_and_checks_a_native_addon_with_local_libraries
+      - name: Native check runs registration and names refusals and early exits
+        if: inputs.own_sdk
+        run: >-
+          cargo test --locked -p cargo-sunrise-mod --test registration_check --
+          --ignored --exact check_validates_registration_refusals_and_incomplete_execution
       # `sunrise-prepare --server` on a source checkout compiles the exporters, so it needs a JDK 25 with `javac`
       # (crates/sunrise-prepare/src/java.rs); the runners ship none.
       - uses: actions/setup-java@v4

@@ -29,6 +29,7 @@ type Trace = Arc<Mutex<Vec<String>>>;
 struct Rules {
     slots: Option<usize>,
     zero_capacity_slot: Option<usize>,
+    negative_stock_slot: Option<usize>,
     accept: Option<&'static str>,
     notify: bool,
     release_first: bool,
@@ -40,7 +41,7 @@ struct Rules {
     replace_source_on_notice: bool,
     forward_to_vanilla: bool,
     external: Vec<Option<mod_api::ItemStack>>,
-    source_seen: Vec<(u32, u32)>,
+    source_seen: Vec<(i64, i64)>,
 }
 
 #[derive(Clone)]
@@ -75,10 +76,13 @@ impl ResourceHandler<ItemResource> for Storage {
     fn resource(&self, host: &mut dyn ServerHost, slot: usize) -> Option<ItemResource> {
         self.stack(host, slot).as_ref().map(ItemResource::of)
     }
-    fn amount(&self, host: &mut dyn ServerHost, slot: usize) -> u32 {
-        self.stack(host, slot).map_or(0, |stack| stack.count())
+    fn amount(&self, host: &mut dyn ServerHost, slot: usize) -> i64 {
+        if self.probe.rules.lock().unwrap().negative_stock_slot == Some(slot) {
+            return i64::MIN;
+        }
+        i64::from(self.stack(host, slot).map_or(0, |stack| stack.count()))
     }
-    fn capacity(&self, _: &mut dyn ServerHost, slot: usize, _: Option<&ItemResource>) -> u32 {
+    fn capacity(&self, _: &mut dyn ServerHost, slot: usize, _: Option<&ItemResource>) -> i64 {
         if self.probe.rules.lock().unwrap().zero_capacity_slot == Some(slot) {
             0
         } else {
@@ -375,7 +379,7 @@ fn fixture(
                     .lv
                     .world
                     .block_entities
-                    .insert(HOPPER, BlockEntity::Chest(vec![None; 5]));
+                    .insert(HOPPER, BlockEntity::Chest(vec![None; 5].into()));
                 let barrel = game
                     .pack
                     .assets
@@ -476,7 +480,7 @@ fn item_capability_presence_does_not_open_loot_or_load_chunks() {
                 .lv
                 .world
                 .block_entities
-                .insert((1, 64, 0), BlockEntity::Chest(vec![None; 27]));
+                .insert((1, 64, 0), BlockEntity::Chest(vec![None; 27].into()));
             place(game, lp, (1, 65, 0), "minecraft:stone");
             place(game, lp, (3, 64, 0), "minecraft:campfire");
             lp.common
@@ -1330,7 +1334,7 @@ fn hopper(
         .lv
         .world
         .block_entities
-        .insert(HOPPER, BlockEntity::Chest(items));
+        .insert(HOPPER, BlockEntity::Chest(items.into()));
 }
 fn blocked_hopper(
     game: &mut sunrise_gameplay::game::ServerGame<'_>,
@@ -1885,10 +1889,9 @@ fn vanilla_container_provider_and_entity_never_ask_their_storage() {
                         "minecraft:chest" => {
                             lp.common.lv.world.block_entities.insert(
                                 ABOVE,
-                                BlockEntity::Chest(vec![
-                                    Some(ItemStack::new("minecraft:stone", 1));
-                                    27
-                                ]),
+                                BlockEntity::Chest(
+                                    vec![Some(ItemStack::new("minecraft:stone", 1)); 27].into(),
+                                ),
                             );
                         }
                         "minecraft:composter" => {
@@ -2150,6 +2153,34 @@ fn extract_notifications_cross_signal_each_tick_and_comparator_ticks_every_secon
 
 #[test]
 #[ignore = "daily"]
+fn hopper_skips_negative_stock_and_pulls_from_the_next_slot() {
+    fixture(
+        "cut_layout::game::server_side::machines::native_items::storage_attempt_tests::hopper_skips_negative_stock_and_pulls_from_the_next_slot",
+        |game, _, probe| {
+            game.with_turn(|game, lp| {
+                storage(
+                    game,
+                    lp,
+                    ABOVE,
+                    vec![
+                        Some(ItemStack::new("minecraft:diamond", 1)),
+                        Some(ItemStack::new("minecraft:stone", 1)),
+                    ],
+                );
+                probe.rules.lock().unwrap().negative_stock_slot = Some(0);
+                game.tick_hopper(lp, HOPPER);
+                assert_eq!(
+                    (count(game, lp, ABOVE, 0), count(game, lp, ABOVE, 1)),
+                    (1, 0)
+                );
+                assert_eq!(count(game, lp, HOPPER, 0), 1);
+            });
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_blocked_pull_slot_aborts_before_the_next_slot_commits() {
     fixture(
         "cut_layout::game::server_side::machines::native_items::storage_attempt_tests::a_blocked_pull_slot_aborts_before_the_next_slot_commits",
@@ -2339,7 +2370,7 @@ fn dropper_removes_accepted_source_before_a_real_root_commit_callback() {
                         .lv
                         .world
                         .block_entities
-                        .insert(key, BlockEntity::Chest(vec![None; 27]));
+                        .insert(key, BlockEntity::Chest(vec![None; 27].into()));
                 }
                 {
                     let mut rules = probe.rules.lock().unwrap();
@@ -2396,7 +2427,7 @@ fn dropper_reserves_source_across_writable_insertion_notices() {
                             if replacement {
                                 slots[0] = Some(ItemStack::new("minecraft:stick", 1));
                             }
-                            slots
+                            slots.into()
                         }),
                     );
                     {
@@ -2446,7 +2477,7 @@ fn refused_dropper_replacement_rolls_back_without_losing_either_item() {
                     .lv
                     .world
                     .block_entities
-                    .insert((11, 63, 8), BlockEntity::Chest(slots));
+                    .insert((11, 63, 8), BlockEntity::Chest(slots.into()));
                 {
                     let mut rules = probe.rules.lock().unwrap();
                     rules.notify = true;

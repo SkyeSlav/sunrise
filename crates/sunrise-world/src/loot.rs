@@ -552,11 +552,13 @@ impl LootData {
             &predicates,
             validate_typed_loot_condition,
         ));
-        refused.extend(refused_entries(
-            "slot source",
-            &slot_sources,
-            validate_slot_source,
-        ));
+        refused.extend(refused_entries("slot source", &slot_sources, |value| {
+            component_validation::validate_slot_source_with(
+                value,
+                &registry,
+                &crate::native_load_hooks::loot_registry,
+            )
+        }));
         refuse(refused)?;
         let mut raw_enchantments = HashMap::new();
         load_kind(&all, "enchantment", &mut raw_enchantments)?;

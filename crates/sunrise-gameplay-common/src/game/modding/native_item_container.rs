@@ -33,9 +33,12 @@ fn contents(stack: &ItemStack, size: u32) -> Vec<Option<ItemStack>> {
 fn opened<'a>(stack: &'a ItemStack, items: &Items) -> Cow<'a, ItemStack> {
     let mut stack = Cow::Borrowed(stack);
     if stack.container().iter().any(|(_, s)| s.data().is_some()) {
-        for (_, item) in &mut stack.to_mut().data_mut().container {
+        let data = stack.to_mut().data_mut();
+        let mut slots = std::mem::take(&mut data.container).into_slots();
+        for (_, item) in &mut slots {
             item.settle(items);
         }
+        data.container = slots.into();
     }
     stack
 }

@@ -3,7 +3,7 @@
 //! every case (a dispenser or dropper with items, blocks and target entities
 //! around it) through `dispense_from` on a fresh headless world and prints what
 //! changed in the format of `VanillaDispenserOracle`.
-use super::dispenser::{Slot, body_equipment_species, mob_set_slot, mob_slot_item};
+use super::dispenser::{Slot, mob_set_slot, mob_slot_item};
 use serde_json::Value;
 use std::{cell::RefCell, fmt::Write as _, io::Write as _, sync::Arc};
 use sunrise_command::args::GameMode;
@@ -1639,7 +1639,7 @@ impl crate::game::ServerGame<'_> {
         if flag("baby") && ageable {
             mob.extra.age = -24000;
         }
-        let tamable = body_equipment_species(s)
+        let tamable = sunrise_sim::mobs::drops::body_slot_species(s)
             || matches!(s, Species::Cat | Species::Parrot | Species::Ocelot);
         if flag("tame") && tamable {
             mob.extra.tame = true;

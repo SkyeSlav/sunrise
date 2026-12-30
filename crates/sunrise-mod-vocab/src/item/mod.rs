@@ -33,6 +33,7 @@ pub mod item_tooltip;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod menu;
+pub(crate) mod menu_attachment;
 pub(crate) mod menu_slot;
 pub(crate) mod menu_slot_place;
 // hidden: owned trading values are re-exported at the API root
@@ -44,6 +45,7 @@ pub(crate) mod potions;
 pub mod recipe_book;
 pub(crate) mod recipe_filter;
 pub(crate) mod recipe_rule;
+pub(crate) mod shared_component;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod stations;

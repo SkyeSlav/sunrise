@@ -25,6 +25,7 @@ pub mod package;
 pub mod patch;
 pub mod prebuilt;
 pub mod present;
+pub mod registration_probe;
 pub mod registry_compile;
 pub mod registry_generate;
 mod registry_inventory;

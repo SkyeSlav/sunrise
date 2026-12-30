@@ -278,7 +278,13 @@ pub fn main() -> Result<()> {
             writeln!(
                 out,
                 "{}",
-                collisions::projectile_can_stand_on(&world, &binding, pos, y)
+                collisions::projectile_can_stand_on(
+                    &world,
+                    &binding,
+                    pos,
+                    sunrise_world::entity_obstruction::EntityIdentity(1),
+                    y
+                )
             )?;
         }
     }

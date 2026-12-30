@@ -497,7 +497,9 @@ pub(in crate::game) fn builtin_registries(
     let path = sunrise_protocol::registry::Builtin::find(root).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::NotFound, "registries.json not found")
     })?;
-    Ok(sunrise_protocol::registry::Builtin::load(&path)?)
+    Ok(sunrise_sim::lan::data::with_declared_builtin_entries(
+        sunrise_protocol::registry::Builtin::load(&path)?,
+    ))
 }
 
 /// Freeze native component IDs before reading content or opening a connection.
@@ -520,13 +522,15 @@ pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<
         ); // LOOKUP
     let mut names = Vec::with_capacity(entries.len());
     let mut instance_identity = Vec::new();
+    let mut shared = Vec::new();
+    let mut registered = Vec::with_capacity(entries.len());
     for entry in entries {
         let reg = entry.answer;
-        let id = reg.id;
+        let id = reg.id.clone();
         let mod_id = entry.mod_id;
-        if sunrise_core::identifier::Identifier::parse_namespaced(&id).is_none() {
+        let Some(component) = mod_api::ComponentId::new(&id) else {
             return Err(format!("mod {mod_id}: invalid native component name {id:?}").into());
-        }
+        };
         if types.names.contains(&id) {
             return Err(format!(
                 "mod {mod_id}: native component {id} conflicts with a built-in data component type"
@@ -542,12 +546,18 @@ pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<
         if reg.per_stack_instance_identity {
             instance_identity.push(id.clone());
         }
+        if reg.shared_value {
+            shared.push(component);
+        }
+        registered.push(reg);
         names.push(id);
     }
     let first = i32::try_from(types.names.len())?;
     sunrise_protocol::item::custom::install(first, names)
         .map_err(|error| format!("invalid native component registration: {error}"))?;
     sunrise_items::item_data::install_instance_identity_components(instance_identity);
+    mod_api::__private::install_shared_components(shared);
+    sunrise_items::item_data::encoder_cache::install_component_types(registered);
     Ok(())
 }
 
@@ -845,6 +855,52 @@ pub struct ContentOverlay {
     pub announce: bool,
     /// The accepted content-only mods, each with its version, for the worlds saved to record.
     pub content_mods: Vec<sunrise_sim::save::level_mods::ModRecord>,
+    /// What a saved world keeps while these mods are away ([`kept_names`]).
+    pub kept_names: Vec<String>,
+}
+
+/// The ids and namespaces of `mods`, and the `registered` components by their full name: a mod may
+/// register one in any namespace, another mod's too. A file a mod brings for another doesn't count,
+/// nor do the `shipped` mods, which put nothing in a world.
+fn kept_names<'a>(
+    mods: &[sunrise_sim::mod_content::ContentMod],
+    shipped: &[&str],
+    registered: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = mods
+        .iter()
+        .filter(|m| !shipped.contains(&m.id.as_str()))
+        .flat_map(|m| std::iter::once(&m.id).chain(&m.content.namespaces))
+        .cloned()
+        .chain(registered.map(str::to_owned))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(test)]
+mod kept_names_tests {
+    #[test]
+    fn a_mods_names_are_its_own_and_not_those_it_brings_files_for() {
+        let mut content = sunrise_mod_package::Content::declared("shop");
+        content.namespaces = vec!["shop".into(), "things".into()];
+        let of = |id: &str, content| sunrise_sim::mod_content::ContentMod {
+            id: id.into(),
+            content,
+            jars: Vec::new(),
+        };
+        let mods = [
+            of("shop", content),
+            of("pad", sunrise_mod_package::Content::declared("pad")),
+        ];
+        let registered = ["things:a", "pad:b", "gone:c"];
+        assert_eq!(
+            super::kept_names(&mods, &["pad"], registered.into_iter()),
+            ["gone:c", "pad:b", "shop", "things", "things:a"]
+        );
+        assert_eq!(super::kept_names(&[], &[], std::iter::empty()), [""; 0]);
+    }
 }
 
 /// A package's primary namespace is not an alias another layer can acquire.
@@ -1250,6 +1306,17 @@ pub(in crate::game) fn content_overlay_with_refusals(
             ));
         }
     }
+    let shipped: Vec<&str> = packages
+        .iter()
+        .map(|source| source.manifest)
+        .filter(|m| m.builtin && m.side == sunrise_mod_package::manifest::Side::Client)
+        .map(|m| m.id.as_str())
+        .collect();
+    let kept_names = kept_names(
+        &mods,
+        &shipped,
+        sunrise_protocol::item::custom::entries().map(|(_, name)| name),
+    );
     let cache = sunrise_level::logging::cache_dir();
     // Content admission and the live code-dispatch boundary jointly determine
     // what loaded. Namespaces and raw startup metadata cannot answer this.
@@ -1273,6 +1340,7 @@ pub(in crate::game) fn content_overlay_with_refusals(
         announced,
         announce,
         content_mods,
+        kept_names,
     })
 }
 
@@ -1388,6 +1456,7 @@ pub fn content_root_with(
     // What every level.dat saved from here on records, and what a world is checked against
     // before it opens (`level_mods`).
     sunrise_sim::save::level_mods::set_content_mods(Some(overlay.content_mods));
+    sunrise_sim::save::level_mods::set_namespaces(Some(overlay.kept_names));
     if overlay.root.prepared() != root {
         log::info!(
             "Sunrise: content from {} mod(s) in {}",
@@ -1516,6 +1585,8 @@ pub fn register_iterated_registries(
         mod_api::__private::resolved_entity_type_key,
     )
     .map_err(|errors| errors.join("\n"))?;
+    sunrise_sim::minecart_types::bind_template_specs(mod_api::__private::resolved_entity_type_key)
+        .map_err(|errors| errors.join("\n"))?;
     if let Some(ids) = builtin.get("minecraft:game_event") {
         mod_api::__private::resolve_game_events(ids.names.iter().map(String::as_str))
             .map_err(|errors| errors.join("\n"))?;

@@ -2,6 +2,7 @@ use super::{Dim, vehicle_teleport::TeleportMotion};
 use crate::game::commands::OtherEntity;
 use crate::game::commands::R;
 use crate::game::commands::Target;
+use crate::game::commands::clone_payload::CloneBlocks;
 use crate::game::commands::err;
 use crate::game::commands::format_double;
 use crate::game::commands::formatted_command_failure;
@@ -236,10 +237,11 @@ impl crate::game::ServerGame<'_> {
             _ => None,
         };
         let masked = ctx.has("masked");
-        let copies = self.in_clone_level(lp, from_dim, |g, lp| -> R<Vec<_>> {
-            let mut copies = Vec::new();
-            for y in min[1]..=max[1] {
-                for z in min[2]..=max[2] {
+        let strict = ctx.has("strict");
+        let mut blocks = self.in_clone_level(lp, from_dim, |g, lp| {
+            let mut blocks = CloneBlocks::default();
+            for z in min[2]..=max[2] {
+                for y in min[1]..=max[1] {
                     for x in min[0]..=max[0] {
                         let s = lp.common.lv.world.block(x, y, z);
                         if masked && g.common.res.facts().is_air(s) {
@@ -250,46 +252,29 @@ impl crate::game::ServerGame<'_> {
                         {
                             continue;
                         }
-                        copies.push((
-                            [x, y, z],
-                            [
-                                dest[0] + x - min[0],
-                                dest[1] + y - min[1],
-                                dest[2] + z - min[2],
-                            ],
-                            s,
-                            g.clone_block_payload(lp, (x, y, z)),
-                        ));
+                        let to = [
+                            dest[0] + x - min[0],
+                            dest[1] + y - min[1],
+                            dest[2] + z - min[2],
+                        ];
+                        g.collect_clone_block(lp, &mut blocks, [x, y, z], to);
                     }
                 }
             }
-            if moving {
-                for (from, ..) in &copies {
-                    g.place_state(lp, *from, lp.common.lv.world.air, true, false)?;
-                }
-            }
-            Ok(copies)
+            Ok(blocks)
         })?;
+        // Read before a move clears the source, which the destination may overlap.
+        self.in_clone_level(lp, to_dim, |_, lp| {
+            blocks.read_destination(&lp.common.lv.world);
+            Ok(())
+        })?;
+        if moving {
+            self.in_clone_level(lp, from_dim, |g, lp| {
+                g.clear_clone_source(lp, &blocks, strict)
+            })?;
+        }
         self.in_clone_level(lp, to_dim, |g, lp| {
-            let strict = ctx.has("strict");
-            // CloneCommands.clone sets every destination to a barrier first, so
-            // each copied state but a barrier counts as placed.
-            let barrier = g
-                .common
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:barrier");
-            let mut count = 0;
-            for (_, to, s, payload) in copies {
-                g.discard_clone_loot(lp, to);
-                g.place_state(lp, to, s, strict, false)?;
-                // CloneCommands.clone counts a block only when Level.setBlock returned true.
-                if g.clone_writable(lp, to) && Some(s) != barrier {
-                    count += 1;
-                }
-                g.apply_clone_payload(lp, to, payload);
-            }
+            let count = g.place_clone_blocks(lp, blocks, strict)?;
             // LevelTicks.copyAreaFrom: the block ticks pending anywhere in the
             // source box go to the same offset in the destination, before the
             // command can fail on an empty count.
@@ -974,7 +959,7 @@ impl crate::game::ServerGame<'_> {
                 Some(target) => self.target_name(lp, target),
                 // Spawned as a kind no command target stands for (primed
                 // TNT, falling blocks, projectiles): its type's name.
-                None if self.spawned_mark(lp) != before => data::summon_type_name(&kind),
+                None if self.spawned_mark(lp) != before => self.unlisted_name(&kind, &nbt),
                 None => return Err(err("commands.summon.failed", &[])),
             };
             self.feedback(lp, Text::translate("commands.summon.success", &[name]));
@@ -1100,7 +1085,7 @@ impl crate::game::ServerGame<'_> {
                         Some(target) => self.target_name(lp, target),
                         // Spawned as a kind no command target stands for
                         // (primed TNT, falling blocks, projectiles).
-                        None if self.spawned_mark(lp) != before => data::summon_type_name(&kind),
+                        None if self.spawned_mark(lp) != before => self.unlisted_name(&kind, "{}"),
                         None => return Err(err("commands.summon.failed", &[])),
                     };
                 }
@@ -1108,6 +1093,48 @@ impl crate::game::ServerGame<'_> {
         }
         self.feedback(lp, Text::translate("commands.summon.success", &[name]));
         Ok(1)
+    }
+    /// The name of a summoned entity no command target stands for.
+    fn unlisted_name(&self, kind: &str, nbt: &str) -> Text {
+        if kind != "minecraft:item" {
+            return data::summon_type_name(kind);
+        }
+        let read = sunrise_core::nbt::parse_snbt(nbt).ok();
+        self.empty_item_name(read.as_ref().and_then(|(tag, _)| tag.get("CustomName")))
+    }
+    /// The display name of the item `t` once a merge has emptied its stack; None for another target, or an item with a name of its own.
+    fn emptied_item_name(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        t: Target,
+    ) -> Option<Text> {
+        let Target::Item(id) = t else {
+            return None;
+        };
+        if self.custom_name_of(&lp.common, id).is_some() {
+            return None;
+        }
+        Some(self.decorate_entity_display_name(
+            &lp.common,
+            id,
+            "minecraft:item",
+            self.entity_team(lp, id),
+            Text::translate("block.minecraft.air", &[]),
+        ))
+    }
+    /// `name` of the teleported or destination entity `t` as the command's message has it: read after the teleport, when an item can have joined another.
+    fn name_after_teleport(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        t: Target,
+        name: Text,
+        emptied: Option<Text>,
+    ) -> Text {
+        let Some(emptied) = emptied else {
+            return name;
+        };
+        let live = self.in_target_level(lp, t, |game, lp| game.target_position(lp, t).is_some());
+        if live == Some(true) { name } else { emptied }
     }
     pub(in crate::game::server_side) fn cmd_teleport(
         &mut self,
@@ -1125,7 +1152,7 @@ impl crate::game::ServerGame<'_> {
         };
         if id.ends_with("destination") {
             let dest = self.entities(lp, ctx, "destination", false)?[0];
-            let (pos, level, rotation, destination_name) = self
+            let (pos, level, rotation, destination_name, emptied_destination) = self
                 .in_target_level(lp, dest, |game, lp| {
                     (
                         game.target_position(lp, dest)
@@ -1133,10 +1160,11 @@ impl crate::game::ServerGame<'_> {
                         game.target_level(lp, dest),
                         Some(game.target_rotation(lp, dest).map(wrap_degrees)),
                         game.target_name(lp, dest),
+                        game.emptied_item_name(lp, dest),
                     )
                 })
                 .ok_or_else(|| err("argument.entity.notfound.entity", &[]))?;
-            let target_name = (targets.len() == 1).then(|| {
+            let mut target_name = (targets.len() == 1).then(|| {
                 self.in_target_level(lp, targets[0], |game, lp| game.target_name(lp, targets[0]))
                     .unwrap_or_else(Text::empty)
             });
@@ -1147,10 +1175,20 @@ impl crate::game::ServerGame<'_> {
                 if !self.teleport_across(lp, t, level, pos, rotation, true, TeleportMotion::Stop)? {
                     // TeleportCommand.teleportToEntity: the destination's angles,
                     // which the riders turn to as well.
+                    let emptied = (target_name.is_some())
+                        .then(|| {
+                            self.in_target_level(lp, t, |game, lp| game.emptied_item_name(lp, t))
+                        })
+                        .flatten()
+                        .flatten();
                     self.teleport_to(lp, t, pos, rotation, true);
                     self.tp_lands(lp, t);
+                    target_name =
+                        target_name.map(|name| self.name_after_teleport(lp, t, name, emptied));
                 }
             }
+            let destination_name =
+                self.name_after_teleport(lp, dest, destination_name, emptied_destination);
             let message = if targets.len() == 1 {
                 Text::translate(
                     "commands.teleport.success.entity.single",
@@ -1238,7 +1276,7 @@ impl crate::game::ServerGame<'_> {
             None if self.source_entity(lp).is_none() => super::Dim::Overworld,
             None => lp.common.lv.dim(),
         };
-        let target_name = (targets.len() == 1).then(|| {
+        let mut target_name = (targets.len() == 1).then(|| {
             self.in_target_level(lp, targets[0], |game, lp| game.target_name(lp, targets[0]))
                 .unwrap_or_else(Text::empty)
         });
@@ -1277,12 +1315,17 @@ impl crate::game::ServerGame<'_> {
             )? {
                 continue;
             }
+            let emptied = (target_name.is_some())
+                .then(|| self.in_target_level(lp, t, |game, lp| game.emptied_item_name(lp, t)))
+                .flatten()
+                .flatten();
             self.teleport_to_relative(lp, t, pos, rotation, relative, turn_riders);
             // LookAt.perform after a successful teleportTo.
             if let Some(f) = facing {
                 self.send_player_look_at(lp, t, anchored_eyes, f, facing_entity);
             }
             self.tp_lands(lp, t);
+            target_name = target_name.map(|name| self.name_after_teleport(lp, t, name, emptied));
         }
         let [x, y, z] = pos.map(|v| Text::literal(format_double(v)));
         let message = if targets.len() == 1 {
@@ -1621,7 +1664,12 @@ impl crate::game::ServerGame<'_> {
                                     sunrise_sim::mobs::DamageKind::GenericKill,
                                 );
                                 t.mob.record_damage(t.base, source, f32::MAX);
-                                t.mob.last_damage = Some((source, i64::from(t.base.tick_count)));
+                                t.mob.accepted_hit = None;
+                                t.mob.last_damage =
+                                    Some(sunrise_sim::health::CommittedBlow::synthetic(
+                                        source,
+                                        i64::from(t.base.tick_count),
+                                    ));
                             }
                             t.synced.set_health(0.0);
                             alive.then(|| (key, t.mob.clone(), t.base.is_removed()))
@@ -2727,6 +2775,8 @@ use sunrise_gameplay_common::game::GameGameExt1 as _;
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::commands_common::CommandsCommonGameExt2 as _;
+
+use sunrise_gameplay_common::game::scoreboard_common::CommonGameExt1 as _;
 
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
 

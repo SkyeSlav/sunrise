@@ -30,7 +30,10 @@ fn death_drops_and_experience_start_at_the_mobs_feet() {
                 .unwrap()
                 .clone();
             let mut victim = Mob::new(zombie, 0.0);
-            victim.last_damage = Some((sunrise_sim::mobs::Damage::fall(), 0));
+            victim.last_damage = Some(sunrise_sim::health::CommittedBlow::synthetic(
+                sunrise_sim::mobs::Damage::fall(),
+                0,
+            ));
             victim.ai.last_hurt_by_player = 100;
             victim
                 .extra

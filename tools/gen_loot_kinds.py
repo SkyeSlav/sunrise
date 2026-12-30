@@ -772,13 +772,15 @@ def gen_schema(all_regs, components):
                 out.append(f"    {pascal(kind)},")
         if family in ("function", "condition"):
             out.append(f"    Registered(Registered{'Function' if family == 'function' else 'Condition'}),")
+        if family == "slot":
+            out.append("    Registered(RegisteredSlotSource),")
         out += ["}", f"impl {body} {{", f"    pub fn kind(&self) -> Option<{enum}> {{", "        match self {"]
         if family == "level":
             out.append(f"            Self::Constant {{ .. }} => Some({enum}::Constant),")
         for kind, _ in regs:
             pat = f"Self::{pascal(kind)}" + (" { .. }" if body_fields(family, table[kind]) else "")
             out.append(f"            {pat} => Some({enum}::{pascal(kind)}),")
-        if family in ("function", "condition"):
+        if family in ("function", "condition", "slot"):
             out.append("            Self::Registered(_) => None,")
         out += ["        }", "    }", "}", ""]
     out += ["impl Binder<'_> {"]

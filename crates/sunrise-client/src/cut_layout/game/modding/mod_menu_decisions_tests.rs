@@ -832,6 +832,7 @@ fn open_native_menu(game: &mut sunrise_gameplay::game::ServerGame<'_>) -> i32 {
         drag: None,
         sent_data: Vec::new(),
         reported_unsent_data_len: None,
+        attachments: None,
         blockless_data: Vec::new(),
 
         mod_type: None,
@@ -1677,7 +1678,7 @@ fn a_stale_quick_move_restores_the_original_source_and_menu_without_fallback() {
 #[derive(Debug, PartialEq, Eq)]
 struct QuickMoveNotice {
     at: [i32; 3],
-    source_slots: [u32; 3],
+    source_slots: [i64; 3],
 }
 
 #[derive(Clone, Default)]
@@ -1727,6 +1728,14 @@ impl Hooks for QuickMoveObserver {
         let kind = r.block_entity_type("depot").build();
         r.block_entity_part(&kind, Part).unwrap();
         let stone = r.block_key("minecraft:stone");
+        r.block_container(
+            &stone,
+            mod_api::ModContainer {
+                slots: 9,
+                inputs: vec![0],
+                ..Default::default()
+            },
+        );
         r.block_part(stone, self.clone());
     }
 }
@@ -1838,6 +1847,14 @@ fn an_explicit_quick_move_destination_notice_does_not_reenter_after_a_self_write
 #[test]
 #[ignore = "daily"]
 fn a_quick_move_does_not_notify_a_replaced_items_destination_or_its_watchers() {
+    use sunrise_game_data::block_entity_types::{self, BlockEntityTypes};
+    let depot = || String::from("movemod:depot");
+    // `/clone` loads into the placed block's own block entity, so the depot's block needs one.
+    let _types = block_entity_types::scope(BlockEntityTypes::new(
+        [("minecraft:stone".into(), depot())].into(),
+        vec![depot()],
+        [depot()],
+    ));
     with_quick_move_observer(|observer| {
         with_depot_guests(|game| {
             game.with_turn(|game, lp| {

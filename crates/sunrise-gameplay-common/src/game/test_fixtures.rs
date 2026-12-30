@@ -122,9 +122,25 @@ pub fn run_fresh_cases_with_env(
     if std::env::var_os(flag).is_some() {
         return false;
     }
+    let root = crate::prepared_test_root::prepared_root(&[]);
+    run_fresh_cases_at_prepared_root(name, flag, cases, at_once, env, &root)
+}
+
+/// Runs isolated cases with a resource root already validated for the test's profile.
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_fresh_cases_at_prepared_root(
+    name: &str,
+    flag: &str,
+    cases: &[&str],
+    at_once: usize,
+    env: &[(&str, &str)],
+    root: &std::path::Path,
+) -> bool {
+    if std::env::var_os(flag).is_some() {
+        return false;
+    }
     let name = child_test_name(name);
-    crate::prepared_test_root::prepared_root(&[])
-        .canonicalize()
+    root.canonicalize()
         .expect("prepared test resources are available");
     let scratch_owner = tempfile::tempdir().unwrap();
     let target = scratch_owner.path();

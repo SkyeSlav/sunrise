@@ -21,6 +21,7 @@
 use crate::game::ServerGame;
 use crate::game::server_side::admission::{LevelChoice, SavedDim, SavedLevelField, SavedUse};
 use sunrise_core::position::BlockPos;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_sim::save::block_entity_encode;
 use sunrise_sim::save::carrier::{MAX_CARRIERS, Store};
 use sunrise_world::carrier::codec;
@@ -295,12 +296,14 @@ impl ServerGame<'_> {
                     .block_entities
                     .get(&(key[0], key[1], key[2]))
                     .map(|entity| {
-                        block_entity_encode::encode(
-                            (key[0], key[1], key[2]),
-                            entity,
-                            &descriptor.name,
-                            self.common.res.items(),
-                        )
+                        encoding_live(|| {
+                            block_entity_encode::encode(
+                                (key[0], key[1], key[2]),
+                                entity,
+                                &descriptor.name,
+                                self.common.res.items(),
+                            )
+                        })
                     });
                 operation_cells.push(OperationCell {
                     world: key,
@@ -926,12 +929,14 @@ impl ServerGame<'_> {
                         .state(state)
                         .map(|descriptor| descriptor.name.as_str())
                         .unwrap_or("");
-                    let encoded = block_entity_encode::encode(
-                        (pos[0], pos[1], pos[2]),
-                        live,
-                        name,
-                        self.common.res.items(),
-                    );
+                    let encoded = encoding_live(|| {
+                        block_entity_encode::encode(
+                            (pos[0], pos[1], pos[2]),
+                            live,
+                            name,
+                            self.common.res.items(),
+                        )
+                    });
                     if !entities_content_equal(&encoded, image) {
                         return Err(TransferError::Revalidation(pos));
                     }

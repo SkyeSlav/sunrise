@@ -91,7 +91,7 @@ fn reset_slots(lp: &mut crate::game::server_side::ServerTurn, slot0: Option<Item
         .lv
         .world
         .block_entities
-        .insert(DEST_KEY, BlockEntity::Chest(slots));
+        .insert(DEST_KEY, BlockEntity::Chest(slots.into()));
 }
 
 #[test]
@@ -367,10 +367,10 @@ impl ResourceHandler<ItemResource> for ModHopperItems {
     fn resource(&self, host: &mut dyn ServerHost, _: usize) -> Option<ItemResource> {
         self.held(host).as_ref().map(ItemResource::of)
     }
-    fn amount(&self, host: &mut dyn ServerHost, _: usize) -> u32 {
-        self.held(host).map_or(0, |stack| stack.count())
+    fn amount(&self, host: &mut dyn ServerHost, _: usize) -> i64 {
+        self.held(host).map_or(0, |stack| i64::from(stack.count()))
     }
-    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&ItemResource>) -> u32 {
+    fn capacity(&self, _: &mut dyn ServerHost, _: usize, _: Option<&ItemResource>) -> i64 {
         64
     }
     fn insert_at(
@@ -662,7 +662,7 @@ fn dropper_push_tells_a_mod_hopper_no_tick() {
                 .lv
                 .world
                 .block_entities
-                .insert(DEST_KEY, BlockEntity::Chest(slots));
+                .insert(DEST_KEY, BlockEntity::Chest(slots.into()));
             // A tick left behind by an earlier hopper there is not the dropper's.
             let state = HopperState {
                 cooldown: 0,

@@ -1,6 +1,6 @@
 //! Owned data for client play-packet submission; protocol decoding stays in the game.
 
-use crate::Identifier;
+use crate::{Identifier, SoundSource, Text};
 
 /// A serverbound play packet encoded in the connected game's vanilla protocol.
 ///
@@ -38,6 +38,123 @@ impl ServerboundPlayPacket {
     /// Construct a packet envelope; the game validates the body when it is submitted.
     pub fn new(id: Identifier, body: Vec<u8>) -> Self {
         Self { id, body }
+    }
+}
+
+/// One presentation-only clientbound play packet sent to a player.
+///
+/// This is a bounded typed set; no variant carries a packet name plus raw body bytes,
+/// a custom-payload escape hatch, or any other raw-bytes path. Payloads use the payload
+/// API instead. Nothing is applied on the server.
+// no wire: the local submission envelope carries typed values encoded by the game.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PresentationSend {
+    /// Show a chat message to the player.
+    SystemChat {
+        /// Message text.
+        text: Text,
+        /// Whether to show above the hotbar instead of in chat.
+        overlay: bool,
+    },
+    /// Set the action bar text.
+    ActionBar(Text),
+    /// Show a title.
+    Title(Text),
+    /// Show a subtitle.
+    Subtitle(Text),
+    /// Clear the current title and subtitle.
+    ClearTitles {
+        /// Whether to also reset title timings.
+        reset_timings: bool,
+    },
+    /// Set title fade-in, stay and fade-out timings.
+    TitlesAnimation {
+        /// Fade-in ticks.
+        fade_in: i32,
+        /// Stay ticks.
+        stay: i32,
+        /// Fade-out ticks.
+        fade_out: i32,
+    },
+    /// Set the tab list header and footer.
+    TabList {
+        /// Header text.
+        header: Text,
+        /// Footer text.
+        footer: Text,
+    },
+    /// Play a sound at a fixed world position.
+    Sound {
+        /// Sound identifier.
+        sound: Identifier,
+        /// Sound source category.
+        source: SoundSource,
+        /// World position.
+        position: [f64; 3],
+        /// Sound volume.
+        volume: f32,
+        /// Sound pitch.
+        pitch: f32,
+        /// Random seed.
+        seed: i64,
+    },
+    /// Stop a sound or a sound source.
+    StopSound {
+        /// Sound identifier to stop, or all sounds when absent.
+        sound: Option<Identifier>,
+        /// Sound source category to stop, or all sources when absent.
+        source: Option<SoundSource>,
+    },
+}
+
+/// Why a list of presentation sends was not sent. The whole list is checked before the first send, so any refusal sends nothing and names the refused index.
+// no wire: returned locally by the player presentation service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendPresentationError {
+    /// Called on a client; presentation sends are sent from the server.
+    Client,
+    /// The host has no game; distinct from wrong side.
+    NoBackend,
+    /// The handle no longer names a listed player.
+    Stale,
+    /// The player has no connection to send on, as a fake player does not.
+    NoConnection,
+    /// A text value could not be converted for encoding.
+    InvalidText {
+        /// Index of the refused send in the list.
+        index: usize,
+    },
+    /// A sound field is non-finite or otherwise invalid.
+    InvalidSound {
+        /// Index of the refused send in the list.
+        index: usize,
+    },
+    /// The list exceeds 4096 sends bundled or not. Checked before any validation.
+    ListTooLong {
+        /// How many sends the list carried.
+        len: usize,
+    },
+    /// No outgoing resource credit remains; nothing was queued.
+    Backpressure,
+    /// A send exceeds this connection's framing bound.
+    FrameTooLarge {
+        /// Index of the refused send in the list.
+        index: usize,
+        /// Encoded bytes at the refused framing stage.
+        size: u64,
+        /// Maximum bytes accepted at that stage.
+        limit: u64,
+    },
+}
+
+impl crate::NoBackend for SendPresentationError {
+    fn no_backend() -> Self {
+        Self::NoBackend
+    }
+    fn wrong_side() -> Self {
+        Self::Client
     }
 }
 

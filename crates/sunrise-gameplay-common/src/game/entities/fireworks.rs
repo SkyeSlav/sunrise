@@ -322,9 +322,13 @@ impl Rocket {
             wanted,
         );
         let wanted = gate.delta();
-        let Ok(moved) =
-            sunrise_sim::move_gate::scene_resolve(&mut gate, scene, bounds, wanted, 0.0, false)
-        else {
+        let context = sunrise_world::collision_context::CollisionContext::projectile(
+            sunrise_world::entity_obstruction::EntityIdentity(u64::from(id)),
+            pos.y,
+        );
+        let Ok(moved) = sunrise_sim::move_gate::scene_resolve_with_context(
+            &mut gate, scene, bounds, wanted, 0.0, false, context,
+        ) else {
             return None;
         };
         if sunrise_sim::entities::move_applies(wanted, moved) {

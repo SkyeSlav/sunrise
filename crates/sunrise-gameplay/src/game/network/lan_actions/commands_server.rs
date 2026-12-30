@@ -319,7 +319,7 @@ impl crate::game::ServerGame<'_> {
             host.hub.send_to(
                 c.conn,
                 &C::SystemChat(play::SystemChat {
-                    content: sunrise_sim::lan::data::component_nbt(&line.component()),
+                    content: sunrise_sim::lan::data::component_nbt(&line.written_component()),
                     overlay: false,
                 }),
             );
@@ -358,7 +358,6 @@ impl crate::game::ServerGame<'_> {
             return;
         }
         for (line, source) in lines {
-            let content = sunrise_sim::lan::data::component_nbt(&line.component());
             for g in host
                 .hub
                 .guests
@@ -366,7 +365,7 @@ impl crate::game::ServerGame<'_> {
                 .filter(|g| g.placed && Some(g.conn) != source && host.hub.is_op(g.uuid))
             {
                 g.send(&C::SystemChat(play::SystemChat {
-                    content: content.clone(),
+                    content: sunrise_sim::lan::data::component_nbt(&line.written_component()),
                     overlay: false,
                 }));
             }

@@ -122,6 +122,7 @@ pub(super) const GOAL_VIEW_READS: &[&str] = &[
     "mob_goals",
     "mob_target_goals",
     "mob_is_done",
+    "mob_can_path_to",
     "mob_navigation_speed",
     "mob_pathfinding_malus",
     "mob_is_aggressive",
@@ -1901,7 +1902,7 @@ fn refusal_with(entry: &Entry, result_err: &'static str) -> Result<&'static str,
         Some("bool") => Ok("false"),
         Some("EntityResidency") => Ok("EntityResidency::Gone"),
         Some("Result") => Ok(result_err),
-        Some("u64" | "u32" | "i32" | "u16" | "u8" | "usize") => Ok("0"),
+        Some("u64" | "i64" | "u32" | "i32" | "u16" | "u8" | "usize") => Ok("0"),
         _ => Err(format!("{name}: cannot refuse its backend return type")),
     }
 }

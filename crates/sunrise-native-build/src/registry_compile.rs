@@ -22,6 +22,47 @@ pub struct Options<'a> {
     pub diagnostics: super::BuildDiagnostics,
 }
 
+pub(crate) fn sdk_patches(
+    sdk: &prebuilt::Identity,
+    roots: &[&Path],
+) -> Result<toml::Table, String> {
+    let mut patches = sdk.registry_patches.clone();
+    let roots = roots
+        .iter()
+        .map(|root| root.canonicalize().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (_, registry) in patches.iter_mut() {
+        for (_, spec) in registry
+            .as_table_mut()
+            .ok_or_else(|| tr("Invalid SDK patch registry").to_string())?
+            .iter_mut()
+        {
+            let spec = spec
+                .as_table_mut()
+                .ok_or_else(|| tr("Invalid SDK patch").to_string())?;
+            let relative = spec
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .ok_or_else(|| tr("SDK patch has no path").to_string())?;
+            let sdk_root = roots
+                .iter()
+                .find(|root| root.join(relative).exists())
+                .unwrap_or(&roots[0]);
+            let path = sdk_root.join(relative).canonicalize().map_err(|e| {
+                trf(
+                    "SDK patch {path}: {error}",
+                    &[("path", relative), ("error", &e.to_string())],
+                )
+            })?;
+            if !path.starts_with(sdk_root) {
+                return Err(tr("SDK patch escapes the verified SDK").into());
+            }
+            spec.insert("path".into(), path.to_string_lossy().into_owned().into());
+        }
+    }
+    Ok(patches)
+}
+
 fn compiler_plan(
     rust: &dyn Toolchain,
     game: &Path,
@@ -126,33 +167,7 @@ pub(super) fn stage_and_cargo(
     let sdk = options.sdk;
     let template = api::template(&game.join(super::api_route::TEMPLATE))?;
     check_log_template(&template, sdk.native_log)?;
-    let mut patches = sdk.registry_patches.clone();
-    let sdk_root = game.canonicalize().map_err(|e| e.to_string())?;
-    for (_, registry) in patches.iter_mut() {
-        for (_, spec) in registry
-            .as_table_mut()
-            .ok_or_else(|| tr("Invalid SDK patch registry").to_string())?
-            .iter_mut()
-        {
-            let spec = spec
-                .as_table_mut()
-                .ok_or_else(|| tr("Invalid SDK patch").to_string())?;
-            let relative = spec
-                .get("path")
-                .and_then(toml::Value::as_str)
-                .ok_or_else(|| tr("SDK patch has no path").to_string())?;
-            let path = sdk_root.join(relative).canonicalize().map_err(|e| {
-                trf(
-                    "SDK patch {path}: {error}",
-                    &[("path", relative), ("error", &e.to_string())],
-                )
-            })?;
-            if !path.starts_with(&sdk_root) {
-                return Err(tr("SDK patch escapes the verified SDK").into());
-            }
-            spec.insert("path".into(), path.to_string_lossy().into_owned().into());
-        }
-    }
+    let patches = sdk_patches(sdk, &[game])?;
     let generated = options
         .catalog
         .prepare(projects.iter().map(|project| &project.bundle.manifest))

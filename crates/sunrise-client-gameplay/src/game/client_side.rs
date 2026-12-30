@@ -1234,6 +1234,23 @@ pub(in crate::game) enum ParentScreen {
     Mod(String),
 }
 
+/// One disconnect bound to its active Disconnected screen (`client_last_disconnect`).
+pub(in crate::game) struct DisconnectOwner {
+    pub(in crate::game) screen_reason: sunrise_level::text::Text,
+    pub(in crate::game) server: Option<sunrise_hooks::connection::Server>,
+    pub(in crate::game) kind: mod_api::ClientDisconnectKind,
+    pub(in crate::game) transfer: bool,
+    pub(in crate::game) due: Option<std::time::Instant>,
+    pub(in crate::game) queued: std::cell::Cell<bool>,
+}
+/// An ended connection awaiting its Disconnected screen, bound in `finish_leave_server`.
+pub(in crate::game) struct PendingDisconnect {
+    pub(in crate::game) server: Option<sunrise_hooks::connection::Server>,
+    pub(in crate::game) kind: mod_api::ClientDisconnectKind,
+    pub(in crate::game) transfer: bool,
+    pub(in crate::game) due: Option<std::time::Instant>,
+}
+
 /// The game and its turn together, mutably: what a mod's host and the slot rules ask of the client's game.
 #[cfg(feature = "client")]
 pub struct ClientAt<'a, 'g> {
@@ -1877,6 +1894,14 @@ pub struct ClientState {
     /// The server this window connected to last over the network: kept while something may
     /// connect there again (game/network/remote/connection.rs).
     pub(in crate::game::client_side) last_connection: Option<sunrise_hooks::connection::Server>,
+    /// The disconnect owner bound to the active Disconnected screen, if any.
+    pub(in crate::game) disconnect_owner: Option<DisconnectOwner>,
+    /// An ended connection not yet bound to its Disconnected screen.
+    pub(in crate::game) pending_disconnect: Option<PendingDisconnect>,
+    /// The open connection arrived by server transfer, so its target is server-chosen.
+    pub(in crate::game) connection_transfer: bool,
+    /// Mod reconnect attempts at one address under the shared Extras backoff and cap.
+    pub(in crate::game) reconnect_attempts: (Option<String>, usize, Option<std::time::Instant>),
     /// A connection over the network is open: started, not yet closed (one `Hooks::left` or
     /// `Hooks::ended` each).
     pub connection_open: bool,
@@ -1996,6 +2021,8 @@ pub struct ClientState {
     /// the game's own draws during the call go through it (`with_lent_level_random`).
     pub lent_level_random:
         ClientOnly<Option<std::rc::Rc<std::cell::RefCell<mod_api::LegacyRandomSource>>>>,
+    /// True inside `add_running_effects` so an explicit `sprint_particles` draws vanilla's crumb.
+    pub(in crate::game) sprint_hook_active: bool,
     /// Mod screens' living scenes, per mod and clock id (game/modding/native_scene_live.rs).
     pub live_scenes: ClientOnly<std::cell::RefCell<native_scene_live::LiveScenes>>,
     /// The shader pack's state and bound mod pipeline slots as the latest frame's render callbacks read them, set before `Renderer::render` takes `self.renderer` away (`ClientOptionsClientHost::shader_pack_state`, `RenderAssets::pipeline_pack_bound`).
@@ -2552,6 +2579,10 @@ impl ClientState {
             mod_keys: Default::default(),
             native_mod_screen: None,
             last_connection: None,
+            disconnect_owner: None,
+            pending_disconnect: None,
+            connection_transfer: false,
+            reconnect_attempts: (None, 0, None),
             connection_open: false,
             pending_retry: None,
             retry_due: None,
@@ -2611,6 +2642,7 @@ impl ClientState {
             renderer: wr.renderer,
             skin_models: wc.skin_models,
             lent_level_random: wc.lent_level_random,
+            sprint_hook_active: false,
             live_scenes: wc.live_scenes,
             pack_frame_state: std::cell::Cell::new(None),
             pack_frame_slots: Default::default(),

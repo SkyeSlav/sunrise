@@ -51,7 +51,7 @@ fn inventory_release_post_distinguishes_quick_craft_from_swallowed_release() {
                 .lv
                 .world
                 .block_entities
-                .insert(pos, BlockEntity::Chest(vec![None; 27]));
+                .insert(pos, BlockEntity::Chest(vec![None; 27].into()));
             game.client
                 .remote
                 .as_mut()
@@ -808,6 +808,7 @@ fn context_menu_overlay_draw_order_disposal_and_action_reopen() {
                     pages: vec![sunrise_client::text::Text::literal("hello")],
                     page: 0,
                     lectern: None,
+                    book: None,
                 },
             );
             let book_only = game.hud(lp, [320, 200]);

@@ -1,15 +1,22 @@
 //! Living content types built through `mod_content::resource_root` and ticked
 //! in a mob world: class behaviour follows the template, tags follow the type id.
 use super::world::test_player;
-use super::{Mob, MobEvent, MobTypes, MobWorld, Species, TestMob, Who};
+use super::{Mob, MobEvent, MobTypes, MobWorld, Species, TestMob, Who, cube};
 use crate::store::base::BaseFlags;
 use mod_api::Side;
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use sunrise_core::geometry::Vec3;
 use sunrise_mod_package::{Package, content::Content, enabled::EnabledMods};
 
 /// Every entity type the fixtures' `ruby` mod declares, frozen into the registry once.
-const RUBY_ENTITY_TYPES: [&str; 4] = ["ruby:archer", "ruby:diver", "ruby:tagged", "ruby:untagged"];
+const RUBY_ENTITY_TYPES: [&str; 6] = [
+    "ruby:archer",
+    "ruby:diver",
+    "ruby:magmacube",
+    "ruby:slime",
+    "ruby:tagged",
+    "ruby:untagged",
+];
 
 fn register_ruby_entity_types() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
@@ -32,15 +39,13 @@ fn fixture(
     run: impl FnOnce(&MobWorld, &MobTypes),
 ) {
     register_ruby_entity_types();
-    let base = std::env::var_os("SUNRISE_TEST_RESOURCES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/sunrise-client/26.3")
-        });
-    assert!(
-        base.join("entity-types.json").exists(),
-        "prepared resources required"
-    );
+    let base = crate::prepared_test_root::prepared_root(&[&[
+        "entity-types.json",
+        "movement-properties.nbt",
+        "facts.json",
+        "gameplay-facts.json",
+        "items.json",
+    ]]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ruby.smod");
     let manifest = "id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
@@ -241,6 +246,86 @@ fn a_mod_type_on_the_drowned_swims_and_fights_in_water() {
                 "DrownedSwimUpGoal",
             ];
             assert_eq!(goal_names(&m, &names), vec![true; names.len()]);
+        },
+    );
+}
+
+/// Content cube types keep their template's size-scaled movement and split
+/// children keep the content type's registration id.
+#[test]
+#[ignore = "daily"]
+fn content_cube_types_keep_cube_behaviour_and_split_identity() {
+    fixture(
+        &[
+            (
+                "data/ruby/sunrise/entity_type/slime.json",
+                br#"{"template":"minecraft:slime"}"#,
+            ),
+            (
+                "data/ruby/sunrise/entity_type/magmacube.json",
+                br#"{"template":"minecraft:magma_cube"}"#,
+            ),
+        ],
+        |world, registry| {
+            arena(world, registry, |_, y, _| match y {
+                ..=63 => "minecraft:stone",
+                _ => "minecraft:air",
+            })
+        },
+        |w, types| {
+            for (id, template, species) in [
+                ("ruby:slime", "minecraft:slime", Species::Slime),
+                ("ruby:magmacube", "minecraft:magma_cube", Species::MagmaCube),
+            ] {
+                let (custom_type, vanilla_type) = (&types.types[id], &types.types[template]);
+                assert_eq!(custom_type.species, species);
+                assert_eq!(custom_type.class_id(), template);
+                assert_eq!(
+                    (custom_type.width, custom_type.height, custom_type.speed),
+                    (vanilla_type.width, vanilla_type.height, vanilla_type.speed)
+                );
+
+                let at = Vec3::new(0.5, 64.0, 0.5);
+                let mut custom = mob(types, id, at);
+                let mut vanilla = mob(types, template, at);
+                cube::set_size(&mut custom.mob, &mut custom.synced, 4);
+                cube::set_size(&mut vanilla.mob, &mut vanilla.synced, 4);
+                assert_eq!(custom.mob.extra.size, 4);
+                assert_eq!(custom.mob.width(), vanilla.mob.width());
+                assert_eq!(custom.mob.height(), vanilla.mob.height());
+                assert_eq!(
+                    custom.mob.movement_speed(custom.synced.read()),
+                    vanilla.mob.movement_speed(vanilla.synced.read())
+                );
+
+                custom.mob.random = sunrise_core::random::LegacyRandom::new(0);
+                vanilla.mob.random = sunrise_core::random::LegacyRandom::new(0);
+                assert_eq!(cube::split_count(&mut custom.mob), 2);
+                assert_eq!(cube::split_count(&mut vanilla.mob), 2);
+
+                let mut child = TestMob::new(2, custom.mob.kind.clone(), at, 0.0);
+                cube::split_child(
+                    &mut custom.mob,
+                    &custom.base,
+                    custom.synced.read(),
+                    &mut child.mob,
+                    &mut child.base,
+                    &mut child.synced,
+                    0,
+                );
+                assert_eq!(child.mob.kind.id, id);
+                assert_eq!(child.mob.extra.size, 2);
+
+                cube::jump(&mut custom.mob, &mut custom.base, custom.synced.read(), w);
+                cube::jump(
+                    &mut vanilla.mob,
+                    &mut vanilla.base,
+                    vanilla.synced.read(),
+                    w,
+                );
+                assert_eq!(custom.base.velocity.y, vanilla.base.velocity.y);
+                assert!(custom.base.velocity.y > 0.0);
+            }
         },
     );
 }

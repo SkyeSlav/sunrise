@@ -95,6 +95,8 @@ pub struct Menu {
     pub sent_data: Vec<Option<i16>>,
     /// Last data count reported as too wide for ContainerSetData on this opening.
     pub reported_unsent_data_len: Option<usize>,
+    /// Mod data owned by this opening through its removal callbacks.
+    pub attachments: Option<Box<sunrise_mod_runtime::attachments::Attachments>>,
     /// Committed live data owned by this blockless mod menu window, not a block entity.
     pub blockless_data: Vec<i32>,
     /// A content mod's menu type: its data slot count. Its clicks run on the
@@ -711,7 +713,8 @@ impl Slots {
             if let Some(e) = world.block_entities.get_mut(&k) {
                 for i in 0..n {
                     let stack = rest.next().flatten();
-                    if e.slots().get(i).and_then(Option::as_ref) != stack.as_ref() {
+                    let held = e.slots().get(i).and_then(Option::as_ref);
+                    if !ItemStack::slot_keeps(held, stack.as_ref()) {
                         *e.slot_mut(i).unwrap() = stack;
                     }
                 }
@@ -750,7 +753,8 @@ pub fn write_links(
             let Some(stack) = rest.next() else {
                 break;
             };
-            if e.slots().get(i).and_then(Option::as_ref) != stack.as_ref() {
+            let held = e.slots().get(i).and_then(Option::as_ref);
+            if !ItemStack::slot_keeps(held, stack.as_ref()) {
                 *e.slot_mut(i).unwrap() = stack;
                 moved = true;
             }
@@ -2427,6 +2431,7 @@ pub(crate) mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
 
             mod_type: Some(t),
@@ -2581,7 +2586,7 @@ pub(crate) mod tests {
         let stone = Some(ItemStack::new("minecraft:stone", 3));
         world.block_entities.insert(
             chest,
-            BlockEntity::Chest(vec![stick.clone(), None, stone.clone()]),
+            BlockEntity::Chest(vec![stick.clone(), None, stone.clone()].into()),
         );
         let t: &'static ModMenuType = Box::leak(Box::new(ModMenuType {
             id: "test:station",
@@ -2612,6 +2617,7 @@ pub(crate) mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
 
             mod_type: Some(t),
@@ -3887,6 +3893,7 @@ pub(crate) mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
 
             mod_type: None,
@@ -4020,6 +4027,7 @@ pub(crate) mod tests {
                 sent_data: Vec::new(),
                 blockless_data: Vec::new(),
                 reported_unsent_data_len: None,
+                attachments: None,
                 mod_type: Some(mod_type),
                 registry_id: "test:result_menu".into(),
                 craft: None,
@@ -4341,6 +4349,7 @@ pub(crate) mod tests {
             sent_data: Vec::new(),
             blockless_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             opening_item: None,
             block_openers: None,
             opener_block: None,
@@ -4434,6 +4443,7 @@ pub(crate) mod tests {
                 sent_data: Vec::new(),
                 blockless_data: Vec::new(),
                 reported_unsent_data_len: None,
+                attachments: None,
                 opening_item: None,
                 block_openers: None,
                 opener_block: None,
@@ -4533,6 +4543,7 @@ pub(crate) mod tests {
                 sent_data: Vec::new(),
                 blockless_data: Vec::new(),
                 reported_unsent_data_len: None,
+                attachments: None,
                 opening_item: None,
                 block_openers: None,
                 opener_block: None,
@@ -4724,6 +4735,7 @@ pub(crate) mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
             mod_type: Some(kind),
             registry_id: kind.id.into(),
@@ -4792,7 +4804,7 @@ pub(crate) mod tests {
         let k = (0, 64, 0);
         world
             .block_entities
-            .insert(k, BlockEntity::Chest(vec![None; 27]));
+            .insert(k, BlockEntity::Chest(vec![None; 27].into()));
         let generation = world
             .block_entities
             .generation(&k)
@@ -4814,6 +4826,7 @@ pub(crate) mod tests {
             drag: None,
             sent_data: Vec::new(),
             reported_unsent_data_len: None,
+            attachments: None,
             blockless_data: Vec::new(),
             mod_type: None,
             registry_id: "minecraft:generic_9x3".into(),
@@ -4853,7 +4866,7 @@ pub(crate) mod tests {
         // Replaced at the same position: a new entity, so still invalid.
         world
             .block_entities
-            .insert(k, BlockEntity::Chest(vec![None; 27]));
+            .insert(k, BlockEntity::Chest(vec![None; 27].into()));
         assert!(!menu.still_valid(
             context,
             &world,

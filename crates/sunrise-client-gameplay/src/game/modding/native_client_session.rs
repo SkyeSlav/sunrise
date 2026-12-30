@@ -41,6 +41,64 @@ impl crate::game::ClientGame<'_> {
         })
     }
 
+    /// The disconnect bound to the active Disconnected screen, if that screen still shows.
+    /// A reason the API cannot carry is returned as an error, never as plain words.
+    pub(in crate::game) fn native_client_last_disconnect(
+        &self,
+    ) -> Result<Option<mod_api::ClientDisconnect>, ClientSessionReadError> {
+        let Some(owner) = self.bound_disconnect() else {
+            return Ok(None);
+        };
+        Ok(Some(mod_api::ClientDisconnect::new(
+            owner.screen_reason.try_into_api()?,
+            owner
+                .server
+                .as_ref()
+                .map(|server| sunrise_client_lib::net::shown_address(&server.address)),
+            owner.kind,
+        )))
+    }
+
+    /// The owner only while its exact Disconnected screen is the active screen.
+    fn bound_disconnect(&self) -> Option<&crate::game::client_side::DisconnectOwner> {
+        let owner = self.client.disconnect_owner.as_ref()?;
+        let showing = matches!(
+            self.client.title.0.as_ref().map(|title| &title.mode),
+            Some(sunrise_client_lib::title::Mode::Multiplayer(
+                sunrise_client_lib::multiplayer::Screen::Disconnected { reason, .. }
+            )) if *reason == owner.screen_reason
+        );
+        showing.then_some(owner)
+    }
+
+    /// Queue a bounded reconnect to the bound screen's ordinary target.
+    pub(in crate::game) fn native_client_reconnect(&self) -> bool {
+        let Some(owner) = self.bound_disconnect() else {
+            return false;
+        };
+        if owner.transfer || owner.queued.get() {
+            return false;
+        }
+        let Some(server) = owner.server.as_ref() else {
+            return false;
+        };
+        if sunrise_client_lib::net::shown_address(&server.address) != server.address {
+            return false;
+        }
+        // Never override the Extras retry slot, and never queue before the shared due time.
+        let extras_busy = matches!(
+            self.client.title.0.as_ref().map(|title| &title.mode),
+            Some(sunrise_client_lib::title::Mode::Multiplayer(
+                sunrise_client_lib::multiplayer::Screen::Disconnected { retry: Some(_), .. }
+            ))
+        );
+        if extras_busy || owner.due.is_none_or(|due| std::time::Instant::now() < due) {
+            return false;
+        }
+        owner.queued.set(true);
+        true
+    }
+
     /// A snapshot of the applied language code, not a pending options selection.
     /// None outside a logged-in client world.
     pub(in crate::game) fn native_client_language(&self) -> Option<Arc<str>> {
@@ -108,6 +166,26 @@ impl crate::game::ClientGame<'_> {
             mod_api::Vec3::new(position.x, position.y, position.z),
             biting,
         ))
+    }
+
+    /// The open book menu's book and zero-based page. None outside a logged-in
+    /// client world or when no book menu is open.
+    pub(in crate::game) fn native_client_open_book_menu(
+        &self,
+    ) -> Option<mod_api::ClientOpenBookMenu> {
+        self.native_session()?;
+        match self.client.book.as_ref() {
+            Some(crate::game::books::BookScreen::View {
+                lectern: Some(_),
+                book,
+                page,
+                ..
+            }) => Some(mod_api::ClientOpenBookMenu::new(
+                book.as_ref().and_then(|b| b.try_into_api().ok()),
+                i32::try_from(*page).unwrap_or(i32::MAX),
+            )),
+            _ => None,
+        }
     }
 
     /// `Minecraft.rightClickDelay`, which `startUseItem` sets to 4 and the client tick counts
@@ -1073,6 +1151,94 @@ pub mod tests {
                     .client_fishing_hook()
                     .unwrap();
                 assert_eq!(hook.position, mod_api::Vec3::new(4.0, 5.0, 6.0));
+            });
+        });
+    }
+
+    /// The open book menu read follows only the open menu: a lectern block state
+    /// or tracked block entity book never reads, matching what a vanilla client is sent.
+    #[cfg(test)]
+    #[test]
+    #[ignore = "daily"]
+    fn open_book_menu_reads_only_the_open_menu() {
+        use sunrise_items::items::ItemStack;
+        use sunrise_level::containers::{BlockEntity, Lectern};
+
+        with_client_game(|game| {
+            game.with_here(|game, lp| {
+                let pos = mod_api::BlockPos::new(4, 64, 8);
+                let with_book = game
+                    .block_state_id("minecraft:lectern[has_book=true]")
+                    .unwrap();
+                // A tracked block entity book must not leak into the read.
+                let place_lectern = |lp: &mut crate::game::ClientTurn| {
+                    let world = &mut lp.common.lv.world;
+                    let chunk = sunrise_level::chunk::Chunk::empty(0, 0);
+                    world.chunks.insert((0, 0), std::sync::Arc::new(chunk));
+                    world.set(pos.x, pos.y, pos.z, with_book).unwrap();
+                    world.block_entities.insert(
+                        (pos.x, pos.y, pos.z),
+                        BlockEntity::Lectern(Lectern {
+                            book: Some(ItemStack::new("minecraft:written_book", 1)),
+                            page: 5,
+                        }),
+                    );
+                };
+                place_lectern(lp);
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None,
+                    "None before login"
+                );
+                // Login starts an empty world, so the lectern is placed again.
+                let _server = logged_client(game, lp);
+                place_lectern(lp);
+                // After login, a lectern with has_book and a tracked book still
+                // reads None while no menu is open.
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None,
+                    "no block-state or block-entity leak while no menu is open"
+                );
+                // The open menu supplies book and page.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 2,
+                    lectern: Some((pos.x, pos.y, pos.z)),
+                    book: Some(ItemStack::new("minecraft:written_book", 1)),
+                });
+                let menu = game
+                    .at_ref(lp)
+                    .client_session()
+                    .client_open_book_menu()
+                    .unwrap();
+                assert_eq!(menu.book.as_ref().map(|book| book.count()), Some(1));
+                assert_eq!(menu.page, 2);
+                // An open menu with an empty book slot still reads Some.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 2,
+                    lectern: Some((pos.x, pos.y, pos.z)),
+                    book: None,
+                });
+                let menu = game
+                    .at_ref(lp)
+                    .client_session()
+                    .client_open_book_menu()
+                    .unwrap();
+                assert_eq!(menu.book, None);
+                assert_eq!(menu.page, 2);
+                // A held-book view (lectern: None) reads None.
+                game.client.book = Some(crate::game::books::BookScreen::View {
+                    pages: Vec::new(),
+                    page: 0,
+                    lectern: None,
+                    book: Some(ItemStack::new("minecraft:written_book", 1)),
+                });
+                assert_eq!(
+                    game.at_ref(lp).client_session().client_open_book_menu(),
+                    None
+                );
             });
         });
     }

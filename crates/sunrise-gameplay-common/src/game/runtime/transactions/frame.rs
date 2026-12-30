@@ -1,3 +1,4 @@
+use super::super::advancements_common::MatchedCriteria;
 use super::super::maps::MapData;
 use super::*;
 use indexmap::{IndexMap, IndexSet};
@@ -14,10 +15,14 @@ use sunrise_sim::{
 /// What one frame kept of one level's storage, entities and streams, keyed inside by position or id.
 pub struct LevelJournal {
     pub key: LevelKey,
+    /// Position in the level retirement log before the first block entity write.
+    pub retirement_offset: Option<usize>,
     /// Each block entity as it was before this frame first wrote it, in first-write order.
     pub block_entities: IndexMap<Pos, Kept, FxBuild>, // ORDER: first-write replay order (no vanilla field)
     /// Rows moved out of storage when their block was replaced; the first `Some` wins.
     pub removed_block_entities: FxHashMap<Pos, Option<RemovedRow>>, // LOOKUP
+    /// Rows the staged block may not hold; what `onPlace` puts there at the commit may keep them.
+    pub displaced: FxHashMap<Pos, PlacedRow>, // LOOKUP
     /// Cells whose empty row is deliberate, so the commit creates none: removed by a mod, or staged with no entity.
     pub no_creation: FxHashSet<Pos>, // LOOKUP
     /// A decorated pot lives in its chunk's saved block-entity tags, not the slot table.
@@ -73,8 +78,10 @@ impl LevelJournal {
     pub fn new(key: LevelKey) -> Self {
         Self {
             key,
+            retirement_offset: None,
             block_entities: Default::default(),
             removed_block_entities: Default::default(),
+            displaced: Default::default(),
             no_creation: Default::default(),
             saved_pots: Default::default(),
             slots: Default::default(),
@@ -109,8 +116,10 @@ impl LevelJournal {
 
     /// Empties every map, keeping their capacities.
     pub fn reset(&mut self) {
+        self.retirement_offset = None;
         self.block_entities.clear();
         self.removed_block_entities.clear();
+        self.displaced.clear();
         self.no_creation.clear();
         self.saved_pots.clear();
         self.slots.clear();
@@ -147,6 +156,7 @@ impl LevelJournal {
     pub fn is_lightweight(&self) -> bool {
         self.block_entities.is_empty()
             && self.removed_block_entities.is_empty()
+            && self.displaced.is_empty()
             && self.no_creation.is_empty()
             && self.saved_pots.is_empty()
             && self.slots.is_empty()
@@ -180,6 +190,7 @@ impl LevelJournal {
     pub fn keep_bulk_block(&mut self, pos: Pos, state: u32) {
         self.level_save_gate
             .get_or_insert_with(SaveGateLease::enter);
+        self.displaced.remove(&pos);
         self.blocks
             .entry(pos)
             .and_modify(|kept| kept.strict = true)
@@ -226,6 +237,7 @@ impl LevelJournal {
     /// A nested commit: first images win, so the parent's older ones stay. Drains `child`.
     pub fn merge_child(&mut self, child: &mut LevelJournal) {
         debug_assert!(self.key == child.key);
+        self.retirement_offset = self.retirement_offset.or(child.retirement_offset.take());
         self.level_save_gate = self.level_save_gate.take().or(child.level_save_gate.take());
         // Narrow images go up only where this frame holds no whole capture of the position.
         for (pos, kept) in child.energy_only.drain() {
@@ -264,7 +276,11 @@ impl LevelJournal {
         }
         for pos in child.blocks.keys() {
             self.no_creation.remove(pos);
+            self.displaced.remove(pos);
         }
+        self.displaced
+            .retain(|pos, _| !child.no_creation.contains(pos)); // ORDER-FREE: each key independent
+        self.displaced.extend(child.displaced.drain()); // ORDER-FREE: keyed merge, each key independent
         self.no_creation.extend(child.no_creation.drain()); // ORDER-FREE: set union, order cannot reach output
         for (pos, block) in child.blocks.drain(..) {
             self.blocks
@@ -745,6 +761,10 @@ pub enum After {
         Vec<super::super::spill_common::Spawn>,
         Vec<([f64; 3], u32, i32)>,
     ),
+    /// A block transform's criterion, drops and tool wear, queued ahead of its block write.
+    BlockTransformUse(Box<BlockTransformUse>),
+    /// A block transform's particles, sound, statistic and game event, queued after its block write.
+    BlockTransform(Box<BlockTransformEffects>),
     /// Save, remesh and resend a changed biome column.
     Biome((i32, i32)),
     /// Deferred interaction effects, replayed in the same root-commit order.
@@ -879,6 +899,8 @@ impl After {
             | Self::BlockGameEvent(..)
             | Self::DestroyBlockGameEvent { .. }
             | Self::BlockDropSpawns(..)
+            | Self::BlockTransformUse(_)
+            | Self::BlockTransform(_)
             | Self::Biome(_)
             | Self::Drop(..)
             | Self::GrindstoneEvent(_)
@@ -917,6 +939,33 @@ impl After {
             | Self::RecipeBookSettings(..) => Scope::Global,
         }
     }
+}
+
+/// What `BlockTransformer.transformBlock` does before `setBlock`.
+pub struct BlockTransformUse {
+    pub player: Option<PlayerRef>,
+    pub hand: mod_api::Hand,
+    /// The `item_used_on_block` criteria met while the old block still stood.
+    pub criteria: Option<MatchedCriteria>,
+    pub drops: Vec<super::super::spill_common::Spawn>,
+    pub durability_trigger: Option<(ItemStack, i32)>,
+    pub broke_tool: Option<(ItemStack, ItemStack)>,
+    pub consumed_last: Option<ItemStack>,
+}
+
+/// What `BlockTransformer.transformBlock` and `ItemStack.useOn` do after `setBlock`.
+pub struct BlockTransformEffects {
+    pub player: Option<PlayerRef>,
+    pub hand: mod_api::Hand,
+    pub stack: ItemStack,
+    pub pos: [i32; 3],
+    pub old: BlockStateId,
+    pub new: BlockStateId,
+    pub sound: String,
+    pub particle: String,
+    pub copper_chest: bool,
+    pub exclude_predicted_guest: Option<u32>,
+    pub fallback_actor: Option<sunrise_sim::mobs::Who>,
 }
 
 /// Effects shared by transactional interaction contexts.

@@ -3160,6 +3160,7 @@ pub enum SlotSourceBody {
         component: ContainerComponent,
     },
     Empty,
+    Registered(RegisteredSlotSource),
 }
 impl SlotSourceBody {
     pub fn kind(&self) -> Option<SlotSourceKind> {
@@ -3170,6 +3171,7 @@ impl SlotSourceBody {
             Self::SlotRange { .. } => Some(SlotSourceKind::SlotRange),
             Self::Contents { .. } => Some(SlotSourceKind::Contents),
             Self::Empty => Some(SlotSourceKind::Empty),
+            Self::Registered(_) => None,
         }
     }
 }

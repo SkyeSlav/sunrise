@@ -15,8 +15,12 @@ use crate::{
 use std::sync::Arc;
 use sunrise_core::nbt::Tag;
 use sunrise_core::random::RandomSource;
+use sunrise_items::item_data::encoder_cache::EncoderCache;
 use sunrise_protocol::{
-    item::{Hashed, Stack},
+    item::{
+        Hashed, Stack,
+        persistent::{component_id, component_name},
+    },
     menu_extra,
     packets::{
         configuration::CustomPayload,
@@ -62,11 +66,11 @@ pub fn captured_sound_packet(
 
 pub(super) fn captured_sound_range(sound: &sunrise_game_data::sound_source::ServerSound) -> f64 {
     // SoundEvent.getRange multiplies as floats before the broadcast widens it.
-    f64::from(if sound.volume > 1.0 {
-        16.0 * sound.volume
-    } else {
-        16.0
-    })
+    // A declared Fixed range ignores volume; Variable and undeclared keep that formula.
+    f64::from(mod_api::__private::sound_event_hearing_range(
+        &sound.event,
+        sound.volume,
+    ))
 }
 
 /// A container click read from the world and not yet run (`Hub::prepare_click`).
@@ -289,7 +293,8 @@ impl Hub {
         // Level.playSound: soundSeedGenerator.nextLong per call, not the tick.
         let seed = self.next_sound_seed();
         let packet = self.sound_packet(name, at, volume, pitch, source, seed);
-        let range = f64::from(volume.max(1.0)) * 16.0;
+        let range = mod_api::__private::declared_fixed_sound_range(name)
+            .map_or_else(|| f64::from(volume.max(1.0)) * 16.0, f64::from);
         self.broadcast_near(level, at, range, &packet, except, players);
         self.send_viewed_sound(self.row(level).key.id(), at, range, None, || {
             packet.encode()
@@ -627,6 +632,7 @@ impl Hub {
                 drag: None,
                 sent_data: Vec::new(),
                 reported_unsent_data_len: None,
+                attachments: None,
                 blockless_data: Vec::new(),
 
                 mod_type,
@@ -872,6 +878,7 @@ impl Hub {
             let carried = g.close_menu_cursor(&mut parts, menu.window);
             let processing_inputs = menu.take_processing_inputs(&mut g.native_menu);
             let closed = menu.native_removed(g.uuid, g.menu_generation, &mut g.native_menu, false);
+
             Some((
                 ClosedHubMenu {
                     carried,
@@ -930,6 +937,18 @@ impl Hub {
             if g.menu_generation == generation && g.menu.as_ref().is_some_and(|m| m.removed) {
                 g.menu = None;
                 g.native_menu.clear();
+            }
+        });
+    }
+
+    /// Retire inventory-menu attachments when `Player.remove` ends the player's menus.
+    pub fn retire_inventory_menu_attachments(&mut self, conn: u32, generation: u64) {
+        let Some(i) = self.guests.connection_index(conn) else {
+            return;
+        };
+        self.guests.update(i, |g| {
+            if g.menu_generation == generation && g.menu.is_none() {
+                g.renew_menu_generation();
             }
         });
     }
@@ -1044,40 +1063,66 @@ impl Hub {
         Some(closed_menu)
     }
 
-    /// Project one live stack for a click claim. Reuse its admissions for the hash and
-    /// the projected bytes for a correction if the client guessed wrong.
+    /// `RemoteSlot.Synchronized.matches` for a slot the client claims to see as `predicted`, with
+    /// the projected bytes for a correction if it guessed wrong. The components are compared by
+    /// the hashes guest `i`'s player keeps, so by those of the cached codec.
     fn stack_against_claim(
         &mut self,
+        i: usize,
         source: &Option<ItemStack>,
         predicted: &Option<Hashed>,
     ) -> (Option<Stack>, bool) {
-        let Some(predicted) = predicted else {
-            return (self.stack(source), source.is_none());
+        let (Some(predicted), Some(source)) = (predicted, source) else {
+            return (self.stack(source), predicted.is_none() && source.is_none());
         };
+        let (wire, hashed) = self.hashed_stack(source);
+        let wire = Some(wire);
+        let Some(mut expected) = hashed.filter(|hashed| {
+            hashed.item == predicted.item
+                && hashed.count == predicted.count
+                && hashed.added.len() == predicted.added.len()
+        }) else {
+            return (wire, false);
+        };
+        let mut known = true;
+        if EncoderCache::takes_part() {
+            let mut kept = (self.guests).update(i, |g| std::mem::take(&mut g.component_hashes));
+            let items = self.encoder.items.clone();
+            let hashes = (expected.added.iter_mut())
+                .filter_map(|(id, hash)| Some((component_name(*id)?, hash)));
+            known = kept.kept(source, &items, hashes, |form, id| {
+                let hashed = self.hashed_stack(form).1?;
+                let id = component_id(id)?;
+                Some(hashed.added.iter().find(|(known, _)| *known == id)?.1)
+            });
+            (self.guests).update(i, |g| g.component_hashes = kept);
+        }
+        (wire, known && predicted.agrees_with(&expected))
+    }
+
+    /// One stack as it is sent and the hashes of its components, which reuse its admissions.
+    fn hashed_stack(&mut self, source: &ItemStack) -> (Stack, Option<Hashed>) {
         let projected = std::cell::RefCell::new(Vec::new());
         let wire = self.stack_projecting(source, &|effect| {
             projected.borrow_mut().push(effect.clone())
         });
         let projected = projected.into_inner();
-        let agreed = wire.as_ref().is_some_and(|wire| {
-            let names = SyncedNames {
-                builtin: &self.sync.builtin,
-                dynamic: &self.sync.dynamic,
-            };
-            if let Some(data) = source.as_ref().and_then(ItemStack::data) {
-                predicted.matches_with_admitted(wire, &names, &|name, bytes| {
-                    let matches =
-                        |effect: &sunrise_world::component_value::consume_effects::Admitted| {
-                            &effect.name == name && effect.wire.as_ref() == bytes
-                        };
-                    data.find_admitted_consume_effect(&matches)
-                        .or_else(|| projected.iter().find(|effect| matches(effect)).cloned())
-                })
-            } else {
-                predicted.matches(wire, &names)
-            }
-        });
-        (wire, agreed)
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let hashed = match source.data() {
+            None => Hashed::create(&wire, &names),
+            Some(data) => Hashed::create_with_admitted(&wire, &names, &|name, bytes| {
+                let matches =
+                    |effect: &sunrise_world::component_value::consume_effects::Admitted| {
+                        &effect.name == name && effect.wire.as_ref() == bytes
+                    };
+                data.find_admitted_consume_effect(&matches)
+                    .or_else(|| projected.iter().find(|effect| matches(effect)).cloned())
+            }),
+        };
+        (wire, hashed.ok())
     }
 
     /// `AbstractContainerMenu.synchronizeCarriedToRemote`: send only the cursor change.
@@ -1104,7 +1149,7 @@ impl Hub {
         }
         let carried = record.items.carried.clone();
         let (item, agreed) = match prediction {
-            Some(p) => self.stack_against_claim(&carried, &p.carried),
+            Some(p) => self.stack_against_claim(i, &carried, &p.carried),
             None => (self.stack(&carried), false),
         };
         self.guests.update(i, |g| {
@@ -1618,7 +1663,7 @@ impl Hub {
         for (slot, item) in items.iter().enumerate() {
             let net = match claimed.get(&slot) {
                 Some(predicted) => {
-                    let (net, agreed) = self.stack_against_claim(item, predicted);
+                    let (net, agreed) = self.stack_against_claim(i, item, predicted);
                     if agreed {
                         continue;
                     }
@@ -1915,7 +1960,7 @@ fn global_level_event_position(pos: [i32; 3], player: [f64; 3], same_level: bool
 
 #[cfg(test)]
 mod tests {
-    use super::{Slots, Tag, next_sound_seed, within_range};
+    use super::{Slots, Tag, captured_sound_range, next_sound_seed, within_range};
     use crate::containers::{mod_menu_type, with_mod_menu_types};
     use crate::lan::{data::SyncData, hub::tests::hub_with_sync};
     use sunrise_core::random::LegacyRandom;
@@ -2075,7 +2120,7 @@ mod tests {
             for pos in [first, second] {
                 world
                     .block_entities
-                    .insert(pos, BlockEntity::Chest(vec![None; 27]));
+                    .insert(pos, BlockEntity::Chest(vec![None; 27].into()));
             }
             hub.open_menu_window(
                 &world,
@@ -2098,7 +2143,7 @@ mod tests {
 
             world
                 .block_entities
-                .replace(replaced, BlockEntity::Chest(vec![None; 27]));
+                .replace(replaced, BlockEntity::Chest(vec![None; 27].into()));
             assert!(!menu.backing_valid(&world));
             assert_eq!(
                 menu.live_opener_positions(&world).collect::<Vec<_>>(),
@@ -2201,5 +2246,164 @@ mod tests {
         assert!(!within_range(at, at_radius, 16.0));
         assert!(within_range(at, [at[0] + 15.99, at[1], at[2]], 16.0));
         assert!(within_range(at, at, 16.0));
+    }
+
+    #[test]
+    fn a_declared_fixed_sound_broadcasts_at_its_range() {
+        struct Declare;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Declare {
+            fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+                r.declare_sound_event(
+                    "chime",
+                    mod_api::SoundSource::Blocks,
+                    mod_api::SoundEventRange::Fixed(8.0),
+                )
+                .unwrap();
+            }
+        }
+
+        let quiet = sunrise_game_data::sound_source::ServerSound {
+            event: "demo:chime".into(),
+            source: 4,
+            position: [0.0, 64.0, 0.0],
+            volume: 0.25,
+            pitch: 1.0,
+            seed: None,
+            entity: None,
+            except_entity: None,
+        };
+        let loud = sunrise_game_data::sound_source::ServerSound {
+            volume: 4.0,
+            ..quiet.clone()
+        };
+        assert_eq!(captured_sound_range(&quiet), 16.0);
+        assert_eq!(captured_sound_range(&loud), f64::from(16.0 * 4.0f32));
+
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("demo", Box::new(Declare))].into();
+        mod_platform::testing::with_registered_mods(mods, || {
+            assert_eq!(captured_sound_range(&quiet), 8.0);
+            assert_eq!(captured_sound_range(&loud), 8.0);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn menu_close_and_replace_immediately_retire_attachments() {
+        use mod_api::{AttachmentError, Holder};
+        use sunrise_mod_runtime::attachments::AttachmentType;
+        static PAGE: AttachmentType<u32> = AttachmentType {
+            namespace: "test",
+            name: "menu_page",
+            default: || 0,
+            codec: None,
+            copy_on_death: false,
+            sync_codec: None,
+        };
+        const KIND: &str = "minecraft:generic_9x1";
+        let mut sync = SyncData::empty();
+        sync.builtin
+            .registries
+            .insert("minecraft:menu".into(), Ids::from_names(vec![KIND.into()]));
+        let (mut hub, _packets, mut slab) = hub_with_sync(sync);
+        let conn = hub.guests[0].conn;
+        let title = Tag::String("Menu".into());
+
+        // Attachments live through remove_container_menu (close callbacks) and drop at finish_close_container.
+        let w1 = hub
+            .open_native_menu(conn, 1, title.clone(), vec![None], &mut slab)
+            .unwrap();
+        let gen1 = hub.guest(conn).unwrap().menu_generation;
+        let h1 = Holder::Menu {
+            window: w1,
+            opening: gen1,
+        };
+        PAGE.set(hub.guests.menu_attachments_mut(w1, gen1).unwrap(), h1, 5)
+            .unwrap();
+        assert!(hub.remove_container_menu(conn, w1, &mut slab).is_some());
+        assert_eq!(
+            PAGE.get_existing(hub.guests.menu_attachments_mut(w1, gen1).unwrap(), h1),
+            Ok(Some(5))
+        );
+        hub.finish_close_container(conn, gen1);
+        assert!(
+            hub.guests[0]
+                .menu
+                .as_ref()
+                .is_none_or(|m| m.attachments.is_none())
+        );
+        assert_eq!(
+            hub.guests.menu_attachments(w1, gen1).unwrap_err(),
+            AttachmentError::MissingHolder
+        );
+        assert!(hub.guests.menu_attachments(0, gen1).unwrap().is_none());
+
+        // Player removal retires the inventory opening even when the same guest row survives.
+        let inventory = Holder::Menu {
+            window: 0,
+            opening: gen1,
+        };
+        PAGE.set(
+            hub.guests.menu_attachments_mut(0, gen1).unwrap(),
+            inventory,
+            11,
+        )
+        .unwrap();
+        hub.retire_inventory_menu_attachments(conn, gen1);
+        let fresh = hub.guest(conn).unwrap().menu_generation;
+        assert_ne!(fresh, gen1);
+        assert_eq!(
+            hub.guests.menu_attachments(0, gen1).unwrap_err(),
+            AttachmentError::MissingHolder
+        );
+        assert!(hub.guests.menu_attachments_mut(0, gen1).is_none());
+        assert!(hub.guests.menu_attachments(0, fresh).unwrap().is_none());
+
+        // A replacement opened during close callbacks keeps its own map when the outer close finishes.
+        let w2 = hub
+            .open_native_menu(conn, 1, title.clone(), vec![None], &mut slab)
+            .unwrap();
+        let gen2 = hub.guest(conn).unwrap().menu_generation;
+        let h2 = Holder::Menu {
+            window: w2,
+            opening: gen2,
+        };
+        PAGE.set(hub.guests.menu_attachments_mut(w2, gen2).unwrap(), h2, 8)
+            .unwrap();
+        assert!(hub.remove_container_menu(conn, w2, &mut slab).is_some());
+        let w3 = hub
+            .open_native_menu(conn, 1, title, vec![None], &mut slab)
+            .unwrap();
+        let gen3 = hub.guest(conn).unwrap().menu_generation;
+        assert!(
+            hub.guests[0]
+                .menu
+                .as_ref()
+                .is_none_or(|m| m.attachments.is_none())
+        );
+        let h3 = Holder::Menu {
+            window: w3,
+            opening: gen3,
+        };
+        PAGE.set(hub.guests.menu_attachments_mut(w3, gen3).unwrap(), h3, 11)
+            .unwrap();
+        hub.finish_close_container(conn, gen2);
+        assert_eq!(
+            PAGE.get_existing(hub.guests.menu_attachments_mut(w3, gen3).unwrap(), h3),
+            Ok(Some(11))
+        );
+
+        // Hub-side close_container retires the map immediately without any pruner pass.
+        hub.close_container(conn, &mut slab);
+        assert!(
+            hub.guests[0]
+                .menu
+                .as_ref()
+                .is_none_or(|m| m.attachments.is_none())
+        );
+        assert_eq!(
+            hub.guests.menu_attachments(w3, gen3).unwrap_err(),
+            AttachmentError::MissingHolder
+        );
     }
 }

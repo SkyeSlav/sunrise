@@ -352,8 +352,8 @@ fn handler_only_slots_are_no_container() {
             {
                 let host: &mut dyn ServerHost = &mut game.at(lp);
                 let items = level.capability(host, &ITEMS, [x, 64, 4], None).unwrap();
-                let held: u32 = (0..items.size(host)).map(|i| items.amount(host, i)).sum();
-                assert_eq!(held, before + 1, "{block}: ITEMS");
+                let held: i64 = (0..items.size(host)).map(|i| items.amount(host, i)).sum();
+                assert_eq!(held, i64::from(before) + 1, "{block}: ITEMS");
                 assert!(
                     level.capability(host, &STORAGE, [x, 64, 4], None).is_some(),
                     "{block}: STORAGE"

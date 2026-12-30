@@ -1,6 +1,6 @@
 //! Read-only client session and local-player status.
 
-use crate::{BlockPos, GameMode, Identifier, Text, TextFormError, Vec3};
+use crate::{BlockPos, GameMode, Identifier, ItemStack, Text, TextFormError, Vec3};
 use core::ops::ControlFlow;
 
 /// Why a client-session read could not run.
@@ -48,6 +48,45 @@ pub struct ClientServer<'a> {
     /// integrated world. Renaming the world in-game leaves this key unchanged.
     /// Connections to a server this window does not own return `None`.
     pub save_folder: Option<&'a str>,
+}
+
+/// Why the bound disconnect ended, read with `ClientSession::client_last_disconnect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub enum ClientDisconnectKind {
+    /// The player was refused: kick, ban, whitelist, version, login, account, or address refusal.
+    Kicked,
+    /// The server closed, restarted, was full, or asked for a later retry.
+    ServerClosed,
+    /// The connection was lost or timed out.
+    NetworkError,
+    /// Anything else: an unclassified reason or a client-side end.
+    Other,
+}
+
+/// The disconnect bound to the active Disconnected screen and where it was.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientDisconnect {
+    /// The exact reason component the active Disconnected screen shows.
+    pub reason: Text,
+    /// The joined address redacted like `client_server`; redacted addresses cannot reconnect.
+    pub address: Option<String>,
+    /// Why the connection ended.
+    pub kind: ClientDisconnectKind,
+}
+
+impl ClientDisconnect {
+    /// A disconnect from its parts.
+    pub fn new(reason: Text, address: Option<String>, kind: ClientDisconnectKind) -> Self {
+        Self {
+            reason,
+            address,
+            kind,
+        }
+    }
 }
 
 /// The local player's item use as the client sees it (`LivingEntity.isUsingItem`,
@@ -446,5 +485,23 @@ impl ClientFishingHook {
     /// A fishing hook from its parts.
     pub fn new(position: Vec3, biting: bool) -> Self {
         Self { position, biting }
+    }
+}
+
+/// The open lectern menu's book and page, read with `ClientSession::client_open_book_menu`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(sunrise_mod_api_macros::Wire)]
+pub struct ClientOpenBookMenu {
+    /// The open menu's book; `None` when the book slot is empty or its stack has no mod API form.
+    pub book: Option<ItemStack>,
+    /// The open menu's zero-based page.
+    pub page: i32,
+}
+
+impl ClientOpenBookMenu {
+    /// An open book menu from its parts.
+    pub fn new(book: Option<ItemStack>, page: i32) -> Self {
+        Self { book, page }
     }
 }

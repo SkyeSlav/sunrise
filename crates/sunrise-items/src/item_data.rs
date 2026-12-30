@@ -17,6 +17,10 @@ mod wire_patch;
 use crate::banner_layer::BannerLayer;
 use crate::items::{ItemInfo, ItemStack};
 use persistence::encode_persistent_components;
+mod container_contents;
+pub mod encoder_cache;
+pub use container_contents::ContainerContents;
+use encoder_cache::{EncoderCache, Reads, keyed_patch};
 use sunrise_core::nbt::{Compound, JavaString, Tag};
 
 /// One item attribute modifier, as `ItemAttributeModifiers.Entry` holds it.
@@ -65,10 +69,15 @@ pub fn modifier_rows(tag: &Tag) -> Vec<ModifierRow> {
         })
         .collect()
 }
+use mod_vocab::__private::{SharedComponents, has_shared_components, new_shared_component};
+use mod_vocab::SharedComponent;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Enchantment id and level, in insertion order.
 pub type Levels = Vec<(Arc<str>, u32)>;
+#[cfg(test)]
+mod shared_component_tests;
 pub mod trim;
 pub use trim::Trim;
 
@@ -117,7 +126,7 @@ pub struct StackData {
     /// `minecraft:trim`: (material, pattern).
     pub trim: Option<Trim>,
     /// `minecraft:container` (shulker boxes): the non-empty slots.
-    pub container: Vec<(u8, ItemStack)>,
+    pub container: ContainerContents,
     /// `minecraft:charged_projectiles` (a loaded crossbow).
     pub charged: Vec<ItemStack>,
     /// `minecraft:fireworks`: flight duration and explosions (None: the
@@ -160,6 +169,8 @@ pub struct StackData {
     /// Components Sunrise does not model, in key order. Custom data is decoded
     /// on insertion; malformed loaded values remain opaque for lossless fallback.
     other: Vec<(String, Tag)>,
+    /// Values registered with `ComponentType::shared_value`, which copies of this stack share.
+    shared: SharedComponents,
     /// What the server sent for this stack, for sending it back unchanged.
     pub wire: Wire,
 }
@@ -217,6 +228,7 @@ impl StackData {
             stew_effects,
             map_post_processing,
             other: preserved,
+            shared,
             wire,
         } = self;
         let effective_enchantments = if overlay_enchantments.is_empty() {
@@ -227,8 +239,9 @@ impl StackData {
         let effective_trim = overlay_trim.or(trim.as_ref());
         let preserved_eq = if skip_instance_identity {
             preserved_eq_ignoring_instance_identity(preserved, &other.other)
+                && stacking_shared(shared).eq(stacking_shared(&other.shared))
         } else {
-            preserved == &other.other && wire == &other.wire
+            preserved == &other.other && shared == &other.shared && wire == &other.wire
         };
         damage_set == &other.damage_set
             && banner_patterns_set == &other.banner_patterns_set
@@ -307,6 +320,7 @@ impl StackData {
             stew_effects,
             map_post_processing,
             other: preserved,
+            shared,
             wire: _,
         } = self;
         damage_set.hash(state);
@@ -359,8 +373,14 @@ impl StackData {
             {
                 entry.hash(state);
             }
+            for value in stacking_shared(shared) {
+                (value.id(), value.value()).hash(state);
+            }
         } else {
             preserved.hash(state);
+            for value in shared.iter() {
+                (value.id(), value.value()).hash(state);
+            }
         }
     }
 }
@@ -441,6 +461,13 @@ fn preserved_eq_ignoring_instance_identity(a: &[(String, Tag)], b: &[(String, Ta
             _ => return false,
         }
     }
+}
+
+/// The shared values that stack-merging equality compares.
+fn stacking_shared(shared: &SharedComponents) -> impl Iterator<Item = &SharedComponent> {
+    shared
+        .iter()
+        .filter(|value| !is_instance_identity_component(value.id().as_str()))
 }
 
 /// Hashes enchantments as `enchantments_equal` compares them: as a multiset.
@@ -545,13 +572,15 @@ impl Wire {
     }
 
     pub fn from_network(
-        decoded: ItemStack,
+        mut decoded: ItemStack,
         patch: Arc<[u8]>,
         effect_mapping: Option<Arc<()>>,
         admitted_effects: Arc<[Admitted]>,
         effect_refused: bool,
         component_id: fn(&str) -> Option<i32>,
     ) -> Self {
+        // A later in-place change must show as a difference from what the server sent.
+        decoded.detach_shared();
         Self(Some(Arc::new(WireData {
             decoded,
             patch,
@@ -765,11 +794,28 @@ impl StackData {
             })
     }
 
-    /// Borrow preserved components without bypassing their insertion codecs.
+    /// Borrow preserved components without bypassing their insertion codecs. Those registered with
+    /// `ComponentType::shared_value` are in [`Self::shared`] instead.
     pub fn preserved_components(&self) -> &[(String, Tag)] {
         &self.other
     }
-    /// A preserved component's saved value.
+    /// The values this stack shares with its copies.
+    pub fn shared(&self) -> &SharedComponents {
+        &self.shared
+    }
+    /// Hold the values of `shared` in place of this stack's own of the same components.
+    pub fn adopt_shared(&mut self, shared: &SharedComponents) {
+        self.shared.adopt(shared);
+    }
+    /// A preserved or shared component's value now, for an id that a mod may have registered.
+    pub fn value(&self, id: &str) -> Option<Cow<'_, Tag>> {
+        match self.shared.get(id) {
+            Some(shared) => Some(Cow::Owned(shared.value())),
+            None => self.saved_other(id).map(Cow::Borrowed),
+        }
+    }
+    /// A preserved component's saved value. One registered with `ComponentType::shared_value`
+    /// has none: read it with [`Self::value`].
     pub fn other(&self, id: &str) -> Option<&Tag> {
         if id == "minecraft:custom_name" {
             return self.custom_name.as_ref();
@@ -809,7 +855,7 @@ impl StackData {
     /// components `components_tag` saves, plus the transient ones it leaves out
     /// (`map_post_processing`), without encoding anything.
     pub fn sets_component(&self, id: &str) -> bool {
-        if self.other.iter().any(|(key, _)| key == id) {
+        if self.other.iter().any(|(key, _)| key == id) || self.shared.get(id).is_some() {
             return true;
         }
         match id {
@@ -909,6 +955,14 @@ impl StackData {
     /// effect payloads refuse replacement without changing the previous value or cache.
     pub fn set_other(&mut self, id: &str, value: Option<Tag>) {
         let value = value.map(|value| incoming_component(id, &value).unwrap_or(value));
+        self.shared.remove(id);
+        if let Some(shared) = value
+            .as_ref()
+            .and_then(|value| new_shared_component(id, value))
+        {
+            self.shared.insert(shared);
+            return;
+        }
         if matches!(id, cooking_fuel::ID | cooking_fuel::REMOVED) {
             if value.is_some() {
                 let opposite = if id == cooking_fuel::ID {
@@ -1216,6 +1270,12 @@ impl StackData {
         data.other
             .extend(replacement.other.into_iter().filter(|(key, _)| edited(key)));
         data.other.sort_by(|a, b| a.0.cmp(&b.0));
+        data.shared.retain(|key| !edited(key));
+        for value in replacement.shared.iter() {
+            if edited(value.id().as_str()) {
+                data.shared.insert(value.clone());
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1234,7 +1294,7 @@ pub fn destroyed_container(items: &crate::items::Items, stack: &mut ItemStack) -
         return Vec::new();
     }
     // `set(CONTAINER, ItemContainerContents.EMPTY)`: no slot left filled.
-    let mut held = std::mem::take(&mut data.container);
+    let mut held = std::mem::take(&mut data.container).into_slots();
     stack.tidy();
     // `nonEmptyItemCopyStream` walks the 256 slots in order.
     held.sort_by_key(|(slot, _)| *slot);
@@ -1323,6 +1383,21 @@ impl ItemStack {
     }
     pub fn data(&self) -> Option<&StackData> {
         self.extra.as_deref()
+    }
+    /// Whether both stacks hold the same shared values, not only equal ones.
+    pub fn same_shared(&self, other: &Self) -> bool {
+        const NONE: &SharedComponents = &SharedComponents::new();
+        let [ours, theirs] =
+            [self, other].map(|stack| stack.data().map_or(NONE, StackData::shared));
+        ours.is_same(theirs)
+    }
+    /// Whether writing `stack` to a slot holding `held` changes nothing: equal stacks can still hold
+    /// different shared values, and the slot must take the written ones.
+    pub fn slot_keeps(held: Option<&Self>, stack: Option<&Self>) -> bool {
+        match (held, stack) {
+            (Some(held), Some(stack)) => held == stack && held.same_shared(stack),
+            (held, stack) => held.is_none() && stack.is_none(),
+        }
     }
     /// The data `ItemStack.get(id)` reads component `id` from: the stack's own when its changes
     /// set it, none when they remove it (a `!id` entry), else the item's prototype when that has
@@ -1879,13 +1954,37 @@ impl ItemStack {
         let ids: Vec<String> = self
             .data()
             .into_iter()
-            .flat_map(|data| &data.other)
-            .filter(|(key, _)| is_instance_identity_component(key))
-            .map(|(key, _)| key.strip_prefix('!').unwrap_or(key).to_owned())
+            .flat_map(|data| {
+                let shared = data.shared.iter().map(|shared| shared.id().as_str());
+                data.other.iter().map(|(key, _)| &**key).chain(shared)
+            })
+            .filter(|key| is_instance_identity_component(key))
+            .map(|key| key.strip_prefix('!').unwrap_or(key).to_owned())
             .collect();
         if !ids.is_empty() {
             self.drop_component_entries(&ids);
         }
+    }
+    /// Give this stack, and those inside it, shared values of their own.
+    fn detach_shared(&mut self) {
+        if !has_shared_components() {
+            return;
+        }
+        let Some(data) = self.extra.as_deref_mut() else {
+            return;
+        };
+        data.shared.detach();
+        let decorations = data.pot_decorations.iter_mut();
+        data.charged
+            .iter_mut()
+            .chain(&mut data.bundle_contents)
+            .chain(decorations.flat_map(|sides| sides.iter_mut().flatten()))
+            .for_each(Self::detach_shared);
+        data.container.edit(|slots| {
+            slots
+                .iter_mut()
+                .for_each(|(_, stack)| stack.detach_shared())
+        });
     }
     /// Compare live component identity as `PatchedDataComponentMap.fromPatch` does:
     /// ignore sets equal to the prototype and removals of absent defaults. This
@@ -2602,7 +2701,7 @@ pub fn live_component_patch_matching(
 /// An explicit snapshot of persistable components, including overrides equal to the item's default.
 /// Persistent stacks use [`encode_components`] with the loaded catalog instead.
 pub fn component_snapshot(stack: &ItemStack) -> Option<Tag> {
-    encode_persistent_components(stack, true, &|_| true)
+    encode_persistent_components(stack, true, &|_| true, &raw_template_tag)
 }
 
 /// `ItemStack.getComponents`: the item's prototype with the stack's patch over it.
@@ -2627,11 +2726,16 @@ pub fn effective_components_named(
         let value = prototype?.get_str(name)?;
         Some(((&**name).into(), value.clone()))
     });
-    let patch = encode_persistent_components(stack, true, &|id| {
-        names
-            .iter()
-            .any(|name| **name == *id || name.strip_prefix("minecraft:") == Some(id))
-    });
+    let patch = encode_persistent_components(
+        stack,
+        true,
+        &|id| {
+            names
+                .iter()
+                .any(|name| **name == *id || name.strip_prefix("minecraft:") == Some(id))
+        },
+        &raw_template_tag,
+    );
     sunrise_world::loot::copy::components_with_patch(Some(&own.collect()), patch.as_ref())
 }
 
@@ -2647,7 +2751,7 @@ pub fn encode_extra_components_matching(
     stack: &ItemStack,
     selector: impl Fn(&str) -> bool,
 ) -> Option<Tag> {
-    encode_persistent_components(stack, false, &selector)
+    encode_persistent_components(stack, false, &selector, &raw_template_tag)
 }
 
 fn keep_component_patch_entry(
@@ -2688,20 +2792,53 @@ pub fn component_patch_filter<'a>(
 
 /// The saved `DataComponentPatch.CODEC`, compared against the loaded prototype.
 /// Nested templates retain their raw patches, including redundant entries and removals.
+/// Components registered with `ComponentType::cached_encoding` go through the encoder cache.
 pub fn encode_components(stack: &ItemStack, items: &crate::items::Items) -> Option<Tag> {
-    let mut components = encode_persistent_components(stack, true, &|_| true)?;
+    let keep = component_patch_filter(stack, items);
+    encode_kept_components(stack, items.encoder_cache(), |id| {
+        match id.0.strip_prefix(&[u16::from(b'!')]) {
+            Some(removed) => keep(&JavaString(removed.to_vec()), true),
+            None => keep(id, false),
+        }
+    })
+}
+
+/// [`encode_components`] of a stack that a text shows, for when the text is written; None where that is always `live`, its components now.
+pub fn encode_components_when_written(
+    stack: &ItemStack,
+    items: &crate::items::Items,
+    live: &Tag,
+) -> Option<impl Fn() -> Option<Tag> + Send + Sync + use<>> {
+    let Tag::Compound(live) = live else {
+        return None;
+    };
+    EncoderCache::takes_part().then(|| {
+        let ids: Vec<JavaString> = live.keys().cloned().collect();
+        let (stack, cache) = (stack.clone(), items.shared_encoder_cache());
+        move || encode_kept_components(&stack, &cache, |id| ids.contains(id))
+    })
+}
+
+/// The patch of `stack` with the components, or `!` removals, that `keep` answers for.
+fn encode_kept_components(
+    stack: &ItemStack,
+    cache: &EncoderCache,
+    keep: impl Fn(&JavaString) -> bool,
+) -> Option<Tag> {
+    let cached = EncoderCache::takes_part();
+    let mut components = if cached {
+        keyed_patch(stack, Reads::Equals)?
+    } else {
+        component_snapshot(stack)?
+    };
     if let Tag::Compound(entries) = &mut components {
-        let keep = component_patch_filter(stack, items);
-        entries.retain(|id, _| {
-            if let Some(removed) = id.0.strip_prefix(&[u16::from(b'!')]) {
-                keep(&JavaString(removed.to_vec()), true)
-            } else {
-                keep(id, false)
-            }
-        });
+        entries.retain(|id, _| keep(id));
         if entries.is_empty() {
             return None;
         }
+    }
+    if cached {
+        cache.encode_patch(stack, &mut components);
     }
     Some(components)
 }
@@ -2709,6 +2846,17 @@ pub fn encode_components(stack: &ItemStack, items: &crate::items::Items) -> Opti
 /// typed map post-processing directive.
 pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
     components_tag_inner(damage, data, true, false, &|_| true, &raw_template_tag)
+}
+
+/// `ItemContainerContents.CODEC`.
+fn container_tag(slots: &[(u8, ItemStack)], template_tag: &impl Fn(&ItemStack) -> Tag) -> Tag {
+    let slot = |(slot, stack): &(u8, ItemStack)| {
+        Tag::compound([
+            ("slot", Tag::Int(i32::from(*slot))),
+            ("item", template_tag(stack)),
+        ])
+    };
+    Tag::List(slots.iter().map(slot).collect())
 }
 
 fn components_tag_inner(
@@ -2908,17 +3056,10 @@ fn components_tag_inner(
             entries.push(("minecraft:ominous_bottle_amplifier", Tag::Int(i32::from(a))));
         }
         if !d.container.is_empty() && selector("minecraft:container") {
-            let slots = d
-                .container
-                .iter()
-                .map(|(slot, stack)| {
-                    Tag::compound([
-                        ("slot", Tag::Int(i32::from(*slot))),
-                        ("item", template_tag(stack)),
-                    ])
-                })
-                .collect();
-            entries.push(("minecraft:container", Tag::List(slots)));
+            entries.push((
+                "minecraft:container",
+                container_tag(&d.container, template_tag),
+            ));
         }
     }
     let mut out: sunrise_core::nbt::Compound = entries
@@ -2932,6 +3073,9 @@ fn components_tag_inner(
             }
             out.entry(JavaString::from(k.as_str()))
                 .or_insert_with(|| canonical_other_component(k, v));
+        }
+        for value in d.shared.iter().filter(|v| selector(v.id().as_str())) {
+            out.insert(JavaString::from(value.id().as_str()), value.value());
         }
     }
     (!out.is_empty()).then_some(Tag::Compound(out))
@@ -3237,7 +3381,7 @@ fn decode_components_map(
                     ))
                 })
                 .collect(),
-            _ => Vec::new(),
+            _ => Default::default(),
         },
         ominous_banner: false,
         ominous_amplifier: seen
@@ -3249,6 +3393,7 @@ fn decode_components_map(
         bundle_selected: BundleSelected::default(),
         bundle_weight: Default::default(),
         other: Vec::new(),
+        shared: SharedComponents::new(),
         wire: Wire::default(),
     };
     // DataComponentPatch.CODEC visits NbtOps' compound entries in Java map
@@ -3300,6 +3445,8 @@ fn decode_components_map(
         {
             data.other
                 .push((key, Tag::compound(Vec::<(&str, Tag)>::new())));
+        } else if let Some(shared) = new_shared_component(&key, v) {
+            data.shared.insert(shared);
         } else if !MODELLED.contains(&key.as_str()) {
             // Loading has no error channel: keep malformed source values opaque,
             // but never leave a valid flattened custom-data compound undecoded.
@@ -3622,7 +3769,7 @@ mod tests {
             let mut stack = ItemStack::new("minecraft:firework_rocket", count);
             let data = stack.data_mut();
             data.fireworks = Some((2, Vec::new()));
-            data.container = vec![(0, sword)];
+            data.container = vec![(0, sword)].into();
             data.bundle_selected = BundleSelected(selected);
             let decoded = stack.clone();
             stack.data_mut().wire = Wire::new(decoded, patch.into());
@@ -5135,7 +5282,7 @@ mod tests {
                         ))
                     })
                     .collect(),
-                _ => Vec::new(),
+                _ => Default::default(),
             },
             ominous_banner: c
                 .get("minecraft:item_name")
@@ -5154,6 +5301,7 @@ mod tests {
             bundle_selected: BundleSelected::default(),
             bundle_weight: Default::default(),
             other: Vec::new(),
+            shared: SharedComponents::new(),
             wire: Wire::default(),
         };
         if let Tag::Compound(map) = c {

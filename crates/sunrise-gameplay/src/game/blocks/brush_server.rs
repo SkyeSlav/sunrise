@@ -1,6 +1,7 @@
 use super::Hit;
 use sunrise_core::random::RandomSource;
 use sunrise_gameplay::brushing::{USE_DURATION, completion_state};
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_level::containers::BlockEntity;
 use sunrise_sim::save;
 
@@ -278,12 +279,14 @@ impl crate::game::ServerGame<'_> {
             return;
         };
         let table = table.to_string_lossy();
-        let mut tag = save::block_entity_encode::encode(
-            key,
-            &BlockEntity::Brushable(b.clone()),
-            "minecraft:brushable_block",
-            self.common.res.items(),
-        );
+        let mut tag = encoding_live(|| {
+            save::block_entity_encode::encode(
+                key,
+                &BlockEntity::Brushable(b.clone()),
+                "minecraft:brushable_block",
+                self.common.res.items(),
+            )
+        });
         let (brusher, luck) = if with_player {
             self.trigger_loot_table(lp, &table);
             (self.acting_loot_facts(lp), self.acting_luck(lp))

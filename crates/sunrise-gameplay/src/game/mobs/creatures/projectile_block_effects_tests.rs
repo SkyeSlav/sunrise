@@ -82,6 +82,7 @@ fn fire_lava_and_water_reach_a_projectile_in_its_tick() {
         &[
             "fire",
             "lava",
+            "already_in_lava",
             "water",
             "lava_impact_batch",
             "bullet_block_hit",
@@ -258,6 +259,46 @@ fn fire_lava_and_water_reach_a_projectile_in_its_tick() {
                         .any(|s| s == "minecraft:entity.shulker_bullet.hurt")
                 );
                 assert!(sounds.iter().any(|s| s == "minecraft:entity.generic.burn"));
+            }
+            // A bullet already in lava burns from the block effects of its move: Hostile, pitched by its own random.
+            Ok("already_in_lava") => {
+                game.options.dedicated = Some(Vec::new());
+                lp.common
+                    .lv
+                    .world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let lava = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:lava")
+                    .unwrap();
+                lp.common.lv.world.set(0, 64, 0, lava).unwrap();
+                let mut shot = Projectile::new(
+                    ProjectileKind::ShulkerBullet {
+                        target: None,
+                        dir: None,
+                        steps: 0,
+                        delta: [0.0; 3],
+                    },
+                    at(),
+                    None,
+                );
+                shot.first_tick = false;
+                let key = admit_projectile(game, lp, 74, shot, Vec3::ZERO);
+                let mut own = lp.common.lv.store.random_mut(key).unwrap().clone();
+                let expected = 2.0 + own.next_float() * 0.4;
+                game.start_audio_capture();
+                game.tick_projectiles(lp).unwrap();
+                let sounds = std::mem::take(&mut game.server.pending_sounds);
+                game.stop_audio_capture();
+                let burns: Vec<_> = sounds
+                    .iter()
+                    .filter(|s| s.event == "minecraft:entity.generic.burn")
+                    .map(|s| (s.source, s.pitch.to_bits()))
+                    .collect();
+                assert_eq!(burns, [(SoundSource::Hostile.index(), expected.to_bits())]);
             }
             // Water puts a burning projectile out, and the move that did plays
             // the extinguish hiss.

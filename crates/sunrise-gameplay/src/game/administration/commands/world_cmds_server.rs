@@ -905,6 +905,8 @@ impl crate::game::ServerGame<'_> {
                 .map(|g| sunrise_gameplay_common::game::combat_common::PlayerCredit(g.uuid));
                 let now = self.level_data.game_time;
                 let attack = self.current_attack(lp);
+                let pierce = self.target_level(lp, target) == lp.common.lv.dim()
+                    && by.is_some_and(|direct| self.direct_target_pierces(lp, direct));
                 self.for_player(lp, target, |g, lp| {
                     g.with_attack(lp, attack, |g, lp| {
                         match source_note {
@@ -925,6 +927,7 @@ impl crate::game::ServerGame<'_> {
                             }
                             ResolvedDamageSourceNote::None => {}
                         }
+                        lp.pl.combat.0.piercing_hit = pierce;
                         let earlier = damage_broadcasts(lp);
                         let hurt =
                             g.hurt_player_from(lp, amount, from, ty, attacker, creative_source);

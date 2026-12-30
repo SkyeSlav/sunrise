@@ -450,7 +450,7 @@ impl crate::game::ServerGame<'_> {
                     }
                     None => self.guest_death_message(lp, conn, me),
                 };
-                let message = sunrise_sim::lan::data::component_nbt(&text.component());
+                let message = sunrise_sim::lan::data::component_nbt(&text.written_component());
                 let board = &self.common.score.board;
                 let Some(host) = self.server.lan.as_ref() else {
                     return;

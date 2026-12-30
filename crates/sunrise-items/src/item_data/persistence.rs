@@ -4,6 +4,7 @@ pub(super) fn encode_persistent_components(
     stack: &ItemStack,
     include_damage: bool,
     selector: &impl Fn(&str) -> bool,
+    template_tag: &impl Fn(&ItemStack) -> Tag,
 ) -> Option<Tag> {
     let mut components = components_tag_inner(
         stack.damage,
@@ -11,7 +12,7 @@ pub(super) fn encode_persistent_components(
         include_damage,
         false,
         selector,
-        &raw_template_tag,
+        template_tag,
     )?;
     // DataComponentPatch.CODEC filters transient SET/REMOVE entries, including
     // typed nested stack patches carried by persistent text and item codecs.

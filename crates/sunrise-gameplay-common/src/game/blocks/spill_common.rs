@@ -6,6 +6,7 @@ use sunrise_core::fast_hash::FxHashMap;
 use sunrise_core::position::BlockPos;
 use sunrise_core::random::RandomSource;
 use sunrise_game_data::block_entity_nbt;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_items::items::{ItemStack, Items};
 use sunrise_level::containers::BlockEntity;
 use sunrise_sim::{block_entity_item, furnace::FurnaceCooking};
@@ -30,6 +31,7 @@ pub fn source_snapshot(
     name: Option<Tag>,
     lock: Option<&Tag>,
     state: BlockStateId,
+    dimension: Option<mod_api::DimensionKey>,
 ) -> sunrise_world::loot::copy::BlockSource {
     if let Tag::Compound(fields) = &mut saved {
         if let Some(name) = name {
@@ -44,12 +46,22 @@ pub fn source_snapshot(
     if let Tag::Compound(fields) = &mut nbt {
         fields.remove_str("keepPacked");
     }
-    let collected = crate::game::block_items::mod_collected(&nbt, state);
+    let collected = crate::game::block_items::mod_collected(&nbt, state, dimension);
     let components = block_entity_item::collected_components_with_hooks(&nbt, collected.as_ref());
-    sunrise_world::loot::copy::BlockSource { nbt, components }
+    let shared = collected
+        .as_ref()
+        .map(mod_api::__private::output_shared_components)
+        .cloned()
+        .unwrap_or_default();
+    sunrise_world::loot::copy::BlockSource {
+        nbt,
+        components,
+        shared,
+    }
 }
 
-/// Captures the live, saved or empty block entity for a loot roll.
+/// Captures the live, saved or empty block entity for a loot roll, which Java hands over without
+/// saving it.
 pub fn world_source(
     world: &sunrise_level::world::World,
     pos: [i32; 3],
@@ -57,12 +69,13 @@ pub fn world_source(
     items: &Items,
     encode: impl FnOnce((i32, i32, i32), &BlockEntity, &str) -> Tag,
     state: BlockStateId,
+    dimension: Option<mod_api::DimensionKey>,
 ) -> Option<std::sync::Arc<sunrise_world::loot::copy::BlockSource>> {
     let key = (pos[0], pos[1], pos[2]);
     let saved = match world.block_entities.get(&key) {
-        Some(entity) => {
+        Some(entity) => encoding_live(|| {
             live_full_metadata(world, key, entity, block, items, encode(key, entity, block))
-        }
+        }),
         None => saved_entity(world, pos).or_else(|| {
             // Sparse storage can omit an empty block entity, but its type's
             // implicit components still belong to the loot source. Use the
@@ -84,6 +97,7 @@ pub fn world_source(
         world.block_names.get(&key).cloned(),
         world.block_lock(key),
         state,
+        dimension,
     )))
 }
 
@@ -125,12 +139,13 @@ impl Pending {
         pos: [i32; 3],
         saved: Tag,
         state: BlockStateId,
+        dimension: Option<mod_api::DimensionKey>,
     ) {
         let key = (pos[0], pos[1], pos[2]);
         let name = world.block_names.get(&key).cloned();
         self.record_source(
             pos,
-            source_snapshot(saved, name, world.block_lock(key), state),
+            source_snapshot(saved, name, world.block_lock(key), state, dimension),
             &world.item_catalog,
         );
     }
@@ -139,9 +154,11 @@ impl Pending {
         pos: [i32; 3],
         tag: &sunrise_core::nbt::Tag,
         state: BlockStateId,
+        dimension: Option<mod_api::DimensionKey>,
         items: &sunrise_items::items::Items,
     ) {
-        self.record_source(pos, source_snapshot(tag.clone(), None, None, state), items);
+        let source = source_snapshot(tag.clone(), None, None, state, dimension);
+        self.record_source(pos, source, items);
     }
     pub fn record_source(
         &mut self,
@@ -305,6 +322,15 @@ impl<'a> BlockDropEntity<'a> {
             Self::Resident(generation, data)
         } else {
             data.map_or(Self::None, Self::Saved)
+        }
+    }
+
+    /// The saved data a drop or experience hook is lent: only when it gets no resident handle.
+    pub fn lent_data(self, resident: bool) -> Option<&'a Compound> {
+        match self {
+            Self::Saved(data) => Some(data),
+            Self::Resident(_, data) if !resident => data,
+            Self::None | Self::Resident(..) => None,
         }
     }
 }
@@ -992,6 +1018,7 @@ impl GameLevel<'_> {
             self.items,
             |key, entity, block| self.encode_live_block_entity(key, entity, block),
             state,
+            mod_api::LevelHost::dimension(self),
         );
         let tool = self.interacting_tool.clone();
         let drops = self.roll_block_table(BlockTableRoll {
@@ -1029,17 +1056,21 @@ impl GameLevel<'_> {
         let key = (pos.x, pos.y, pos.z);
         let at = [pos.x, pos.y, pos.z];
         self.unpack_loot(super::container_loot_level::LootTarget::Block(key), None);
+        let dimension = mod_api::LevelHost::dimension(self);
         let packed_data = if let Some(entity) = self.world.block_entities.get(&key) {
             let name = &self.facts.get(state).name;
-            let current = self.encode_live_block_entity(key, entity, name);
-            let saved = live_full_metadata(self.world, key, entity, name, self.items, current);
-            self.pending.record_from(self.world, at, saved, state);
+            let saved = encoding_live(|| {
+                let current = self.encode_live_block_entity(key, entity, name);
+                live_full_metadata(self.world, key, entity, name, self.items, current)
+            });
+            self.pending
+                .record_from(self.world, at, saved, state, dimension);
             None
         } else if let Some(tag) = saved_entity(self.world, at) {
             self.pending
-                .record_saved(at, &tag, state, &self.world.item_catalog);
+                .record_saved(at, &tag, state, dimension, &self.world.item_catalog);
             if self.native_authoritative
-                && mod_api::__private::listened(mod_api::HookId::BlockDrops)
+                && crate::game::native_hooks::exp_drop::wants_drop_data(state)
             {
                 packed_block_entity_payload(tag)
             } else {
@@ -1094,7 +1125,7 @@ impl GameLevel<'_> {
             self.award_orbs(centre, dropped.experience);
         }
     }
-    /// Sample before applying the tool's enchantments, which spawners ignore.
+    /// Sample block break experience from the block's `exp_drop` part or vanilla before tool enchantments (which spawners ignore).
     pub fn block_break_experience(
         &mut self,
         pos: BlockPos,
@@ -1104,9 +1135,32 @@ impl GameLevel<'_> {
         block_entity: BlockDropEntity<'_>,
     ) -> u32 {
         let name = self.facts.get(state).name.clone();
-        let Some(amount) = self
-            .part_break_experience(pos, state, breaker, tool, block_entity)
-            .or_else(|| removal::break_experience(self.world.random.get_mut(), &name))
+        // Lend the actual stream only after item offsets have been drawn.
+        let answer = if self.part_break_experience_listens(state) {
+            let mut loan =
+                sunrise_level::world::loan::RandomLoan::lend_from(&mut self.world.random)
+                    .expect("break experience owns the level random");
+            let answer = self.part_break_experience(
+                pos,
+                state,
+                breaker,
+                tool,
+                block_entity,
+                &mut crate::game::api_values::LiveLevelRandom(&mut loan.random),
+            );
+            loan.settle_into(&mut self.world.random)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "break experience random settlement failed: {:?}",
+                        err.reason
+                    )
+                });
+            answer
+        } else {
+            None
+        };
+        let Some(amount) =
+            answer.or_else(|| removal::break_experience(self.world.random.get_mut(), &name))
         else {
             return 0;
         };
@@ -1195,11 +1249,7 @@ impl GameLevel<'_> {
             });
             let (block_entity_ref, breaker_entity) =
                 self.drop_event_refs(pos, breaker, block_entity);
-            let block_entity_data = match block_entity {
-                BlockDropEntity::Saved(data) => Some(data),
-                BlockDropEntity::Resident(_, data) if block_entity_ref.is_none() => data,
-                BlockDropEntity::None | BlockDropEntity::Resident(..) => None,
-            };
+            let block_entity_data = block_entity.lent_data(block_entity_ref.is_some());
             let project_tool = |metadata| {
                 tool.and_then(|stack| crate::game::api_values::project_stack(stack, metadata).ok())
             };
@@ -1249,6 +1299,30 @@ impl GameLevel<'_> {
     pub fn remove_entity(&mut self, pos: BlockPos, old: BlockStateId, side_effects: bool) -> u8 {
         let removal = self.pre_remove_entity(pos, old, side_effects);
         self.finish_remove_entity(pos, old, removal)
+    }
+
+    /// `LevelChunk.removeBlockEntity` alone, for a block entity kept from `old` that the block now
+    /// at `pos` is not valid for (`BlockEntity.isValidBlockState`): no `preRemoveSideEffects`, so
+    /// nothing it holds drops. Nothing happens when none is there.
+    pub fn discard_entity(&mut self, pos: BlockPos, old: BlockStateId) {
+        let key = (pos.x, pos.y, pos.z);
+        let entities = &self.world.block_entities;
+        if entities.get(&key).is_none() && !entities.is_taken(&key) {
+            self.positions.hoppers.remove(&key);
+            self.world.block_names.remove(&key);
+            self.world.forget_block_entity_source(key);
+            return;
+        }
+        log::warn!(
+            "Sunrise: found a mismatched block entity at {key:?}, kept from {}",
+            self.facts.get(old).name
+        );
+        let removal = RemovingBlockEntity::Resident {
+            generation: entities.generation(&key),
+            kind: removal::pre_remove(&self.facts.get(old).name),
+            neighbor_updates: 0,
+        };
+        self.finish_remove_entity(pos, old, removal);
     }
 
     pub fn pre_remove_entity(
@@ -1385,7 +1459,7 @@ impl GameLevel<'_> {
                 }
             }
         } else {
-            removal::pre_remove(&name)
+            removal::pre_remove(sunrise_game_data::block_entity_types::factory_block(&name))
         };
         let mut neighbour_updates = 0;
         if side_effects {
@@ -1533,8 +1607,8 @@ impl GameLevel<'_> {
         self.positions.hoppers.remove(&key);
         self.world.block_names.remove(&key);
         self.world.forget_block_entity_source(key);
-        // BlockEntity.setRemoved: a jukebox always reports its song stopping,
-        // a beacon plays its deactivation.
+        // BlockEntity.setRemoved: notify mod parts before jukebox/beacon template effects.
+        self.drain_retired_mod_block_entities();
         match kind {
             PreRemove::Jukebox => self.jukebox_stopped(pos, old),
             PreRemove::Beacon => self.events.push(LevelEvent::Sound {
@@ -1749,7 +1823,7 @@ mod tests {
             ),
             (
                 (3, 64, 1),
-                BlockEntity::Chest(vec![None; 27]),
+                BlockEntity::Chest(vec![None; 27].into()),
                 "minecraft:chest",
                 None,
             ),

@@ -1,6 +1,7 @@
 //! Exports of `crate::parts` items defined in `parts/block_entities.rs`.
 pub use parts::{BlockCapabilityProvider, BlockProvider, BlockProviders, block_providers};
 mod __private {
+    pub use crate::parts::block_entity_key_listens;
     pub use crate::parts::{
         BlockEntityImplicitHooks, BlockEntityTickerSelector, RegisteredBlockEntityImplicitHooks,
         RegisteredBlockEntityTickerSelector, RegisteredBlockEntityTransform,

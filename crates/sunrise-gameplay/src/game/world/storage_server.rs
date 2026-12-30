@@ -9,8 +9,8 @@ use sunrise_gameplay_common::game::api_values::{TryIntoApi, TryIntoEngine};
 use sunrise_gameplay_common::game::block_items::BlockItemsGameExt1;
 use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1;
 use sunrise_gameplay_common::game::native_level_signals::ReadLevel;
-use sunrise_level::containers::{BlockEntity, is_chest_block};
-use sunrise_sim::{lan::data::component_nbt, save};
+use sunrise_level::containers::{BlockEntity, ItemContainer, ItemContainerKind, is_chest_block};
+use sunrise_sim::lan::data::component_nbt;
 
 /// `close_ender_chest` for a player's own box, which a turn closes while another player's boxes are in place.
 pub(in crate::game) fn close_ender_chest_of(
@@ -21,6 +21,44 @@ pub(in crate::game) fn close_ender_chest_of(
 }
 
 impl ServerGame<'_> {
+    /// Bind the menu to the entities it opened, with the clicked half first.
+    pub fn record_open_container(
+        &self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        key: (i32, i32, i32),
+    ) -> Option<u64> {
+        lp.common.pl.container = Some(key);
+        let parts = self.common.container_parts(&lp.common);
+        let mut openers = [None; 2];
+        for &(part, _) in &parts {
+            openers[usize::from(part != key)] = lp
+                .common
+                .lv
+                .world
+                .block_entities
+                .generation(&part)
+                .map(|generation| (part, generation));
+        }
+        lp.pl.open_container_slots = Some(crate::game::server_side::OpenContainer {
+            key,
+            slots: parts.iter().map(|p| p.1).sum(),
+            openers,
+        });
+        openers[0].map(|(_, generation)| generation)
+    }
+
+    pub(in crate::game) fn host_container_holds(
+        &self,
+        lp: &crate::game::server_side::ServerTurn,
+        pos: (i32, i32, i32),
+        generation: u64,
+    ) -> bool {
+        lp.pl.open_container_slots.is_some_and(|open| {
+            lp.common.pl.container == Some(open.key)
+                && open.openers.contains(&Some((pos, generation)))
+        })
+    }
+
     /// Closing it keeps the block entity, as vanilla's `EnderChestBlockEntity` persists across
     /// open/close; the items never leave the player's record.
     pub fn close_ender_chest(&mut self, lp: &mut crate::game::server_side::ServerTurn) {
@@ -34,14 +72,15 @@ impl ServerGame<'_> {
     ) {
         let blocks = &mut lp.common.lv.world.block_entities;
         if blocks.get(&key).is_none() {
-            blocks.insert(key, BlockEntity::Chest(vec![None; 27]));
+            let container = ItemContainer::empty(ItemContainerKind::EnderChest);
+            blocks.insert(key, BlockEntity::Chest(container));
         }
         lp.pl.ender_open =
             crate::game::server_side::lan_actions_server::ender_open::PendingEnderOpen::capture(
                 &lp.common.lv,
                 key,
             );
-        lp.common.pl.container = Some(key);
+        self.record_open_container(lp, key);
     }
     /// `ServerPlayerGameMode.useItemOn` for a spectator: the block's menu
     /// (`BlockState.getMenuProvider`) opens, and nothing else happens. The
@@ -114,7 +153,7 @@ impl ServerGame<'_> {
             return;
         }
         if mod_container {
-            lp.common.pl.container = Some(key);
+            self.record_open_container(lp, key);
             self.server_set_acting_use(lp, false);
             return;
         }
@@ -126,8 +165,8 @@ impl ServerGame<'_> {
             .world
             .block_entities
             .get_or_insert_with(key, || entity);
-        lp.common.pl.container = Some(key);
-        self.server.open_container_slots = Some((key, self.common.open_container_size(&lp.common)));
+        self.record_open_container(lp, key);
+
         self.server_set_acting_use(lp, false);
     }
     /// The crafting table, the workstations and a lectern with a book, for a spectator;
@@ -152,7 +191,7 @@ impl ServerGame<'_> {
             "minecraft:beacon" | "minecraft:enchanting_table" => {
                 let blocks = &mut lp.common.lv.world.block_entities;
                 blocks.get_or_insert_with(pos.into(), || {
-                    BlockEntity::for_block(name).unwrap_or(BlockEntity::Chest(Vec::new()))
+                    BlockEntity::for_block(name).unwrap_or(BlockEntity::Chest(Vec::new().into()))
                 });
             }
             _ => {}
@@ -205,13 +244,12 @@ impl ServerGame<'_> {
         // part, and a part that went away (`getBlockEntity(pos) != this`) ends
         // it. A double chest whose other half broke would otherwise show a
         // shorter container.
-        if self
-            .server
-            .open_container_slots
-            .is_some_and(|(open, slots)| {
-                lp.common.pl.container == Some(open)
-                    && self.common.open_container_size(&lp.common) < slots
-            })
+        if let Some(open) = lp.pl.open_container_slots
+            && lp.common.pl.container == Some(open.key)
+            && (self.common.open_container_size(&lp.common) < open.slots
+                || open.openers.into_iter().flatten().any(|(pos, generation)| {
+                    lp.common.lv.world.block_entities.generation(&pos) != Some(generation)
+                }))
         {
             self.close_container_server(lp);
             return;
@@ -346,8 +384,7 @@ impl ServerGame<'_> {
     ) -> Option<Tag> {
         let world = &lp.common.lv.world;
         let state = world.block(key.0, key.1, key.2);
-        let block = &self.common.res.facts().get(state).name;
-        let id = save::block_entity_id(world.block_entities.get(&key)?, block);
+        let id = world.block_entities.get(&key)?.id();
         let registration = mod_api::__private::block_entity_menu_title(id)?;
         let refused = |error: &dyn std::fmt::Display| {
             log::warn!("block entity {id} at {key:?}: naming its menu failed: {error}");

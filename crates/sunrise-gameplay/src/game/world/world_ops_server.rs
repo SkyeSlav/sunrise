@@ -7,6 +7,7 @@ use mod_api::EntityId;
 use serde_json::{Value, json};
 use sunrise_gameplay_common::game::native_surface::{ActorAttachments, SideMeta};
 use sunrise_gameplay_common::game::transactions::LevelKey;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_sim::lan::PlayerBodies as _;
 
 /// The acting player's body incarnation from disjoint `players` and `levels` borrows, usable while the installed player is mutably borrowed.
@@ -85,6 +86,7 @@ impl crate::game::ServerGame<'_> {
             self.flush_lan_particles(lp);
             self.flush_native_sounds(lp);
         }
+        self.flush_retired_block_entities(lp);
     }
 
     pub(in crate::game) fn server_update_chunk_tickets(
@@ -251,8 +253,8 @@ impl crate::game::ServerGame<'_> {
         match lp.common.lv.world.block_entities.get(&key) {
             Some(entity) => {
                 let items = self.common.res.items();
-                let current = self.encode_live_block_entity(lp, key, entity, block, items);
-                Some(
+                Some(encoding_live(|| {
+                    let current = self.encode_live_block_entity(lp, key, entity, block, items);
                     sunrise_gameplay_common::game::spill_common::live_full_metadata(
                         &lp.common.lv.world,
                         key,
@@ -260,8 +262,8 @@ impl crate::game::ServerGame<'_> {
                         block,
                         items,
                         current,
-                    ),
-                )
+                    )
+                }))
             }
             None => {
                 sunrise_gameplay_common::game::spill_common::saved_entity(&lp.common.lv.world, pos)
@@ -417,6 +419,8 @@ impl crate::game::ServerGame<'_> {
         pos: [i32; 3],
         old: BlockStateId,
         particle: &str,
+        source: Option<sunrise_world::level::LevelEventPlayer>,
+        actor: Option<sunrise_sim::mobs::Who>,
     ) {
         let old = self.common.pack.assets.registry.state(old).cloned();
         let Some(old) = old else { return };
@@ -455,10 +459,10 @@ impl crate::game::ServerGame<'_> {
             lp,
             "minecraft:block_change",
             neighbour,
-            self.side_sculk_actor(),
+            actor,
             Some(state),
         );
-        self.transform_particle(lp, particle, neighbour);
+        self.transform_particle(lp, source, particle, neighbour);
     }
 
     /// `ServerLevel.destroyBlockProgress`: breaker `breaker`'s crack on `pos`

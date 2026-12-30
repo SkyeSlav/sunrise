@@ -114,7 +114,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                     recipes_used: HashMap::new(),
                 })
             } else {
-                BlockEntity::Chest(slots.clone())
+                BlockEntity::Chest(slots.clone().into())
             };
             lp.common.lv.world.block_entities.insert(from, entity);
             let old_ticker = if case == "furnace" {
@@ -187,8 +187,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 [3, 64, 2],
                 sunrise_level::block_entity_ticks::Bell::default(),
             );
-            lp.common.pl.container = Some(from);
-            game.server.open_container_slots = Some((from, 27));
+            game.record_open_container(lp, from);
             if case == "same-scope" {
                 let far = (5, 64, 2);
                 let air = registry.default_state("minecraft:air").unwrap();
@@ -208,7 +207,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                         && !lp.lv.hoppers.contains_key(&to)
                 );
                 assert!(
-                    matches!(lp.common.lv.world.block_entities.get(&far),Some(BlockEntity::Chest(after)) if after==&slots)
+                    matches!(lp.common.lv.world.block_entities.get(&far),Some(BlockEntity::Chest(after)) if after.items == slots)
                 );
                 assert_eq!(lp.common.lv.world.block_names.get(&far), Some(&custom));
                 assert_eq!(lp.common.lv.world.block_lock(far), Some(&lock));
@@ -299,7 +298,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 );
             } else {
                 assert!(
-                    matches!(lp.common.lv.world.block_entities.get(&to),Some(BlockEntity::Chest(after)) if after==&slots)
+                    matches!(lp.common.lv.world.block_entities.get(&to),Some(BlockEntity::Chest(after)) if after.items == slots)
                 );
                 if case == "hopper" {
                     assert!(!lp.lv.hoppers.contains_key(&from));
@@ -384,7 +383,7 @@ fn piston_push_reaction_position_state_opens_ticks_and_saves() {
                 else {
                     panic!()
                 };
-                assert_eq!(saved_slots, slots);
+                assert_eq!(saved_slots.items, slots);
             }
             if matches!(case.as_str(), "loot" | "mixed-loot" | "chest") {
                 let loaded =

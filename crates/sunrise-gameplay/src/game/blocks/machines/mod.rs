@@ -28,6 +28,7 @@ use mod_api::{
 use std::{borrow::Cow, ops::ControlFlow};
 use sunrise_core::{geometry::Direction, position::BlockPos, random::RandomSource};
 use sunrise_game_data::Result;
+use sunrise_items::item_data::encoder_cache::encoding_live;
 use sunrise_items::items::ItemStack;
 #[cfg(test)]
 use sunrise_level::containers::ModContainer;
@@ -694,7 +695,8 @@ impl ServerGame<'_> {
         if let Tag::Compound(map) = tag {
             match item {
                 Some(item) => {
-                    map.insert("item".into(), save::item_to_nbt(&item, items));
+                    let item = encoding_live(|| save::item_to_nbt(&item, items));
+                    map.insert("item".into(), item);
                 }
                 None => {
                     map.remove(&"item".into());
@@ -1312,7 +1314,7 @@ impl ServerGame<'_> {
                     lp: &mut *lp,
                 },
                 slot,
-            ) == 0
+            ) <= 0
                 || self.part_move_canceled(lp, at, into, &one.item)
             {
                 continue;
@@ -1864,7 +1866,7 @@ impl ServerGame<'_> {
     ) -> (View, bool) {
         let open = lp.common.lv.world.block_entities.contains_key(&key);
         if !open {
-            let slots = BlockEntity::Chest(std::mem::take(items));
+            let slots = BlockEntity::Chest(std::mem::take(items).into());
             lp.common.lv.world.block_entities.insert(key, slots);
         }
         let size = lp
@@ -1898,7 +1900,7 @@ impl ServerGame<'_> {
             lp.common.lv.world.block_entities.remove(&key)
         };
         if let Some(BlockEntity::Chest(slots)) = slots {
-            *items = slots;
+            *items = slots.items;
         }
     }
     /// `HopperBlockEntity.getItemsAtAndAbove`: adds the item entities meeting the box until one is taken whole.

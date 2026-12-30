@@ -815,7 +815,7 @@ impl SpawnerExt for Spawner {
                     placed[1].floor() as i32,
                     placed[2].floor() as i32,
                 ];
-                let scale = cube_scale(&id, &data.entity);
+                let scale = cube_scale(mob.class_id(), &data.entity);
                 let bounds = spawn_selection::spawn_box(
                     placed[0],
                     placed[1],

@@ -82,7 +82,7 @@ impl ServerGame<'_> {
                 .packets
                 .push(sunrise_protocol::packets::play::Clientbound::SystemChat(
                     sunrise_protocol::packets::play::SystemChat {
-                        content: sunrise_sim::lan::data::component_nbt(&text.component()),
+                        content: sunrise_sim::lan::data::component_nbt(&text.written_component()),
                         overlay: false,
                     },
                 ));

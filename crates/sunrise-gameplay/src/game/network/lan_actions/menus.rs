@@ -730,7 +730,7 @@ impl crate::game::ServerGame<'_> {
                 let Some(items) = items.cloned() else {
                     return MenuOpen::Stale;
                 };
-                let stand_in = BlockEntity::Chest(items);
+                let stand_in = BlockEntity::Chest(items.into());
                 lp.common.lv.world.block_entities.insert(pos, stand_in);
             }
             let players =
@@ -1057,6 +1057,10 @@ impl crate::game::ServerGame<'_> {
         }));
         if container_extracted && let Some(host) = self.server.lan.as_mut() {
             host.hub.finish_close_container(conn, generation);
+        } else if removal != MenuRemoval::Live
+            && let Some(host) = self.server.lan.as_mut()
+        {
+            host.hub.retire_inventory_menu_attachments(conn, generation);
         }
         if let Some(menus) = self.guest_menus_mut(lp, conn) {
             menus.closing = false;
@@ -1401,7 +1405,7 @@ mod menu_close_unwind_tests {
                     .lv
                     .world
                     .block_entities
-                    .insert(pos, BlockEntity::Chest(vec![None; 27]));
+                    .insert(pos, BlockEntity::Chest(vec![None; 27].into()));
                 let (conn, key) = {
                     let host = game.server.lan.as_mut().unwrap();
                     let conn = host.hub.guests[0].conn;

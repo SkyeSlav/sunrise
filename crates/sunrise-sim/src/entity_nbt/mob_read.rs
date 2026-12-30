@@ -85,7 +85,7 @@ fn mob_from_nbt_at(
             let (Some(id), Some(v)) = (text(a.get("id")), float(a.get("base"))) else {
                 continue;
             };
-            let v = if crate::living_attributes::own_unbounded_base(&m.kind.id, &id) {
+            let v = if crate::living_attributes::own_unbounded_base(m.kind.class_id(), &id) {
                 v
             } else {
                 m.kind.attribute_bounds.loaded_base(&id, v)

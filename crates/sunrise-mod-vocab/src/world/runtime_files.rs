@@ -98,6 +98,10 @@ impl crate::RegistrationContext {
     /// Returns [`RuntimeFilesError::NoRuntimeFiles`] when the package declares none, no package
     /// with that ID is loaded, or no registration snapshot is installed.
     pub fn runtime_files(&self, mod_id: &str) -> Result<RuntimeFiles, RuntimeFilesError> {
+        #[cfg(feature = "testing")]
+        if self.mods().get(mod_id).is_none() {
+            self.probe_unavailable("runtime_files (package outside the staged build)");
+        }
         self.data
             .as_ref()
             .and_then(|data| data.runtime_source(mod_id))

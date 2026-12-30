@@ -1892,7 +1892,7 @@ impl crate::game::ServerGame<'_> {
                     lp: &*lp,
                 };
                 let scene = view.arrow_scene(&rain);
-                let live = view.live_proj_world(query, &[]);
+                let live = view.live_proj_world(query, &[], aid);
                 sunrise_sim::entities::arrows::step_pierce_next_live(
                     &mut arrow,
                     sunrise_sim::entities::arrows::ArrowBody {
@@ -2169,6 +2169,7 @@ impl crate::game::ServerGame<'_> {
         lp: &mut crate::game::server_side::ServerTurn,
         mut pending: PendingNormal<'_>,
     ) -> Result<()> {
+        let mut exploding_entity = None;
         while let Some((e, actor)) = pending.pop_step() {
             match e {
                 MobEvent::ForPlayer { conn, event } => {
@@ -2532,12 +2533,14 @@ impl crate::game::ServerGame<'_> {
                 } => self.add_fangs(lp, at, yaw, delay, owner),
                 MobEvent::Shoot(..) => {}
                 MobEvent::ExplosionSource {
-                    mob,
+                    entity,
                     charged,
                     name,
                     in_water,
                     kind,
                 } => {
+                    let mob = entity.id as u32;
+                    exploding_entity = Some(entity);
                     lp.pl.combat.0.explosion_source = Some(mob);
                     lp.pl.combat.0.explosion_in_water = in_water;
                     // The creeper causes the blast's damage, but it is out of
@@ -2590,8 +2593,9 @@ impl crate::game::ServerGame<'_> {
                     // Only a creeper or a wither empties the hives it blows up.
                     // The creeper is already gone from the list, so the event
                     // carries its kind. A sulfur cube's blast is TNT's.
-                    let mut source =
-                        super::explosion::ExplosionSource::default().with_silence(silent);
+                    let mut source = super::explosion::ExplosionSource::default()
+                        .with_removed(exploding_entity.take())
+                        .with_silence(silent);
                     if let Some(id) = source_mob {
                         source = source.with_damage_direct(
                             id,
@@ -3410,7 +3414,7 @@ impl crate::game::ServerGame<'_> {
                         // Level.destroyBlock binds its original subject before the roll.
                         // A writable loot listener can replace it before BlockDrops runs.
                         let data = if self.native_authoritative()
-                            && mod_api::__private::listened(mod_api::HookId::BlockDrops)
+                            && sunrise_gameplay_common::game::native_hooks::exp_drop::wants_drop_data(old)
                         {
                             match lp.common.lv.world.block_entities.get(&key) {
                                 Some(row)
@@ -7426,6 +7430,9 @@ impl crate::game::ServerGame<'_> {
         let mut queued = Vec::new();
         for (_, m) in lp.common.lv.bodies.mobs.iter_mut() {
             queued.append(&mut m.outbox);
+            if self.server.lan.is_none() {
+                m.pending_damage_events.clear();
+            }
         }
         self.handle_mob_events(lp, queued)?;
         // The enderman teleports those hurts asked for (`Enderman.hurtServer`).
@@ -8414,15 +8421,17 @@ impl crate::game::ServerGame<'_> {
         self.trigger_killed(lp, &view, blow.as_ref());
     }
     /// The damage source a mob died to (`die`'s), its direct entity included when the mob
-    /// recorded one ([`Mob::last_direct`]).
+    /// recorded one in the committed blow.
     pub(in crate::game) fn last_blow(
         &self,
         lp: &mut crate::game::server_side::ServerTurn,
         m: &Mob,
     ) -> Option<sunrise_sim::advancements::DamageView> {
-        let (d, _) = m.last_damage?;
+        let d = m.last_damage?.damage;
         let mut view = self.damage_view(lp, d);
-        if let Some(kind) = m.last_direct {
+        if d.kind == DamageKind::IndirectMagic
+            && let Some(kind) = d.direct
+        {
             view.direct = Some(sunrise_sim::advancements::EntityView {
                 kind: kind.into(),
                 position: d.from.unwrap_or_default(),
@@ -9043,12 +9052,15 @@ impl crate::game::ServerGame<'_> {
         }
         let query = TargetQuery::for_projectile(pid, &p, mob_shot || pvp);
         let mut scratch = std::mem::take(&mut self.common.creatures.arrow_hit_scratch);
+        // `Entity.lavaHurt` runs from the lava's inside effects after the move, before the bullet draws its next direction.
+        let mut lava_random =
+            matches!(p.kind, ProjectileKind::ShulkerBullet { .. }).then(|| random.clone());
         let (keep, hit, bubble_tops) = {
             let view = crate::game::server_side::ServerAtRef {
                 g: &*self,
                 lp: &*lp,
             };
-            let live = view.live_proj_world(query, &[]);
+            let live = view.live_proj_world(query, &[], pid);
             let (keep, hit) = if p.arrow.is_some() {
                 let rain = self.arrow_rain(lp);
                 let scene = view.arrow_scene(&rain);
@@ -9166,7 +9178,44 @@ impl crate::game::ServerGame<'_> {
                 if let (Some(arrow), Some(shot)) = (&mut before.body.arrow, &snapshot.body.arrow) {
                     arrow.has_been_shot = shot.has_been_shot;
                 }
-                let (flown, flies, events) = self.native_projectile_through(lp, before);
+                // `AbstractArrow.stepMoveAndHit` applies block effects up to the hit, whatever the hit's fate.
+                let mut swept_fire = None;
+                if snapshot.body.arrow.is_some() {
+                    let Some(mut p) = lp.common.lv.bodies.projectiles.remove(key) else {
+                        return Ok(());
+                    };
+                    let unswept = p.arrow.as_ref().map(|arrow| arrow.fire_ticks);
+                    self.sweep_projectile_inside(
+                        lp,
+                        &mut p,
+                        ProjectileMotion {
+                            id: pid,
+                            pos: reached,
+                            vel: &mut vel,
+                            random: &mut random,
+                        },
+                    );
+                    if p.destroyed {
+                        crate::game::record_departure!(
+                            lp.common.lv.dim(),
+                            pid,
+                            p.entity_type(),
+                            Some("discarded")
+                        );
+                        self.remove_projectile_row(lp, key);
+                        return Ok(());
+                    }
+                    swept_fire = p
+                        .arrow
+                        .as_ref()
+                        .map(|arrow| arrow.fire_ticks)
+                        .filter(|&ticks| Some(ticks) != unswept);
+                    lp.common.lv.bodies.projectiles.insert(key, p);
+                }
+                let (mut flown, flies, events) = self.native_projectile_through(lp, before);
+                if let (Some(ticks), Some(arrow)) = (swept_fire, flown.body.arrow.as_mut()) {
+                    arrow.fire_ticks = ticks;
+                }
                 let (owner, guest, to) = (flown.body.owner, flown.body.guest, flown.position);
                 if lp.common.lv.bodies.projectiles.contains(key) {
                     if flies {
@@ -9229,8 +9278,15 @@ impl crate::game::ServerGame<'_> {
             );
             self.remove_projectile_row(lp, key);
             self.post_game_event(lp, "minecraft:entity_damage", at, ctx);
-            if is_lava && !silent {
-                self.lava_hurt_sound(lp, at);
+            if let Some(own) = lava_random.as_mut().filter(|_| is_lava && !silent) {
+                let pitch = crate::game::boats::lava_hurt_pitch(own);
+                self.server_play_sound_on(
+                    SoundSource::Hostile.index(),
+                    "minecraft:entity.generic.burn",
+                    at,
+                    0.4,
+                    pitch,
+                );
             }
             return Ok(());
         }

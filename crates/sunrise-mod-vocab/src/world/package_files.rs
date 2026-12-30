@@ -114,6 +114,10 @@ impl crate::RegistrationContext {
     /// Keep the handle to read after registration.
     pub fn package_files(&self, id: &str) -> Result<PackageFiles, PackageFilesError> {
         crate::content::crash::current_native_mod().ok_or(PackageFilesError::Unavailable)?;
+        #[cfg(feature = "testing")]
+        if self.mods().get(id).is_none() {
+            self.probe_unavailable("package_files (package outside the staged build)");
+        }
         let source = self
             .data
             .as_ref()
