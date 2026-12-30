@@ -273,10 +273,6 @@ impl crate::game::ClientGame<'_> {
             lerp(old.z, at.z),
         ))
     }
-    fn own_hook_position(&self, lp: &crate::game::ClientTurn, alpha: f64) -> Option<glam::DVec3> {
-        let (key, _) = self.own_hook_entry(lp)?;
-        self.hook_position(key, alpha)
-    }
     fn own_hook_draw(&self, lp: &crate::game::ClientTurn, alpha: f64) -> Option<HookDraw> {
         let (key, id) = self.own_hook_entry(lp)?;
         let pos = self.hook_position(key, alpha)?;
@@ -419,16 +415,6 @@ impl crate::game::ClientGame<'_> {
                 _ => {}
             }
         }
-    }
-    /// Other players' hooks as (hook, hand) endpoints this frame.
-    pub(in crate::game) fn remote_hook_ends(
-        &self,
-        lp: &crate::game::ClientTurn,
-        alpha: f64,
-    ) -> Vec<(glam::DVec3, glam::DVec3)> {
-        let mut ends = Vec::new();
-        self.visit_remote_hooks(lp, alpha, |_, _, _, pos, hand| ends.push((pos, hand)));
-        ends
     }
     fn remote_hook_draws(
         &self,
