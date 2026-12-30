@@ -21,6 +21,7 @@ struct HookDraw {
     id: u32,
     pos: glam::DVec3,
     owner: Option<u32>,
+    hand: Option<glam::DVec3>,
 }
 
 impl crate::game::ClientGame<'_> {
@@ -37,6 +38,7 @@ impl crate::game::ClientGame<'_> {
             crate::game::client_side::native_render_state_modifiers::has_render_state_modifiers(
                 "minecraft:fishing_bobber",
             );
+        self.client.replaced_hooks.borrow_mut().clear();
         if resolved.is_none() && !has_modifiers {
             self.fishing_geometry_stock(lp, camera, alpha, out);
             return;
@@ -47,7 +49,10 @@ impl crate::game::ClientGame<'_> {
             .chain(
                 self.remote_hook_draws(lp, alpha)
                     .into_iter()
-                    .map(|(h, _)| h),
+                    .map(|(mut h, hand)| {
+                        h.hand = Some(hand);
+                        h
+                    }),
             )
             .collect();
         if hooks.is_empty() {
@@ -66,31 +71,38 @@ impl crate::game::ClientGame<'_> {
         let uv = sprite.map(|r| [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]]);
         let partial = alpha as f32;
         for h in hooks {
+            // EntityTypes.FISHING_BOBBER: sized(0.25F, 0.25F), default eyeHeight 0.85 * 0.25,
+            // unless an `entity_size` answer replaced it.
+            let [width, height, eye] =
+                self.client_copy_answer(lp, h.id)
+                    .unwrap_or([0.25, 0.25, 0.25 * 0.85]);
+            // FishingHookRenderer.getPackedLightCoords: at the eye, block light 15 while burning.
+            let eye_pos = h.pos + glam::DVec3::new(0.0, f64::from(eye), 0.0);
             let block = [
-                h.pos.x.floor() as i32,
-                h.pos.y.floor() as i32,
-                h.pos.z.floor() as i32,
+                eye_pos.x.floor() as i32,
+                eye_pos.y.floor() as i32,
+                eye_pos.z.floor() as i32,
             ];
             let light = lp.common.lv.world.light(block[0], block[1], block[2]);
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
-            let base = self.client.replica_store.view().base(h.key);
-            let pose = self.client.replicas.live_pose(h.key);
-            let (age, yaw, pitch) = match (base, pose) {
-                (Some(base), Some(pose)) => (
-                    pose.tick_count as f32 + partial,
-                    sunrise_core::mth::rot_lerp_f32(partial, pose.old_yaw, base.yaw),
-                    sunrise_core::mth::rot_lerp_f32(partial, pose.old_pitch, base.pitch),
-                ),
-                _ => (partial, 0.0, 0.0),
+            let block_light = if self.tracked_entity_on_fire(h.id) {
+                15
+            } else {
+                light & 15
             };
-            let hooked_entity = lp
-                .common
-                .lv
-                .bodies
-                .hooks
-                .get(h.key)
-                .and_then(|hook| hook.hooked_in());
-            // EntityTypes.FISHING_BOBBER: sized(0.25F, 0.25F), default eyeHeight 0.85 * 0.25.
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(block_light) * 16) << 8);
+            let age = self
+                .client
+                .replicas
+                .live_pose(h.key)
+                .map_or(partial, |pose| pose.tick_count as f32 + partial);
+            let hook = lp.common.lv.bodies.hooks.get(h.key);
+            // Real hooks sit at rotation 0 and moves drop rotation; the body's is the truth.
+            let (yaw, pitch) = hook.map_or((0.0, 0.0), |hook| (hook.yaw, hook.pitch));
+            // The exposed hooked entity clears on detach even while the state stays Hooked.
+            let hooked_entity = hook.and_then(|hook| hook.hooked_in);
+            let line_origin_offset = h
+                .hand
+                .map_or([0.0; 3], |hand| (hand - h.pos).as_vec3().to_array());
             let mut entity = mod_api::EntityRenderStateBuilder::new(
                 h.id,
                 partial,
@@ -99,11 +111,12 @@ impl crate::game::ClientGame<'_> {
             )
             .age(age)
             .rotation(yaw, pitch)
-            .size([0.25, 0.25], 0.25 * 0.85)
+            .size([width, height], eye)
             .payload(mod_api::EntityRenderPayload::Bobber(
                 mod_api::__private::built::BobberRenderState {
                     owner: h.owner,
                     hooked_entity,
+                    line_origin_offset,
                 }
                 .into(),
             ))
@@ -133,6 +146,8 @@ impl crate::game::ClientGame<'_> {
                     packed,
                     out,
                 ) {
+                    // The replacement owns the line too: skip this hook's stock line.
+                    self.client.replaced_hooks.borrow_mut().push(h.id);
                     self.mark_motion(out.len(), 0);
                     continue;
                 }
@@ -168,10 +183,14 @@ impl crate::game::ClientGame<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
-        let hooks: Vec<glam::DVec3> = self
-            .own_hook_position(lp, alpha)
+        let hooks: Vec<HookDraw> = self
+            .own_hook_draw(lp, alpha)
             .into_iter()
-            .chain(self.remote_hook_ends(lp, alpha).into_iter().map(|(h, _)| h))
+            .chain(
+                self.remote_hook_draws(lp, alpha)
+                    .into_iter()
+                    .map(|(h, _)| h),
+            )
             .collect();
         if hooks.is_empty() {
             return;
@@ -190,13 +209,22 @@ impl crate::game::ClientGame<'_> {
         let [right, up] = billboard_axes(self.camera_orientation(lp));
         let s = 0.25;
         let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
-        for p in hooks {
+        for h in hooks {
+            let p = h.pos;
+            let eye = self
+                .client_copy_answer(lp, h.id)
+                .map_or(0.25 * 0.85, |[_, _, eye]| eye);
             let light = lp.common.lv.world.light(
                 p.x.floor() as i32,
-                p.y.floor() as i32,
+                (p.y + f64::from(eye)).floor() as i32,
                 p.z.floor() as i32,
             );
-            let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
+            let block_light = if self.tracked_entity_on_fire(h.id) {
+                15
+            } else {
+                light & 15
+            };
+            let packed = (u32::from(light >> 4) * 16) | ((u32::from(block_light) * 16) << 8);
             let corners = [
                 p - right * s - up * s,
                 p + right * s - up * s,
@@ -258,6 +286,7 @@ impl crate::game::ClientGame<'_> {
             id,
             pos,
             owner: (own_id != 0).then_some(own_id as u32),
+            hand: self.rod_hand_position(lp, alpha),
         })
     }
     pub(in crate::game) fn discard_own_hook(&mut self, lp: &mut crate::game::ClientTurn) {
@@ -377,12 +406,14 @@ impl crate::game::ClientGame<'_> {
                     if let Value::Int(v) = value
                         && let Some(hook) = lp.common.lv.bodies.hooks.get_mut(key)
                     {
-                        hook.state = if *v > 0 {
-                            State::Hooked(*v as u32 - 1)
+                        // Vanilla: a synced 0 clears hookedIn and leaves currentState
+                        // HOOKED_IN_ENTITY; tick moves it only when the entity is gone.
+                        if *v > 0 {
+                            hook.state = State::Hooked(*v as u32 - 1);
+                            hook.hooked_in = Some(*v as u32 - 1);
                         } else {
-                            State::Flying
-                        };
-                        hook.hooked_in = None;
+                            hook.hooked_in = None;
+                        }
                     }
                 }
                 _ => {}
@@ -412,6 +443,7 @@ impl crate::game::ClientGame<'_> {
                     id,
                     pos,
                     owner: Some(owner),
+                    hand: Some(hand),
                 },
                 hand,
             ));
@@ -776,21 +808,33 @@ impl crate::game::ClientGame<'_> {
             self.tick_hook_replica(lp, key);
         }
     }
-    /// FishingHookRenderer: each line, 16 black `lines` segments sagging
+    /// FishingHookRenderer: each stock line, 16 black `lines` segments sagging
     /// from a quarter block above the hook to the rod in its owner's hand,
-    /// `width` pixels wide (`Window.getAppropriateLineWidth`).
+    /// `width` pixels wide (`Window.getAppropriateLineWidth`). A hook whose
+    /// replacement renderer succeeded this frame owns its line, so its stock
+    /// line is skipped and the lines it drew join here at the same width; a
+    /// failed replacement falls back to the stock line.
     pub(in crate::game) fn fishing_line(
         &self,
         lp: &crate::game::ClientTurn,
         alpha: f64,
         size: [u32; 2],
     ) -> Vec<Line> {
-        let own = self
-            .own_hook_position(lp, alpha)
-            .zip(self.rod_hand_position(lp, alpha));
+        let replaced = std::mem::take(&mut *self.client.replaced_hooks.borrow_mut());
+        let hooks: Vec<(u32, glam::DVec3, glam::DVec3)> = self
+            .own_hook_draw(lp, alpha)
+            .and_then(|h| h.hand.map(|hand| (h.id, h.pos, hand)))
+            .into_iter()
+            .chain(
+                self.remote_hook_draws(lp, alpha)
+                    .into_iter()
+                    .map(|(h, hand)| (h.id, h.pos, hand)),
+            )
+            .filter(|(id, _, _)| !replaced.contains(id))
+            .collect();
         let width = sunrise_client::gfx::outline_width(size[0]);
         let mut lines = Vec::new();
-        for (hook, hand) in own.into_iter().chain(self.remote_hook_ends(lp, alpha)) {
+        for (_, hook, hand) in hooks {
             let offset = (hand - (hook + glam::DVec3::new(0.0, 0.25, 0.0))).as_vec3();
             let point = |a: f32| {
                 let y = offset.y * (a * a + a) * 0.5 + 0.25;
@@ -803,6 +847,16 @@ impl crate::game::ClientGame<'_> {
                 width,
             }));
         }
+        lines.extend(
+            std::mem::take(&mut *self.client.entity_draw_lines.borrow_mut())
+                .into_iter()
+                .map(|(start, end, color)| Line {
+                    start,
+                    end,
+                    color,
+                    width,
+                }),
+        );
         lines
     }
     /// Client-side bobber collision response without server tables or sound/event writes.

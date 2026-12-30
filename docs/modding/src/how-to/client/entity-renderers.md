@@ -152,12 +152,13 @@ that needs the variant reads it in a hook and keeps what it read.
 
 ### A fishing bobber's frame
 
-A fishing bobber's payload holds a `BobberRenderState`. `age` is the maintained replica's tick count plus the partial tick. `yaw` and `pitch` are interpolated from the replica's previous and current rotation; the pose stack starts at the bobber's interpolated position, not turned. The renderer is a replacement only: vanilla draws a camera-facing half-block quad at the bobber's position. Without a renderer, that quad is unchanged. The fishing line is not part of the draw and stays vanilla under a replacement. Own and remote hooks both consult the renderer, and a failed replacement rolls back to the vanilla quad for that draw. Render-state modifiers run once per hook before submit.
+A fishing bobber's payload holds a `BobberRenderState`. `age` is the maintained replica's tick count plus the partial tick. `yaw` and `pitch` are the hook's current rotation, usually 0, since real hooks sit at rotation 0 and moves drop rotation; the pose stack starts at the bobber's interpolated position, not turned. The renderer is a replacement only, and it owns the bobber and the fishing line: vanilla draws a camera-facing half-block quad at the bobber's position and a sagging line to the rod. Draw your line with `draw.line` in segments from above the bobber to `line_origin_offset`, or not at all to hide it. The stock line is skipped only when the replacement succeeded that frame. Without a renderer, quad and line are unchanged. Own and remote hooks both consult the renderer, and a failed replacement rolls back to the vanilla quad and line for that draw. Render-state modifiers run once per hook before submit.
 
 | `BobberRenderState` | Meaning |
 | --- | --- |
 | `owner` | The casting player's network id, or none when unknown on this client; a negative Java `int` wire id keeps its 32 bits. |
 | `hooked_entity` | The hooked entity's network id, or none when nothing is hooked. |
+| `line_origin_offset` | Offset from the bobber to the casting player's hand, where the fishing line ends, in blocks from the state's position. |
 
 ### An item frame's frame
 
@@ -249,9 +250,10 @@ Registered renderers draw these routes:
   Without a renderer, the quads are unchanged.
 - fishing bobbers (`minecraft:fishing_bobber`): the renderer draws instead of the camera-facing
   half-block quad at the bobber's position, and reads `bobber()`. `age` is the maintained replica's
-  tick count plus the partial tick; yaw and pitch are interpolated from the replica's previous and
-  current rotation. The fishing line is not part of the draw and stays vanilla under a replacement.
-  Own and remote hooks both consult the renderer. Without a renderer, the quad is unchanged.
+  tick count plus the partial tick; yaw and pitch are the hook's current rotation, usually 0. The
+  replacement owns the fishing line too: draw it with `draw.line` to `line_origin_offset`, and the
+  stock line is skipped only when the replacement succeeded. Own and remote hooks both consult the
+  renderer. Without a renderer, quad and line are unchanged.
 - your general entity types (`declare_general_entity`): the renderer is their only look, asked
   through `submit` with each visible row's frozen attachment snapshot. A general type with no
   renderer draws nothing, which is logged once a resource load, naming the type; a failed
@@ -262,9 +264,9 @@ Registered renderers draw these routes:
   follow `ItemFrame.setDirection` and are not interpolated (it has no previous rotation).
   Without a renderer, that geometry is unchanged.
 
-Registrations for other known entity families, including boats, displays, vanilla projectiles, the
-player (whose model goes by its skin), the armour stand and the ender dragon (which draw through
-routes of their own), are retained without changing their drawing.
+Registrations for other known entity families, including boats, displays, and projectiles other
+than thrown item types, the player (whose model goes by its skin), the armour stand and the ender
+dragon (which draw through routes of their own), are retained without changing their drawing.
 
 To draw over a living renderer instead of replacing it, add a layer
 ([entity layers](entity-layers.md)).

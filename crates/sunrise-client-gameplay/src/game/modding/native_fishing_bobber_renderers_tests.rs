@@ -49,8 +49,15 @@ impl EntityRenderer for Paint {
         entity: &EntityRenderState,
         draw: &mut dyn BlockEntityDrawContext,
     ) -> Result<(), String> {
-        self.0.lock().unwrap().renderer.push(entity.clone());
+        {
+            let mut heard = self.0.lock().unwrap();
+            heard.calls += 1;
+            heard.renderer.push(entity.clone());
+        }
         raised_quad(draw, 100.0);
+        // The replacement owns the line: one straight segment to the hand.
+        let offset = entity.bobber().unwrap().line_origin_offset;
+        assert!(draw.line([0.0, 0.25, 0.0], offset, 0xFF11_2233));
         Ok(())
     }
 }
@@ -172,6 +179,8 @@ fn spawn_hooks(
         bounds(own_at),
     );
     let mut own = Hook::remote(own_at);
+    own.yaw = 30.0;
+    own.pitch = 15.0;
     own.owner_ref = game.client_own_profile_uuid().map(EntityOwner::new);
     lp.common.lv.bodies.hooks.insert(own_key, own);
     if let Some(pose) = game.client.replicas.live_pose_mut(own_key) {
@@ -270,18 +279,11 @@ fn in_scene(
         &Arc<Mutex<Heard>>,
     ),
 ) {
-    if std::env::var_os("SUNRISE_FISHING_BOBBER_RENDERERS_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("game::native_fishing_bobber_renderers_tests::{test}"),
-                "--include-ignored",
-                "--nocapture",
-            ])
-            .env("SUNRISE_FISHING_BOBBER_RENDERERS_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if super::native_entity_refs::tests::run_fresh_cases(
+        &format!("game::native_fishing_bobber_renderers_tests::{test}"),
+        "SUNRISE_FISHING_BOBBER_RENDERERS_CHILD",
+        &["scene"],
+    ) {
         return;
     }
     let heard = Arc::new(Mutex::new(Heard::default()));
@@ -316,7 +318,7 @@ fn in_scene(
 /// A registered fishing bobber renderer draws own and remote hooks in place of the camera-facing
 /// quad, reads signed owner wire ids, the hooked entity and the maintained replica's age and
 /// rotation, runs modifiers once per hook, closes its motion span at the draw boundary, and
-/// leaves the fishing line independent.
+/// owns the fishing line, so no stock line is drawn.
 #[test]
 #[ignore = "daily"]
 fn a_registered_fishing_bobber_draws_own_and_remote_hooks() {
@@ -351,8 +353,8 @@ fn a_registered_fishing_bobber_draws_own_and_remote_hooks() {
             assert!(matches!(own.payload, EntityRenderPayload::Bobber(_)));
             assert_eq!(own.partial, ALPHA as f32);
             assert_eq!(own.age, 6.5);
-            assert!((own.yaw - 20.0).abs() < 1e-5, "yaw {}", own.yaw);
-            assert!((own.pitch - 10.0).abs() < 1e-5, "pitch {}", own.pitch);
+            assert!((own.yaw - 30.0).abs() < 1e-5, "yaw {}", own.yaw);
+            assert!((own.pitch - 15.0).abs() < 1e-5, "pitch {}", own.pitch);
             assert_eq!(own.position, OWN_AT);
             assert_eq!(own.size, [0.25, 0.25]);
             assert!((own.eye_height - 0.2125).abs() < 1e-6);
@@ -386,18 +388,43 @@ fn a_registered_fishing_bobber_draws_own_and_remote_hooks() {
             }
             let lines_before = heard.lock().unwrap().renderer.len();
             let lines = game.fishing_line(lp, ALPHA, [320, 240]);
-            assert_eq!(lines.len(), 16, "the remote hook's independent line");
-            assert!(lines.iter().all(|line| line.color == 0xFF00_0000));
+            assert_eq!(
+                lines.len(),
+                2,
+                "one replacement line per hook, no stock line: {lines:?}"
+            );
+            assert!(lines.iter().all(|line| line.color == 0xFF11_2233));
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.width == sunrise_client::gfx::outline_width(320)),
+                "replacement lines take the window line width"
+            );
+            let remote_line = lines
+                .iter()
+                .find(|line| (line.start[0] - REMOTE_AT[0]).abs() < 1e-4)
+                .expect("remote replacement line");
+            assert!((remote_line.start[1] - (REMOTE_AT[1] + 0.25)).abs() < 1e-4);
+            for axis in 0..3 {
+                let drawn = remote_line.end[axis] - remote_line.start[axis];
+                let offset =
+                    f64::from(remote_bobber.line_origin_offset[axis]) - [0.0, 0.25, 0.0][axis];
+                assert!(
+                    (drawn - offset).abs() < 1e-4,
+                    "line end follows line_origin_offset on axis {axis}"
+                );
+            }
             assert_eq!(
                 heard.lock().unwrap().renderer.len(),
                 lines_before,
-                "the line does not consult the renderer"
+                "the line does not consult the renderer again"
             );
 
             game.remote_hook_data(lp, REMOTE_ID, &hook_detach_value(0));
             assert_eq!(
                 lp.common.lv.bodies.hooks.get(remote_key).unwrap().state,
-                State::Flying
+                State::Hooked(HOOKED),
+                "vanilla leaves currentState HOOKED_IN_ENTITY on detach"
             );
             heard.lock().unwrap().renderer.clear();
             heard.lock().unwrap().modifier.clear();
@@ -470,6 +497,13 @@ fn a_failed_fishing_bobber_renderer_falls_back_to_the_sprite_and_closes_motion()
                     "motion is closed before the fallback and later leash vertices"
                 );
             }
+            let lines = game.fishing_line(lp, ALPHA, [320, 240]);
+            assert_eq!(
+                lines.len(),
+                16,
+                "failed replacement falls back to the remote stock line: {lines:?}"
+            );
+            assert!(lines.iter().all(|line| line.color == 0xFF00_0000));
             heard.lock().unwrap().fail = false;
             game.client.entity_motion.borrow_mut().clear();
             let out = hook_frame(game, lp);
@@ -533,18 +567,11 @@ fn a_modifier_only_fishing_bobber_route_extracts_its_payload() {
 #[test]
 #[ignore = "daily"]
 fn an_unregistered_fishing_bobber_is_byte_identical_to_the_vanilla_route() {
-    if std::env::var_os("SUNRISE_FISHING_BOBBER_RENDERERS_PLAIN").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "game::native_fishing_bobber_renderers_tests::an_unregistered_fishing_bobber_is_byte_identical_to_the_vanilla_route",
-                "--include-ignored",
-                "--nocapture",
-            ])
-            .env("SUNRISE_FISHING_BOBBER_RENDERERS_PLAIN", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+    if super::native_entity_refs::tests::run_fresh_cases(
+        "game::native_fishing_bobber_renderers_tests::an_unregistered_fishing_bobber_is_byte_identical_to_the_vanilla_route",
+        "SUNRISE_FISHING_BOBBER_RENDERERS_PLAIN",
+        &["plain"],
+    ) {
         return;
     }
     super::native_entity_refs::tests::with_client_game(|game| {

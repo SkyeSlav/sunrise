@@ -560,6 +560,17 @@ impl crate::game::ClientGame<'_> {
             };
             match outcome {
                 Ok(Ok(())) => {
+                    if world_origin.is_some() {
+                        let lines = surface.take_lines();
+                        let dst = &mut *self.client.entity_draw_lines.borrow_mut();
+                        dst.extend(lines.into_iter().map(|(from, to, color)| {
+                            (
+                                (camera + DVec3::from_array(from.map(f64::from))).to_array(),
+                                (camera + DVec3::from_array(to.map(f64::from))).to_array(),
+                                color,
+                            )
+                        }));
+                    }
                     let light_at = |[x, y, z]: [i32; 3]| lp.common.lv.world.light(x, y, z);
                     let level = world_origin.map(|origin| LevelLight {
                         origin,
