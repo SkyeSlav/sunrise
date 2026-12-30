@@ -4,7 +4,7 @@ use super::*;
 
 pub struct PreparedBook {
     tab_ids: Vec<String>,
-    icons: Vec<(String, Option<String>)>,
+    icons: Vec<TabIcon>,
     recipes: Vec<PreparedRecipe>,
 }
 struct PreparedRecipe {
@@ -23,16 +23,14 @@ impl ModBookPanel<'_> {
     pub fn prepare(&self, resolver: &dyn DisplayResolver) -> PreparedBook {
         let mut book = PreparedBook {
             tab_ids: vec![self.search_group().to_owned()],
-            icons: vec![("minecraft:compass".into(), None)],
+            icons: vec![Tab::Search.icons()],
             recipes: Vec::new(),
         };
-        for category in self.categories() {
+        for (category, icons) in self.category_tabs() {
             let index = book.tab_ids.len();
-            book.tab_ids.push(category.id.clone());
-            book.icons
-                .push((category.icon.clone(), category.secondary_icon.clone()));
+            let mut has_recipe = false;
             for recipe in &category.displays {
-                let displays = recipe
+                let displays: Vec<_> = recipe
                     .displays
                     .iter()
                     .enumerate()
@@ -51,11 +49,22 @@ impl ModBookPanel<'_> {
                         })
                     })
                     .collect();
+                if displays.is_empty() {
+                    continue;
+                }
+                has_recipe = true;
                 book.recipes.push(PreparedRecipe {
                     category: index,
                     id: recipe.recipe.clone(),
                     displays,
                 });
+            }
+            // `RecipeBookTabButton.updateVisibility`: keep the search tab always,
+            // and show a category tab only while it has at least one known,
+            // displayable recipe (independent of craftable filtering or search text).
+            if has_recipe {
+                book.tab_ids.push(category.id.clone());
+                book.icons.push(icons.clone());
             }
         }
         book

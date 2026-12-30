@@ -163,13 +163,13 @@ impl crate::game::ServerGame<'_> {
             if let Some((p, v)) = guest {
                 (*pos, *vel) = (p, v);
             }
-            hit = self.rocket_struck(lp, r, *pos, *vel, owner);
+            hit = self.rocket_struck(lp, id, r, *pos, *vel, owner);
         } else if r.attached {
             self.follow_own_player(lp, pos, vel);
-            hit = self.rocket_struck(lp, r, *pos, *vel, owner);
+            hit = self.rocket_struck(lp, id, r, *pos, *vel, owner);
         } else {
             // getHitResultOnMoveVector before the move.
-            hit = self.rocket_struck(lp, r, *pos, r.next_motion(*vel), owner);
+            hit = self.rocket_struck(lp, id, r, *pos, r.next_motion(*vel), owner);
             let mut scene = SceneCollisions {
                 world: &lp.common.lv.world,
                 binding: self.common.collision,
@@ -604,6 +604,20 @@ impl crate::game::ServerGame<'_> {
         owner: Option<Who>,
         shoot: impl FnOnce(&mut sunrise_core::random::LegacyRandom) -> Vec3,
     ) {
+        if let Some(key) = self.store_angled_rocket(lp, at, stack, owner, shoot) {
+            self.lan_add_joined(lp, key);
+        }
+    }
+    /// [`Self::launch_angled_rocket`] up to the rocket being in the store: its join is left to the
+    /// caller, who may admit it at once (`add_fresh`) and learn of a join listener's veto.
+    pub(in crate::game) fn store_angled_rocket(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        at: Vec3,
+        stack: &ItemStack,
+        owner: Option<Who>,
+        shoot: impl FnOnce(&mut sunrise_core::random::LegacyRandom) -> Vec3,
+    ) -> Option<sunrise_sim::store::key::EntityKey> {
         let mut own = random_source::entity();
         let (mut base, mut rocket) = self.new_rocket(at, stack, false, &mut own);
         base.velocity = shoot(&mut own);
@@ -615,9 +629,7 @@ impl crate::game::ServerGame<'_> {
             .players
             .actor_conn()
             .filter(|_| owner == Some(Who::Player));
-        if let Some(key) = self.spawn_rocket(lp, base, rocket, own) {
-            self.lan_add_joined(lp, key);
-        }
+        self.spawn_rocket(lp, base, rocket, own)
     }
     /// `FireworkRocketItem.useOn`: launch from the clicked point.
     pub fn launch_firework(
@@ -899,6 +911,7 @@ impl crate::game::ServerGame<'_> {
     pub(in crate::game::server_side) fn rocket_struck(
         &self,
         lp: &mut crate::game::server_side::ServerTurn,
+        id: u32,
         r: &Rocket,
         from: Vec3,
         motion: Vec3,
@@ -911,7 +924,7 @@ impl crate::game::ServerGame<'_> {
             ..Default::default()
         };
         let view = crate::game::server_side::ServerAtRef { g: self, lp: &*lp };
-        let live = view.live_proj_world(query, &[]);
+        let live = view.live_proj_world(query, &[], id);
         let block = live.clip(from, to);
         let entity_end = block.map_or(to, |(at, ..)| at);
         let search_area = r

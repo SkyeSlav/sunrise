@@ -3,6 +3,7 @@ use sunrise_core::use_animation::UseAnimation;
 use sunrise_gameplay_common::game::item_use_common::ItemUseState;
 use sunrise_gameplay_common::game::item_use_common::hand_of;
 use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
+use sunrise_gameplay_common::game::tables::GameItems as _;
 use sunrise_items::items::{ItemInfo, ItemStack};
 
 impl crate::game::ClientGame<'_> {
@@ -27,7 +28,7 @@ impl crate::game::ClientGame<'_> {
         if left.count > 0 {
             return Some(left);
         }
-        sunrise_sim::item_sync::use_remainder(stack, Some(info))
+        Some(sunrise_sim::item_sync::use_remainder(stack, Some(info))?.created(self.res.items()))
     }
     /// `LivingEntityUseItemEvent.Finish` on a server's client, whose
     /// `completeUsingItem` (`handleEntityEvent(9)`) ran for `stack` in `slot`.
@@ -45,31 +46,40 @@ impl crate::game::ClientGame<'_> {
         info: &ItemInfo,
     ) {
         self.client_apply_use_cooldown(lp, stack);
-        let mut result = self.finish_result(lp, stack, info);
+        let initial_result = self.finish_result(lp, stack, info);
+        let mut result = initial_result.clone();
         let hand = hand_of(Some((slot, 0))).unwrap_or(self.common.hand);
-        self.native_living_entity_use_item_finish(
-            lp,
-            stack,
-            Some(self.own_entity_id(lp)),
-            hand,
-            0,
-            &mut result,
-        );
         let before = self.creative_stacks(lp);
-        'write: {
+        if self.common.stack_in(&lp.common, slot) == Some(stack) {
+            let mut install_initial = true;
             if !lp.common.pl.creative && stack.count == 1 && self.consumable(stack).is_some() {
-                // A listener replaced the used-up stack: its stack stays, and only the
-                // hand write is skipped. `stopUsingItem` still ends the use below.
-                if self.common.stack_in(&lp.common, slot) != Some(stack) {
-                    break 'write;
-                }
                 *self.common.stack_in_mut(&mut lp.common, slot) = None;
                 self.player_item_destroyed(lp, stack, Some(hand));
+                // A `player_item_destroyed` listener replaced the emptied slot: keep its stack.
+                if self.common.stack_in(&lp.common, slot).is_some() {
+                    install_initial = false;
+                }
             }
-            *self.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
-            self.remote_synced_since(lp, &before);
+            if install_initial {
+                *self.common.stack_in_mut(&mut lp.common, slot) =
+                    initial_result.clone().filter(|s| s.count > 0);
+            }
         }
-        self.stopped_using(lp, stack, Some(self.own_entity_id(lp)), hand, 0);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.native_living_entity_use_item_finish(
+                lp,
+                stack,
+                Some(g.own_entity_id(lp)),
+                hand,
+                0,
+                &mut result,
+            );
+            if result != initial_result {
+                *g.common.stack_in_mut(&mut lp.common, slot) = result.filter(|s| s.count > 0);
+            }
+            g.stopped_using(lp, stack, Some(g.own_entity_id(lp)), hand, 0);
+        });
+        self.remote_synced_since(lp, &before);
     }
     /// Client-side `UseCooldown.apply`: updates local cooldowns until server sync confirms or clears.
     pub(in crate::game) fn client_apply_use_cooldown(
@@ -88,6 +98,41 @@ impl crate::game::ClientGame<'_> {
         };
         let group = sunrise_items::cooldowns::group(stack, default.as_ref());
         lp.common.pl.cooldowns.add(group, component.ticks());
+    }
+    pub(in crate::game) fn client_apply_use_remainder(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        stack_before: &ItemStack,
+    ) {
+        if lp.common.pl.creative {
+            return;
+        }
+        let slot = self.held_slot(&lp.common);
+        let current = self.common.stack_in(&lp.common, slot);
+        if current.map_or(0, |stack| stack.count) >= stack_before.count {
+            return;
+        }
+        // Emptied hand only: `LivingEntity.handleExtraItemsCreatedOnUse` is empty on the client, and `ServerPlayer`'s override adds or drops the surplus.
+        if current.is_none_or(|stack| stack.is_empty())
+            && let Some(remainder) = sunrise_sim::item_sync::use_remainder(
+                stack_before,
+                self.items().get(&stack_before.item),
+            )
+        {
+            let remainder = remainder.created(self.items());
+            *self.common.stack_in_mut(&mut lp.common, slot) = Some(remainder);
+        }
+    }
+    /// `Mob.usePlayerItem`: consumes one of `stack_before`'s item and leaves its `use_remainder`.
+    pub(in crate::game) fn client_use_player_item(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        stack_before: &ItemStack,
+    ) {
+        if !lp.common.pl.creative {
+            self.consume_held(lp);
+        }
+        self.client_apply_use_remainder(lp, stack_before);
     }
     pub(in crate::game) fn client_consume_held_slot(
         &mut self,

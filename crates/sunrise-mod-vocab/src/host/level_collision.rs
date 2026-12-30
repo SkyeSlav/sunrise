@@ -43,6 +43,29 @@ pub trait LevelCollisionBackend {
         visit: &mut dyn FnMut([f64; 6]) -> core::ops::ControlFlow<()>,
     ) -> Option<core::ops::ControlFlow<()>>;
     /// Side: both.
+    /// Visit the collision boxes (`BlockState.getCollisionShape(level, pos, context)`) a proposed
+    /// `state` would have at `pos`, block-local `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    /// The state need not be the block stored there; nothing is placed. `context` is as for
+    /// [`LevelRef::clip`]: an entity's shape for scaffolding, powder snow or a mod's
+    /// `BlockPart::collision_shape`, or the empty context. Level-dependent shapes read the real
+    /// level and the block entity now at `pos`.
+    ///
+    /// `Ok` with no visit means the shape is empty (passable); a shape that cannot be answered
+    /// is always an error: `Err(Stale)` for a stale level or entity handle, `Err(Unavailable)`
+    /// for an unknown state, an unloaded or out-of-height `pos`, a level this side cannot read,
+    /// an entity that is live but not in `level` (a player counts by the level it is in), or a
+    /// shape the collision engine cannot evaluate. The entity's facts come from its own level.
+    /// Loads no chunk. Reads open server
+    /// levels, the client's current level and its viewed levels. A visitor break ends the walk.
+    fn level_visit_state_collision(
+        &self,
+        level: LevelRef,
+        state: BlockState,
+        pos: [i32; 3],
+        context: CollisionContext,
+        visit: &mut dyn FnMut([f64; 6]) -> core::ops::ControlFlow<()>,
+    ) -> Result<core::ops::ControlFlow<()>, LevelReadError>;
+    /// Side: both.
     /// `BlockState.isSuffocating(level, pos)` of the supplied `state` at `pos`: the block's own
     /// predicate (`BlockBehaviour.Properties.isSuffocating`) as the level's suffocation rules
     /// bind it, with the level read where the predicate reads it: on the server the open
@@ -76,9 +99,10 @@ pub trait LevelCollisionBackend {
     ///
     /// `context` is the collision context block shapes answer to: `CollisionContext::Empty` is
     /// `CollisionContext.empty()`, `CollisionContext::Entity(entity)` is
-    /// `CollisionContext.of(entity)`, so scaffolding, powder snow and a mod's
-    /// `BlockPart::collision_shape` answer for that entity. Collider mode reads dynamic collision
-    /// shapes too (bamboo, shulker boxes, moving pistons, published block-entity shapes).
+    /// `CollisionContext.of(entity)`, so scaffolding, powder snow, `BlockPart::collision_shape`
+    /// (in collider mode), and `BlockPart::outline_shape` (in outline mode) answer for that entity.
+    /// Collider mode reads dynamic collision shapes too (bamboo, shulker boxes, moving pistons,
+    /// published block-entity shapes).
     ///
     /// Reads the named resident world and loads nothing. Cells above or below build height read
     /// as air (`BlockGetter.getBlockState`). A cell in a column that is not loaded stops the
@@ -86,8 +110,9 @@ pub trait LevelCollisionBackend {
     /// air. This holds on a client (including a viewed level from `host.level`) and on a
     /// server (including a parked level). Collider mode uses the full collision registry;
     /// visual mode reads `BlockState.getVisualShape` (see `ClipBlock::Visual`): a block that
-    /// keeps vanilla's default clips as in collider mode, a block whose visual shape is its
-    /// outline as in outline mode.
+    /// keeps vanilla's default clips as in collider mode, and a block whose visual shape is its
+    /// outline clips against its published/declared outline without invoking
+    /// `BlockPart::outline_shape`.
     ///
     /// `Err(ClipError::NonFiniteRay)` when an endpoint is NaN or infinite.
     /// `Err(ClipError::StaleLevel)` for a stale or unreadable level or a stale entity in

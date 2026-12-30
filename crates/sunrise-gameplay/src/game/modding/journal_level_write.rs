@@ -420,6 +420,27 @@ impl LevelRandomHost for JournalLevelWrite<'_, '_> {
 }
 
 impl LevelTicksHost for JournalLevelWrite<'_, '_> {
+    fn cancel_block_tick(&mut self, [x, y, z]: [i32; 3], block: BlockKey) -> bool {
+        let pos = BlockPos::new(x, y, z);
+        let Some(block) = sunrise_gameplay_common::game::api_values::behavior_block(
+            block,
+            self.at.g.res.behaviours(),
+        ) else {
+            return false;
+        };
+        let Some(level) = super::Dim::try_from_id(self.level.dimension_id()) else {
+            return false;
+        };
+        self.at
+            .lp
+            .common
+            .lv
+            .block_ticks
+            .blocks
+            .chunk(pos.chunk())
+            .is_some()
+            && self.queue(PendingWrite::CancelBlockTick(level, pos, block))
+    }
     #[inline]
     fn schedule_block_tick(&mut self, pos: [i32; 3], block: BlockKey, delay: i32) -> bool {
         self.schedule_block_tick_with_priority(pos, block, delay, mod_api::TickPriority::Normal)
@@ -633,6 +654,7 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
             &options,
             state,
             |id| registry.state(id).is_some(),
+            GameItems::items(&*self.at.g),
             std::slice::from_ref(&at),
             spread,
             speed,
@@ -689,6 +711,34 @@ impl LevelWriteHost for JournalLevelWrite<'_, '_> {
     #[inline]
     fn perform_bonemeal(&mut self, _pos: [i32; 3]) -> bool {
         false
+    }
+    /// Queues `Block.pushEntitiesUp` for the root commit: it runs there, after the block write
+    /// that follows has been journalled and applied to the level, and an abort discards it.
+    #[inline]
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: BlockState,
+        new_state: BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)): (Result<BlockStateId, _>, Result<BlockStateId, _>) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        let Some(level) = super::Dim::try_from_id(self.level.dimension_id()) else {
+            return false;
+        };
+        self.is_loaded(pos)
+            && self.at.g.pack.assets.registry.state(old).is_some()
+            && self.at.g.pack.assets.registry.state(new).is_some()
+            && self.queue(PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            })
     }
 }
 
@@ -781,6 +831,18 @@ impl ServerGame<'_> {
                         .schedule_block(game_time, pos, block, delay, priority);
                 }
             }
+            PendingWrite::CancelBlockTick(level, pos, block) => {
+                if LevelId::loaded(lp, self, level).is_some()
+                    && let Some(parts) = self.server.levels.0.parts_mut(lp, level)
+                {
+                    sunrise_gameplay_common::game::api_values::cancel_block_tick_id(
+                        &mut parts.common.block_ticks,
+                        &mut parts.common.world.modified,
+                        pos,
+                        block,
+                    );
+                }
+            }
             PendingWrite::FluidTick(level, pos, fluid, delay, priority) => {
                 if LevelId::loaded(lp, self, level).is_some()
                     && let Some(parts) = self.server.levels.0.parts_mut(lp, level)
@@ -850,6 +912,24 @@ impl ServerGame<'_> {
                 if let Some(level_id) = LevelId::loaded(lp, self, level) {
                     let _ = self.run_in_level(lp, level_id, |_game, lp| {
                         lp.common.lv.block_ticks.queue_block_event(event);
+                    });
+                }
+            }
+            PendingWrite::PushEntitiesUp {
+                level,
+                pos,
+                old,
+                new,
+            } => {
+                if let Some(level_id) = LevelId::loaded(lp, self, level) {
+                    let _ = self.run_in_level(lp, level_id, |game, lp| {
+                        game.push_entities_up(
+                            lp,
+                            sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+                            old,
+                            new,
+                            |_, _| true,
+                        );
                     });
                 }
             }

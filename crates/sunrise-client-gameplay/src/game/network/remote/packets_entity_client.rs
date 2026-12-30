@@ -8,12 +8,13 @@ use mod_api::__private::entity_types as vt;
 #[cfg(feature = "client")]
 use sunrise_items::equipment::{BODY, MAINHAND, OFFHAND, SADDLE};
 #[cfg(feature = "client")]
+use sunrise_sim::minecart_types::behavior_spec;
+#[cfg(feature = "client")]
 use sunrise_sim::mobs::mob_synced_ref;
 #[cfg(feature = "client")]
 use sunrise_sim::store::{
     classes_generated::{
         ClassId, CreeperC, EntityC, ExperienceOrbC, LivingEntityC, PlayerC, SlotSpec, StriderC,
-        kind_spec,
     },
     entity_store::EntityStore,
     key::EntityKey,
@@ -406,6 +407,9 @@ impl ClientEffectBodies<ClientOccupant> for ClientEntityEffects<'_, '_> {
     }
 
     fn local_player_sync_use_item(&mut self, _at: ClientOccupant) {
+        if !self.is_local() {
+            return;
+        }
         let Value::Byte(flags) = self.entry.2 else {
             return;
         };
@@ -423,6 +427,22 @@ impl ClientEffectBodies<ClientOccupant> for ClientEntityEffects<'_, '_> {
             lp.common.pl.use_start =
                 sunrise_gameplay_common::game::item_use_common::UseStart::of(stack);
             game.side_reset_client_item_use(lp);
+        } else if let Some((slot, ticks)) = using
+            && lp.common.pl.using.is_none()
+        {
+            use sunrise_gameplay_common::game::{
+                item_use_common::{hand_of, ticks_left},
+                player_identity::PlayerIdentityGameExt1 as _,
+            };
+            let began = std::mem::take(&mut lp.common.pl.use_start)
+                .item
+                .or_else(|| game.common.stack_in(&lp.common, slot).cloned());
+            game.side_reset_client_item_use(lp);
+            if let Some(stack) = began {
+                let hand = hand_of(using).unwrap_or(game.common.hand);
+                let left = ticks_left(lp.common.pl.use_duration, ticks);
+                game.stopped_using(lp, &stack, Some(game.own_entity_id(lp)), hand, left);
+            }
         }
     }
 
@@ -557,6 +577,8 @@ impl crate::game::ClientGame<'_> {
         } else if let Some(m) = mob_in_mut(&self.client.replicas, lp, p.id) {
             m.limb_speed = 1.5;
             m.hurt_time = 10;
+            m.hurt_animation_time = 10;
+            // LivingEntity.handleDamageEvent.
             m.invulnerable = 20;
         } else {
             self.remote_dragon_hurt(lp, p.id);
@@ -595,7 +617,7 @@ impl crate::game::ClientGame<'_> {
         {
             return Ok(());
         }
-        let event_chain: &'static [ClassId] = if let Some(spec) = kind_spec(kind) {
+        let event_chain: &'static [ClassId] = if let Some(spec) = behavior_spec(kind) {
             spec.traits.event_chain
         } else if key.is_some_and(|k| lp.common.lv.bodies.mobs.contains(k)) {
             &[ClassId::Entity, ClassId::LivingEntity, ClassId::Mob]
@@ -960,26 +982,22 @@ impl crate::game::ClientGame<'_> {
     }
 
     fn remote_rabbit_hop(&mut self, lp: &mut crate::game::ClientTurn, id: i32) {
-        let key = self.client.replicas.key_by_wire_i32(id);
-        let hop = mob_in_mut(&self.client.replicas, lp, id).and_then(|m| {
-            let sample = key
-                .and_then(|key| self.client.replica_store.view().base(key).copied())
-                .map(|base| {
-                    (
-                        base.position(),
-                        base.velocity,
-                        f64::from(m.width()),
-                        m.ground.supporting_block.map(|p| [p.x, p.y, p.z]),
-                    )
-                });
-            sunrise_sim::mobs::rabbit::hop_event(m);
-            sample
-        });
-        if let Some((position, movement, width, support)) = hop {
-            self.sprint_particle(lp, position, movement, support, width, |game, lp| {
-                mob_in_mut(&game.client.replicas, lp, id)
-                    .map(|m| (m.random.next_double(), m.random.next_double()))
+        use sunrise_gameplay_common::game::native_entity_refs_common::NativeEntityRefsCommonGameExt1 as _;
+        let Some(key) = self.client.replicas.key_by_wire_i32(id) else {
+            return;
+        };
+        let Some(m) = lp.common.lv.bodies.mobs.get(key) else {
+            return;
+        };
+        let support = m.ground.supporting_block.map(|p| [p.x, p.y, p.z]);
+        if let Some(base) = self.client.replica_store.base(key) {
+            let entity = self.entity(lp, id as u32);
+            self.sprint_particle(lp, base.position(), support, entity, |game, lp| {
+                game.replica_sprint_sample(lp, key)
             });
+        }
+        if let Some(m) = lp.common.lv.bodies.mobs.get_mut(key) {
+            sunrise_sim::mobs::rabbit::hop_event(m);
         }
     }
 
@@ -1456,19 +1474,62 @@ mod thrown_entity_event_tests {
                         };
                         game.add_entity_of_kind(lp, packet, kind);
                     }
-                    let mut send = |id, event| {
+                    let send = |game: &mut crate::game::ClientGame<'_>,
+                                lp: &mut crate::game::ClientTurn,
+                                id: i32,
+                                event: i8| {
                         crumbs.lock().unwrap().clear();
                         game.handle_packet(lp, C::EntityEvent(play::EntityEvent { id, event }))
                             .unwrap();
                         std::mem::take(&mut *crumbs.lock().unwrap())
                     };
 
-                    let scattered = send(31, 3);
-                    assert_eq!(scattered.len(), 12, "the part's crumbs replace the game's");
-                    assert!(scattered.iter().all(|v| *v != [0.0; 3]));
-                    assert_eq!(send(32, 3), [[0.0; 3]; 8], "a declined event 3");
-                    assert_eq!(send(33, 3), [[0.0; 3]; 8], "a type with no part");
-                    assert!(send(31, -56).is_empty());
+                    let bolt_key = game.client.replicas.key_by_wire_i32(31).unwrap();
+                    let seed = 0x5EED_CAFE_1234_5678i64;
+                    {
+                        use sunrise_core::random::RandomSource as _;
+                        game.client
+                            .replica_store
+                            .random_mut(bolt_key)
+                            .unwrap()
+                            .set_seed(seed);
+                    }
+                    let mut expected_rng = sunrise_core::random::LegacyRandom::new(seed);
+                    let expected_crumbs: Vec<[f64; 3]> = {
+                        use sunrise_core::random::RandomSource as _;
+                        (0..12)
+                            .map(|_| {
+                                std::array::from_fn(|_| {
+                                    (f64::from(expected_rng.next_float()) - 0.5) * 0.2
+                                })
+                            })
+                            .collect()
+                    };
+
+                    let level_rng_before =
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random());
+                    let scattered = send(game, lp, 31, 3);
+                    assert_eq!(
+                        scattered, expected_crumbs,
+                        "the part's 12 crumbs draw from the replica's Entity.random"
+                    );
+                    assert_eq!(
+                        game.client
+                            .replica_store
+                            .random_mut(bolt_key)
+                            .unwrap()
+                            .state(),
+                        expected_rng.state(),
+                        "replica Entity.random advances with the 36 draws"
+                    );
+                    assert_eq!(
+                        <(u64, Option<f64>)>::from(&*game.client.particles.0.level_random()),
+                        level_rng_before,
+                        "entity event random must not advance ClientLevel.random"
+                    );
+                    assert_eq!(send(game, lp, 32, 3), [[0.0; 3]; 8], "a declined event 3");
+                    assert_eq!(send(game, lp, 33, 3), [[0.0; 3]; 8], "a type with no part");
+                    assert!(send(game, lp, 31, -56).is_empty());
                 });
             });
         });

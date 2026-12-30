@@ -39,14 +39,9 @@ impl crate::game::ClientGame<'_> {
     ) -> Option<(f32, mod_api::Hit)> {
         use sunrise_core::geometry::{Axis, Vec3, traverse_blocks_window};
         use sunrise_gameplay_common::game::collider_rays::{ClipData, ColliderRays};
+        use sunrise_gameplay_common::game::player_identity::PlayerIdentityGameExt1 as _;
         use sunrise_level::collisions::SceneCollisions;
-        use sunrise_world::{
-            collision_context::{
-                CollisionContext, CollisionEntity, CollisionItem, EntityContextKind,
-            },
-            entity_obstruction::EntityIdentity,
-            world_ray::{RayBlockMode, RayWorld, clip_with_interaction},
-        };
+        use sunrise_world::world_ray::{RayBlockMode, RayWorld, clip_with_interaction};
         let player = lp.common.pl.player.as_ref()?;
         let eye = self.eye_position(&lp.common)?;
         let dir = sunrise_gameplay_common::game::view_vector(lp.common.pl.yaw, lp.common.pl.pitch);
@@ -76,27 +71,44 @@ impl crate::game::ClientGame<'_> {
         let window = (t_start / total, t_end / total);
         let tables =
             sunrise_gameplay_common::game::native_block_tables::BlockTables::of(&self.common);
+        let main_hand = lp
+            .common
+            .pl
+            .inventory
+            .get(lp.common.pl.selected)
+            .and_then(Option::as_ref)
+            .filter(|stack| stack.count > 0)
+            .map(|stack| &*stack.item);
+        let entity_id = if player.entity_id != 0 {
+            player.entity_id as u32
+        } else {
+            self.own_entity_id(lp) as u32
+        };
+        let outline_level =
+            sunrise_gameplay_common::game::native_hooks::outline_shape::turn_level(lp, self);
         let mut rays = ColliderRays {
             scene: SceneCollisions {
                 world: &lp.common.lv.world,
                 binding: self.common.collision,
                 subject: None,
             },
-            context: CollisionContext::for_entity(
-                CollisionEntity {
-                    identity: EntityIdentity(0),
-                    kind: EntityContextKind::Player,
-                    y: player.position.y,
-                    descending: false,
-                    main_hand: Some(CollisionItem::EMPTY),
-                },
-                false,
+            context: sunrise_sim::motion::player_context(
+                entity_id,
+                player.position.y,
+                player.shift_key_down,
+                main_hand,
             ),
             clip_data: Some(ClipData {
                 facts: self.common.res.facts(),
                 behaviours: self.common.res.behaviours(),
                 tables: &tables,
                 registry: self.common.pack.assets.registry,
+                outline_parts: outline_level.as_ref().map(|level| {
+                    (
+                        level as &dyn sunrise_gameplay_common::game::mod_api_host::SidedLevel,
+                        level.level.dimension_id(),
+                    )
+                }),
             }),
             report_unloaded: false,
         };
@@ -238,8 +250,10 @@ impl crate::game::ClientGame<'_> {
             slot,
             ticks: 0,
         });
-        self.call_client_item_use(lp, mod_id, "use_item", |host| {
-            behavior.use_item(host, &initial, slot as u32);
+        self.with_item_slot_prediction(lp, |g, lp| {
+            g.call_client_item_use(lp, mod_id, "use_item", |host| {
+                behavior.use_item(host, &initial, slot as u32);
+            });
         });
         true
     }
@@ -290,23 +304,27 @@ impl crate::game::ClientGame<'_> {
             && mod_index_on(active.mod_index)
             && self.client_item_use_valid(lp, &active)
         {
-            self.call_client_item_use(lp, active.mod_id, "release_using", |host| {
-                active.behavior.release_using(
-                    host,
-                    &active.stack,
-                    active.slot as u32,
-                    active.ticks,
-                );
+            self.with_item_slot_prediction(lp, |g, lp| {
+                g.call_client_item_use(lp, active.mod_id, "release_using", |host| {
+                    active.behavior.release_using(
+                        host,
+                        &active.stack,
+                        active.slot as u32,
+                        active.ticks,
+                    );
+                });
             });
         }
         if mod_index_on(active.mod_index) {
-            self.call_client_item_use(lp, active.mod_id, "on_stop_using", |host| {
-                active.behavior.on_stop_using(
-                    host,
-                    &active.stack,
-                    active.slot as u32,
-                    active.ticks,
-                );
+            self.with_item_slot_prediction(lp, |g, lp| {
+                g.call_client_item_use(lp, active.mod_id, "on_stop_using", |host| {
+                    active.behavior.on_stop_using(
+                        host,
+                        &active.stack,
+                        active.slot as u32,
+                        active.ticks,
+                    );
+                });
             });
         }
         true

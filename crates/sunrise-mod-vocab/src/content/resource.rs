@@ -568,6 +568,16 @@ impl fmt::Debug for ItemResource {
     }
 }
 
+/// A handler's signed read narrowed for a Java int query.
+pub(crate) fn read_as_int(value: i64) -> i32 {
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// A handler's signed read bounded for an unsigned stack count or a single transfer.
+pub(crate) fn transfer_amount(value: i64) -> u32 {
+    value.clamp(0, i64::from(u32::MAX)) as u32
+}
+
 /// The contents of one holder (a block entity as one side reaches it, an item where it lives),
 /// numbered from 0, as NeoForge's `ResourceHandler`: a provider makes one for its holder, so it
 /// knows where its contents live. It holds no borrow of the game: each call is given the host,
@@ -619,20 +629,17 @@ pub trait ResourceHandler<R> {
     }
     /// What index `index` holds, if anything.
     fn resource(&self, host: &mut dyn ServerHost, index: usize) -> Option<R>;
-    /// How much of it.
-    fn amount(&self, host: &mut dyn ServerHost, index: usize) -> u32;
-    /// The amount as a signed int, capped at `i32::MAX` (`getAmountAsInt`).
+    /// How much of it (`getAmountAsLong`; `i64::MAX` when unbounded).
+    fn amount(&self, host: &mut dyn ServerHost, index: usize) -> i64;
+    /// The amount clamped to the signed int range (`getAmountAsInt`).
     fn amount_int(&self, host: &mut dyn ServerHost, index: usize) -> i32 {
-        self.amount(host, index).min(i32::MAX as u32) as i32
+        read_as_int(self.amount(host, index))
     }
-    /// How much of `resource` index `index` can hold, regardless of what it holds now
-    /// (`getCapacityAsLong`). Pass `None` for the index's general capacity. Use `u32::MAX`
-    /// when that general limit is unknown, and 0 when the index can hold nothing. Capacity
-    /// is not free space or permission to insert: contents and access rules can still refuse it.
-    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> u32;
-    /// The capacity as a signed int, capped at `i32::MAX` (`getCapacityAsInt`).
+    /// Capacity for `resource` (`getCapacityAsLong`; `None` general, `i64::MAX` unbounded, not free space).
+    fn capacity(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> i64;
+    /// The capacity clamped to the signed int range (`getCapacityAsInt`).
     fn capacity_int(&self, host: &mut dyn ServerHost, index: usize, resource: Option<&R>) -> i32 {
-        self.capacity(host, index, resource).min(i32::MAX as u32) as i32
+        read_as_int(self.capacity(host, index, resource))
     }
     /// Whether `resource` may go in index `index` at all (`isValid`). The default uses capacity;
     /// a handler with separate acceptance rules overrides this and enforces them in `insert_at`.
@@ -661,6 +668,40 @@ pub trait ResourceHandler<R> {
         resource: &R,
         amount: u32,
     ) -> Result<u32, TransactionError<Overanswered>>;
+    /// Like [`Self::insert_at`], when the transfer comes from a hopper whose last ticked game time
+    /// was `source_ticked_game_time` (`HopperBlockEntity.tickedGameTime`). When the target is a
+    /// vanilla hopper that was empty before this move and is not on a custom cooldown, its
+    /// transfer cooldown becomes 7 if it already ticked at or after `source_ticked_game_time`,
+    /// and 8 otherwise (`HopperBlockEntity.tryMoveInItem`).
+    ///
+    /// The default delegates to [`Self::insert_at`].
+    fn insert_at_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        index: usize,
+        resource: &R,
+        amount: u32,
+        _source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.insert_at(host, tx, index, resource, amount)
+    }
+    /// Like [`Self::insert`], when the transfer comes from a hopper whose last ticked game time
+    /// was `source_ticked_game_time`, with the cooldown rule of [`Self::insert_at_from_hopper`].
+    ///
+    /// The default delegates to [`Self::insert`], so a handler places the resource its own way
+    /// and ignores the tick. A handler that wraps another one should forward this,
+    /// [`Self::insert_at_from_hopper`] and [`Self::insert_at_in_range_from_hopper`].
+    fn insert_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        resource: &R,
+        amount: u32,
+        _source_ticked_game_time: i64,
+    ) -> Result<u32, TransactionError<Overanswered>> {
+        self.insert(host, tx, resource, amount)
+    }
     /// Attempt the insertion at `indices.start` in a nonempty candidate range. Returns the
     /// amount inserted and the next index to consider, strictly past the attempted index and
     /// no later than `indices.end`. Advance farther only on a refusal known to apply to the
@@ -683,6 +724,23 @@ pub trait ResourceHandler<R> {
             self.insert_at(host, tx, indices.start, resource, amount)?,
             indices.start + 1,
         ))
+    }
+    /// Like [`Self::insert_at_in_range`], when the transfer comes from a hopper whose last ticked
+    /// game time was `source_ticked_game_time`, with the cooldown rule of
+    /// [`Self::insert_at_from_hopper`].
+    ///
+    /// The default delegates to [`Self::insert_at_in_range`], keeping its skip past refused
+    /// slots. A handler that uses the tick in [`Self::insert_at_from_hopper`] overrides this too.
+    fn insert_at_in_range_from_hopper(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &TransactionContext,
+        indices: Range<usize>,
+        resource: &R,
+        amount: u32,
+        _source_ticked_game_time: i64,
+    ) -> Result<(u32, usize), TransactionError<Overanswered>> {
+        self.insert_at_in_range(host, tx, indices, resource, amount)
     }
     /// Takes up to `amount` of `resource` out of index `index`: how much came out. None of
     /// another resource. A mismatched `tx` returns `Err(TransactionError::InvalidContext)` without
@@ -707,29 +765,7 @@ pub trait ResourceHandler<R> {
         resource: &R,
         amount: u32,
     ) -> Result<u32, TransactionError<Overanswered>> {
-        if !host.transaction_matches(Some(tx)) {
-            return Err(TransactionError::InvalidContext);
-        }
-        if amount == 0 {
-            return Ok(0);
-        }
-        let mut indices = 0..self.size(host);
-        host.transaction(|host, tx| {
-            let mut done = 0;
-            while done < amount {
-                let Some(index) = advance_transfer_index(self, host, &mut indices, Some(resource))
-                else {
-                    break;
-                };
-                let left = amount - done;
-                let (wrote, next) =
-                    insert_candidate(self, host, tx, index..indices.end, resource, left)?;
-                indices.start = next;
-                done += checked_transfer(wrote, left).map_err(TransactionError::Aborted)?;
-            }
-            Ok(done)
-        })
-        .map_err(TransactionError::flatten)
+        insert_in_order(self, host, tx, resource, amount, None)
     }
     /// Takes up to `amount` of `resource` out from wherever it is: by default index by index
     /// from 0, with empty gaps skipped by sparse handlers. Prefer this to `extract_at` unless
@@ -774,7 +810,44 @@ pub(crate) fn advance_transfer_index<R>(
     Some(index)
 }
 
+/// Insert in candidate index order, in a journal of its own: [`ResourceHandler::insert`]'s
+/// default. With `hopper_ticked`, each step is a source hopper's, last ticked at that game time.
+pub(crate) fn insert_in_order<R>(
+    handler: &(impl ResourceHandler<R> + ?Sized),
+    host: &mut dyn ServerHost,
+    tx: &TransactionContext,
+    resource: &R,
+    amount: u32,
+    hopper_ticked: Option<i64>,
+) -> Result<u32, TransactionError<Overanswered>> {
+    if !host.transaction_matches(Some(tx)) {
+        return Err(TransactionError::InvalidContext);
+    }
+    if amount == 0 {
+        return Ok(0);
+    }
+    let mut indices = 0..handler.size(host);
+    host.transaction(|host, tx| {
+        let mut done = 0;
+        while done < amount {
+            let Some(index) = advance_transfer_index(handler, host, &mut indices, Some(resource))
+            else {
+                break;
+            };
+            let left = amount - done;
+            let range = index..indices.end;
+            let (wrote, next) =
+                insert_candidate(handler, host, tx, range, resource, left, hopper_ticked)?;
+            indices.start = next;
+            done += checked_transfer(wrote, left).map_err(TransactionError::Aborted)?;
+        }
+        Ok(done)
+    })
+    .map_err(TransactionError::flatten)
+}
+
 /// Finish the current insertion step, skipping a refused suffix only within the walk's bounds.
+/// With `hopper_ticked`, the step is a source hopper's, last ticked at that game time.
 pub(crate) fn insert_candidate<R>(
     handler: &(impl ResourceHandler<R> + ?Sized),
     host: &mut dyn ServerHost,
@@ -782,8 +855,15 @@ pub(crate) fn insert_candidate<R>(
     indices: Range<usize>,
     resource: &R,
     amount: u32,
+    hopper_ticked: Option<i64>,
 ) -> Result<(u32, usize), TransactionError<Overanswered>> {
-    let (wrote, next) = handler.insert_at_in_range(host, tx, indices.clone(), resource, amount)?;
+    let range = indices.clone();
+    let (wrote, next) = match hopper_ticked {
+        Some(ticked) => {
+            handler.insert_at_in_range_from_hopper(host, tx, range, resource, amount, ticked)?
+        }
+        None => handler.insert_at_in_range(host, tx, range, resource, amount)?,
+    };
     if next > indices.start && next <= indices.end {
         Ok((wrote, next))
     } else {

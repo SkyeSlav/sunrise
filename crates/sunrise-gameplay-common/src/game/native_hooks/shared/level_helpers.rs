@@ -134,6 +134,7 @@ impl GameLevel<'_> {
                 options,
                 state,
                 state_ok,
+                self.items,
                 std::slice::from_ref(&at),
                 spread,
                 speed,
@@ -180,11 +181,95 @@ impl GameLevel<'_> {
             return block_entity_for_block(self.registry, self.facts, name, nbt?);
         }
         let mut entity = self.new_block_entity(name)?;
+        if let BlockEntity::Sign(sign) = &mut entity
+            && !name.starts_with("minecraft:")
+        {
+            let mut answer = None;
+            self.native_sign_default_text(state, &mut answer);
+            if let Some(text) = answer {
+                apply_sign_default_text(name, sign, &text);
+            }
+        }
         // `TestBlockEntity` and `StructureBlockEntity` take `mode` from the initial block state.
         if let Some(mode) = placed.properties.get("mode") {
             entity.take_state_mode(mode);
         }
+        // `CrafterBlock.newBlockEntity` takes `triggered` from the initial block state.
+        if let BlockEntity::Crafter(crafter) = &mut entity {
+            let triggered = placed.properties.get("triggered");
+            crafter.triggered = i32::from(triggered.is_some_and(|value| value == "true"));
+        }
         Some(entity)
+    }
+
+    /// Fills any missing or unreadable side of a loaded content sign from its declared
+    /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook. Vanilla `minecraft:`
+    /// signs and ordinary content signs (neither declared text nor hook) stay untouched.
+    pub fn apply_sign_defaults_for_missing_sides(
+        &self,
+        state: BlockStateId,
+        sign: &mut sunrise_level::signs_data::SignData,
+        tag: &Tag,
+    ) {
+        let front_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("front_text"));
+        let back_missing =
+            !sunrise_game_data::block_entity_nbt::sign_side_readable(tag.get("back_text"));
+        self.apply_sign_default_sides(state, sign, front_missing, back_missing);
+    }
+
+    /// Fills the requested missing/unreadable sides of a content sign from its declared
+    /// `sign_text_color`/`sign_text_glow` and `sign_default_text` hook.
+    pub fn apply_sign_default_sides(
+        &self,
+        state: BlockStateId,
+        sign: &mut sunrise_level::signs_data::SignData,
+        front_missing: bool,
+        back_missing: bool,
+    ) {
+        if !front_missing && !back_missing {
+            return;
+        }
+        let Some(placed) = self.registry.state(state) else {
+            return;
+        };
+        let name = &placed.name;
+        if name.starts_with("minecraft:") {
+            return;
+        }
+        let declared = self.facts.sign_text(name);
+        let listens = crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::SignDefaultText,
+            state,
+        );
+        if declared.is_none() && !listens {
+            return;
+        }
+        if let Some(d) = declared {
+            let text = sunrise_level::signs_data::SignText {
+                color: d.color,
+                glowing: d.glowing,
+                ..Default::default()
+            };
+            if front_missing {
+                sign.front = text.clone();
+            }
+            if back_missing {
+                sign.back = text;
+            }
+        }
+        if listens {
+            let mut answer = None;
+            self.native_sign_default_text(state, &mut answer);
+            if let Some(text) = answer {
+                if front_missing {
+                    apply_sign_side_default(name, "front", &mut sign.front, &text.front);
+                }
+                if back_missing {
+                    apply_sign_side_default(name, "back", &mut sign.back, &text.back);
+                }
+            }
+        }
     }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as
     /// `Game::native_set_block` does for the Host, from a hook that gets the
@@ -298,6 +383,43 @@ impl GameLevel<'_> {
         ) = kept;
         changed
     }
+    /// Flushes tick operations recorded while `GameLevel` was borrowed immutably (`update_shape`).
+    pub(in crate::game) fn flush_deferred_tick_ops(&mut self) {
+        let writes = self.pending_tick_writes.get_mut();
+        if !writes.is_empty() {
+            if let Some(frame) = self.transactions.last_mut() {
+                for write in writes.drain(..) {
+                    frame.queue(
+                        self.level_key,
+                        crate::game::transactions::After::LevelWrite(Box::new(write)),
+                    );
+                }
+            } else {
+                writes.clear();
+            }
+        }
+        for chunk in self.dirty_tick_chunks.get_mut().drain(..) {
+            self.world.modified.insert(chunk);
+        }
+    }
+
+    fn prepare_deferred_block_tick(
+        &self,
+        ticks: &Ticks,
+        [x, y, z]: [i32; 3],
+        block: BlockKey,
+    ) -> Option<(
+        crate::game::Dim,
+        BlockPos,
+        sunrise_world::level::states::BlockId,
+    )> {
+        let block = crate::game::api_values::behavior_block(block, self.behaviours)?;
+        let pos = BlockPos::new(x, y, z);
+        ticks.blocks.chunk(pos.chunk())?;
+        let dim = crate::game::Dim::from_level(self.dimension)?;
+        Some((dim, pos, block))
+    }
+
     /// Schedules a tick of `block` (a block name) at `pos` in `delay` game
     /// ticks, as a falling block's shape update schedules its fall
     /// (`ScheduledTickAccess.scheduleTick(pos, block, delay)`, normal
@@ -305,7 +427,7 @@ impl GameLevel<'_> {
     /// loaded. A tick of that block already queued there is kept and counts
     /// as scheduled. `ticks` is the hook's.
     pub(in crate::game) fn native_schedule_block_tick(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         pos: [i32; 3],
         block: BlockKey,
@@ -322,14 +444,35 @@ impl GameLevel<'_> {
     /// `native_schedule_block_tick` at `priority`
     /// (`ScheduledTickAccess.scheduleTick(pos, block, delay, priority)`), through
     /// `api_values::schedule_block_tick`, which `LevelRef::schedule_block_tick` uses too.
+    /// Inside an open transaction on a live queue, queues `PendingWrite::BlockTick` into the
+    /// innermost frame so cancellation and replacement stay ordered and roll back on abort.
     pub(in crate::game) fn native_schedule_block_tick_with_priority(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         pos: [i32; 3],
         block: BlockKey,
         delay: i32,
         priority: mod_api::TickPriority,
     ) -> bool {
+        if ticks.is_live() && !self.transactions.is_empty() {
+            let Some((dim, pos, block)) = self.prepare_deferred_block_tick(ticks, pos, block)
+            else {
+                return false;
+            };
+            let priority = crate::game::api_values::engine_tick_priority(priority);
+            if let Some(frame) = self.transactions.last_mut() {
+                frame.queue(
+                    self.level_key,
+                    crate::game::transactions::After::LevelWrite(Box::new(
+                        crate::game::journal_level_effects::PendingWrite::BlockTick(
+                            dim, pos, block, delay, priority,
+                        ),
+                    )),
+                );
+                return true;
+            }
+            return false;
+        }
         crate::game::api_values::schedule_block_tick(
             ticks,
             self.behaviours,
@@ -340,6 +483,109 @@ impl GameLevel<'_> {
             priority,
         )
     }
+    /// Shared-receiver variant of [`Self::native_schedule_block_tick_with_priority`] for
+    /// `update_shape`.
+    pub(in crate::game) fn native_schedule_block_tick_with_priority_shared(
+        &self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        block: BlockKey,
+        delay: i32,
+        priority: mod_api::TickPriority,
+    ) -> bool {
+        if ticks.is_live() && !self.transactions.is_empty() {
+            let Some((dim, pos, block)) = self.prepare_deferred_block_tick(ticks, pos, block)
+            else {
+                return false;
+            };
+            let priority = crate::game::api_values::engine_tick_priority(priority);
+            self.pending_tick_writes.borrow_mut().push(
+                crate::game::journal_level_effects::PendingWrite::BlockTick(
+                    dim, pos, block, delay, priority,
+                ),
+            );
+            return true;
+        }
+        crate::game::api_values::schedule_block_tick(
+            ticks,
+            self.behaviours,
+            self.game_time(),
+            pos,
+            block,
+            delay,
+            priority,
+        )
+    }
+    /// Cancel a waiting scheduled block tick in this level's block queue. Inside an open
+    /// transaction, queues `PendingWrite::CancelBlockTick` so abort preserves the tick; outside
+    /// one, removes the tick and marks the chunk dirty when a tick was removed.
+    pub(in crate::game) fn native_cancel_block_tick(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        block: BlockKey,
+    ) -> bool {
+        if !ticks.is_live() {
+            return false;
+        }
+        if !self.transactions.is_empty() {
+            let Some((dim, pos, block)) = self.prepare_deferred_block_tick(ticks, pos, block)
+            else {
+                return false;
+            };
+            if let Some(frame) = self.transactions.last_mut() {
+                frame.queue(
+                    self.level_key,
+                    crate::game::transactions::After::LevelWrite(Box::new(
+                        crate::game::journal_level_effects::PendingWrite::CancelBlockTick(
+                            dim, pos, block,
+                        ),
+                    )),
+                );
+                return true;
+            }
+            return false;
+        }
+        crate::game::api_values::cancel_block_tick(
+            ticks,
+            &mut self.world.modified,
+            self.behaviours,
+            pos,
+            block,
+        )
+    }
+    /// Shared-receiver variant of [`Self::native_cancel_block_tick`] for `update_shape`.
+    pub(in crate::game) fn native_cancel_block_tick_shared(
+        &self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        block: BlockKey,
+    ) -> bool {
+        if !ticks.is_live() {
+            return false;
+        }
+        if !self.transactions.is_empty() {
+            let Some((dim, pos, block)) = self.prepare_deferred_block_tick(ticks, pos, block)
+            else {
+                return false;
+            };
+            self.pending_tick_writes.borrow_mut().push(
+                crate::game::journal_level_effects::PendingWrite::CancelBlockTick(dim, pos, block),
+            );
+            return true;
+        }
+        let Some(block) = crate::game::api_values::behavior_block(block, self.behaviours) else {
+            return false;
+        };
+        let pos = BlockPos::new(pos[0], pos[1], pos[2]);
+        let removed = ticks.cancel_block_tick(pos, block);
+        if removed {
+            self.dirty_tick_chunks
+                .borrow_mut()
+                .push((pos.x >> 4, pos.z >> 4));
+        }
+        removed
+    }
     /// Schedules a tick of `fluid` (`minecraft:water`, `minecraft:lava`,
     /// `minecraft:flowing_water`...) at `pos` in `delay` game ticks, as a
     /// waterlogged block's shape update schedules its water in 5
@@ -348,7 +594,7 @@ impl GameLevel<'_> {
     /// fluid already queued there is kept and counts as scheduled. `ticks` is
     /// the hook's.
     pub(in crate::game) fn native_schedule_fluid_tick(
-        &self,
+        &mut self,
         ticks: &mut Ticks,
         pos: [i32; 3],
         fluid: &str,
@@ -366,6 +612,50 @@ impl GameLevel<'_> {
     /// (`ScheduledTickAccess.scheduleTick(pos, fluid, delay, priority)`), through
     /// `api_values::schedule_fluid_tick`, which `LevelRef::schedule_fluid_tick` uses too.
     pub(in crate::game) fn native_schedule_fluid_tick_with_priority(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        fluid: &str,
+        delay: i32,
+        priority: mod_api::TickPriority,
+    ) -> bool {
+        let Some(kind) = FluidKind::from_name(fluid) else {
+            return false;
+        };
+        if ticks.is_live() && !self.transactions.is_empty() {
+            let block_pos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if ticks.fluids.chunk(block_pos.chunk()).is_none() {
+                return false;
+            }
+            let Some(dim) = crate::game::Dim::from_level(self.dimension) else {
+                return false;
+            };
+            let priority = crate::game::api_values::engine_tick_priority(priority);
+            if let Some(frame) = self.transactions.last_mut() {
+                frame.queue(
+                    self.level_key,
+                    crate::game::transactions::After::LevelWrite(Box::new(
+                        crate::game::journal_level_effects::PendingWrite::FluidTick(
+                            dim, block_pos, kind, delay, priority,
+                        ),
+                    )),
+                );
+                return true;
+            }
+            return false;
+        }
+        crate::game::api_values::schedule_fluid_tick(
+            ticks,
+            self.game_time(),
+            pos,
+            kind,
+            delay,
+            priority,
+        )
+    }
+    /// Shared-receiver variant of [`Self::native_schedule_fluid_tick_with_priority`] for
+    /// `update_shape`.
+    pub(in crate::game) fn native_schedule_fluid_tick_with_priority_shared(
         &self,
         ticks: &mut Ticks,
         pos: [i32; 3],
@@ -376,6 +666,22 @@ impl GameLevel<'_> {
         let Some(kind) = FluidKind::from_name(fluid) else {
             return false;
         };
+        if ticks.is_live() && !self.transactions.is_empty() {
+            let block_pos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if ticks.fluids.chunk(block_pos.chunk()).is_none() {
+                return false;
+            }
+            let Some(dim) = crate::game::Dim::from_level(self.dimension) else {
+                return false;
+            };
+            let priority = crate::game::api_values::engine_tick_priority(priority);
+            self.pending_tick_writes.borrow_mut().push(
+                crate::game::journal_level_effects::PendingWrite::FluidTick(
+                    dim, block_pos, kind, delay, priority,
+                ),
+            );
+            return true;
+        }
         crate::game::api_values::schedule_fluid_tick(
             ticks,
             self.game_time(),
@@ -442,14 +748,71 @@ pub fn block_entity_for_block(
                 ..Default::default()
             }
         });
-        return Some(BlockEntity::Sign(sunrise_level::signs_data::SignData {
-            hanging: form.hanging,
-            front: text.clone(),
-            back: text,
-            ..Default::default()
-        }));
+        return Some(BlockEntity::Sign(Box::new(
+            sunrise_level::signs_data::SignData {
+                hanging: form.hanging,
+                front: text.clone(),
+                back: text,
+                ..Default::default()
+            },
+        )));
     }
     BlockEntity::for_block(name)
+}
+
+/// Applies one side of a mod's `sign_default_text` answer; an unknown colour logs a warning once and keeps the existing side.
+fn apply_sign_side_default(
+    block: &str,
+    side_name: &'static str,
+    side: &mut sunrise_level::signs_data::SignText,
+    answer: &mod_api::SignSideDefault,
+) {
+    let Some(color) = sunrise_level::signs_data::DYE_TEXT
+        .iter()
+        .position(|(name, _)| *name == answer.color)
+    else {
+        const MAX_WARNED: usize = 64;
+        static WARNED: std::sync::OnceLock<
+            std::sync::Mutex<sunrise_core::fast_hash::FxHashSet<(String, &'static str)>>,
+        > = std::sync::OnceLock::new();
+        let should_warn = {
+            let mut warned = WARNED
+                .get_or_init(|| std::sync::Mutex::new(Default::default()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            warned.len() < MAX_WARNED && warned.insert((block.to_owned(), side_name))
+        };
+        if should_warn {
+            log::warn!(
+                "sign_default_text on {block} ({side_name}): unknown dye colour {:?}, keeping declared side",
+                answer.color
+            );
+        }
+        return;
+    };
+    side.color = color as u8;
+    side.glowing = answer.glowing;
+    side.click = Default::default();
+    side.saved = Default::default();
+    for (line, message) in side.lines.iter_mut().zip(
+        answer
+            .lines
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::repeat("")),
+    ) {
+        *line = message.to_owned();
+    }
+}
+
+/// Puts a mod's `sign_default_text` answer on a new sign; an unknown colour keeps that side's declared text.
+fn apply_sign_default_text(
+    block: &str,
+    sign: &mut sunrise_level::signs_data::SignData,
+    text: &mod_api::SignDefaultText,
+) {
+    apply_sign_side_default(block, "front", &mut sign.front, &text.front);
+    apply_sign_side_default(block, "back", &mut sign.back, &text.back);
 }
 
 /// After a `Level.setBlock` of `state` over `previous`: the block whose block
@@ -479,4 +842,54 @@ fn put_block_entity(world: &mut sunrise_level::world::World, pos: [i32; 3], enti
         world.forget_block_entity_source(key);
     }
     world.block_entities.insert(key, entity);
+}
+
+#[cfg(test)]
+mod sign_default_text_tests {
+    use super::apply_sign_default_text;
+    use sunrise_level::signs_data::{SignData, SignText};
+
+    fn declared() -> SignData {
+        let text = SignText {
+            color: 15,
+            glowing: true,
+            ..Default::default()
+        };
+        SignData {
+            front: text.clone(),
+            back: text,
+            ..Default::default()
+        }
+    }
+
+    fn side(color: &str, glowing: bool, lines: &[&str]) -> mod_api::SignSideDefault {
+        let mut side = mod_api::SignSideDefault::new(color);
+        side.glowing = glowing;
+        side.lines = lines.iter().map(|line| (*line).to_owned()).collect();
+        side
+    }
+
+    #[test]
+    fn an_answer_replaces_each_side_of_the_declared_text() {
+        let mut sign = declared();
+        sign.front.lines[3] = "stale".into();
+        let mut answer = mod_api::SignDefaultText::both(side("light_blue", false, &["a", "b"]));
+        answer.back = side("white", true, &["1", "2", "3", "4", "5"]);
+        apply_sign_default_text("sign_text:board", &mut sign, &answer);
+        assert_eq!((sign.front.color, sign.front.glowing), (3, false));
+        assert_eq!(sign.front.lines, ["a", "b", "", ""].map(String::from));
+        assert_eq!((sign.back.color, sign.back.glowing), (0, true));
+        assert_eq!(sign.back.lines, ["1", "2", "3", "4"].map(String::from));
+    }
+
+    #[test]
+    fn an_unknown_colour_keeps_that_sides_declared_text() {
+        let mut sign = declared();
+        let mut answer = mod_api::SignDefaultText::both(side("white", false, &["x"]));
+        answer.front = side("not_a_dye", false, &["y"]);
+        apply_sign_default_text("sign_text:board", &mut sign, &answer);
+        assert_eq!((sign.front.color, sign.front.glowing), (15, true));
+        assert_eq!(sign.front.lines[0], "");
+        assert_eq!(sign.back.lines[0], "x");
+    }
 }

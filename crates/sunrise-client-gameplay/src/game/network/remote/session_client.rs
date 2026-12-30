@@ -200,10 +200,24 @@ impl crate::game::ClientGame<'_> {
             return Err(err);
         }
         if had_integrated && reason.is_none() {
+            self.client.disconnect_owner = None;
+            self.client.pending_disconnect = None;
             self.show_title(lp, title);
             self.capture(lp, false);
             return Ok(());
         }
+        // Bind the owner to this exact screen; any other exit clears stale state.
+        self.client.disconnect_owner = match (&reason, self.client.pending_disconnect.take()) {
+            (Some(reason), Some(pending)) => Some(crate::game::client_side::DisconnectOwner {
+                screen_reason: reason.clone(),
+                server: pending.server,
+                kind: pending.kind,
+                transfer: pending.transfer,
+                due: pending.due,
+                queued: std::cell::Cell::new(false),
+            }),
+            _ => None,
+        };
         title.mode = sunrise_client::title::Mode::Multiplayer(match reason {
             Some(reason) => sunrise_client::multiplayer::Screen::Disconnected {
                 reason,
@@ -314,10 +328,12 @@ impl crate::game::ClientGame<'_> {
             // old one, which must still read its existing chunks during Unload.
             let epoch = sunrise_gameplay_common::game::native_lifecycle_common::fresh_epoch();
             let handle = mod_api::LevelRef::new(epoch, level_key);
+            // `World.random` and `Particles::level_random` both stand for this level's one `Level.random`.
+            let random_seed = sunrise_level::random_source::unique_seed();
             let mut world =
                 sunrise_gameplay_common::game::native_hooks::block_entity_on_load::world_for_mods(
                     self.common.res.facts().air,
-                    spawn.seed,
+                    random_seed,
                 );
             world.shape = format.shape;
             r.constructing_level = Some(ConstructingClientLevel {
@@ -338,6 +354,11 @@ impl crate::game::ClientGame<'_> {
             self.unload_client_level(lp);
             self.apply_respawn_roles(lp, &spawn.dimension, roles.take());
             self.forget_all_remote_columns(lp);
+            // The old level's Unload has drawn its last from the old stream.
+            sunrise_core::random::RandomSource::set_seed(
+                self.client.particles.0.level_random(),
+                random_seed,
+            );
             Some(level)
         };
         // Keep the retiring level's metadata in place until its Unload has returned.
@@ -386,6 +407,7 @@ impl crate::game::ClientGame<'_> {
         self.client.ambience.moodiness = 0.0;
         r.position_sender = Default::default();
         r.predictions.clear();
+        r.abandoned_uses.clear();
         self.set_local_mode_with_previous(lp, mode, previous);
         debug_assert!(!same || lp.common.lv.dim() == Dim::named(&spawn.dimension));
         self.build_level_environments();
@@ -946,6 +968,7 @@ impl crate::game::ClientGame<'_> {
         self.connection_left(sunrise_hooks::connection::Left::Transferred);
         self.leave_server(lp, None)?;
         self.connection_starts(&opening.session.address, &opening.session.name, false);
+        self.client.connection_transfer = true;
         self.install_remote_session(lp, opening, false, false)
     }
     /// Disconnect and return to the multiplayer screen (DisconnectedScreen).
@@ -1255,6 +1278,9 @@ impl crate::game::ClientGame<'_> {
             sent_info: init.sent_info,
             group_count: init.group_count,
             predictions: HashMap::new(),
+            use_prediction: None,
+            item_slot_prediction: false,
+            abandoned_uses: Vec::new(),
             menu: ClientMenu::default(),
             ticked_before_player: std::collections::HashSet::new(),
             craft_result: None,

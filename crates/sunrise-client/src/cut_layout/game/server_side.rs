@@ -157,6 +157,9 @@ pub(crate) mod native_explosions_tests;
 #[path = "modding/native_fake_disconnect_tests.rs"]
 pub(crate) mod native_fake_disconnect_tests;
 #[cfg(test)]
+#[path = "modding/native_fishing_hook_tests.rs"]
+pub(crate) mod native_fishing_hook_tests;
+#[cfg(test)]
 #[path = "modding/native_game_event_keys_tests.rs"]
 pub(crate) mod native_game_event_keys_tests;
 #[cfg(test)]
@@ -234,6 +237,9 @@ pub(crate) mod native_registry_ids_tests;
 #[cfg(test)]
 #[path = "modding/native_shield_totem_tests.rs"]
 pub(crate) mod native_shield_totem_tests;
+#[cfg(test)]
+#[path = "modding/native_sign_default_text_tests.rs"]
+pub(crate) mod native_sign_default_text_tests;
 #[cfg(test)]
 #[path = "modding/native_singleplayer_owner_tests.rs"]
 pub(crate) mod native_singleplayer_owner_tests;

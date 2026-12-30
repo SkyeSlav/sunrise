@@ -4,6 +4,7 @@ use super::{
     qualified,
 };
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use sunrise_core::identifier::Identifier;
 
 impl Recipes {
@@ -72,8 +73,8 @@ impl Ingredient {
         }
         // An empty holder set carries no candidate matches, not a missing slot.
         let mut ingredient = Self::of(Vec::new());
-        ingredient.items = items;
-        ingredient.order = order;
+        ingredient.items = Arc::new(items);
+        ingredient.order = Arc::new(order);
         Ok(ingredient)
     }
 }
@@ -106,6 +107,13 @@ impl ResolvedRecipe {
                 shaped_pattern,
                 ..
             } => {
+                // `CraftingRecipe.CraftingBookInfo.MAP_CODEC` defaults a missing `category` to
+                // `"misc"` (`CraftingBookCategory.MISC`).
+                let category = if category.is_empty() {
+                    "misc"
+                } else {
+                    category.as_str()
+                };
                 out.insert("category".into(), json!(category));
                 out.insert("show_notification".into(), json!(show_notification));
                 let template = match recipe {
@@ -270,7 +278,14 @@ impl ResolvedRecipe {
                 );
             }
             DecodedRecipe::Cooking(cook) => {
-                out.insert("category".into(), json!(cook.category));
+                // `AbstractCookingRecipe.CookingBookInfo.MAP_CODEC` defaults a missing `category`
+                // to `"misc"` (`CookingBookCategory.MISC`).
+                let category = if cook.category.is_empty() {
+                    "misc"
+                } else {
+                    cook.category.as_str()
+                };
+                out.insert("category".into(), json!(category));
                 out.insert("show_notification".into(), json!(cook.show_notification));
                 out.insert("ingredient".into(), cook.ingredient.write_candidates());
                 out.insert(

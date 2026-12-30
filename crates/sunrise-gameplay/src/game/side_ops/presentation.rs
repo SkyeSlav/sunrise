@@ -13,6 +13,9 @@ impl SideOps for crate::game::server_side::ServerState {
     fn side_fake_action_unswung(game: &Self::Game<'_>) -> bool {
         game.server.fake_action.0.unswung()
     }
+    fn side_predicted_swing(game: &mut Self::Game<'_>) {
+        game.note_predicted_swing();
+    }
     fn side_sound_event_names(game: &Self::Game<'_>) -> Vec<String> {
         game.server_sound_event_names()
     }
@@ -102,6 +105,13 @@ impl SideOps for crate::game::server_side::ServerState {
         game: &Self::Game<'_>,
     ) -> EntityContextKind {
         game.server_outline_camera_kind()
+    }
+    fn side_outline_query(
+        lp: &crate::game::server_side::ServerTurn,
+        game: &Self::Game<'_>,
+        dimension: &str,
+    ) -> mod_api::CollisionQuery {
+        game.server_outline_query(lp, dimension)
     }
     fn side_close_container(
         lp: &mut crate::game::server_side::ServerTurn,

@@ -11,6 +11,16 @@ use sunrise_sim::mobs::Species;
 
 pub(in crate::game::server_side) use sunrise_gameplay_common::game::creatures::hostile_species;
 
+/// `Entity.getSoundSource` for a live mob: `Hostile` for monsters, killer rabbits, and non-`Monster` hostiles; `Neutral` otherwise.
+pub(in crate::game) fn mob_sound_source(m: &sunrise_sim::mobs::Mob) -> SoundSource {
+    let evil = m.species() == Species::Rabbit && m.extra.variant == sunrise_sim::mobs::rabbit::EVIL;
+    if evil || hostile_species(m.species()) {
+        SoundSource::Hostile
+    } else {
+        SoundSource::Neutral
+    }
+}
+
 impl crate::game::ServerGame<'_> {
     /// The level in place holds the entity: events and game events are
     /// queued in it.
@@ -43,13 +53,7 @@ impl crate::game::ServerGame<'_> {
             Target::Player | Target::Guest(_) => SoundSource::Players,
             Target::Mob(id) => {
                 let m = body_by_id(&lp.common.lv.store, &lp.common.lv.bodies.mobs, id)?;
-                let evil = m.species() == Species::Rabbit
-                    && m.extra.variant == sunrise_sim::mobs::rabbit::EVIL;
-                if evil || hostile_species(m.species()) {
-                    SoundSource::Hostile
-                } else {
-                    SoundSource::Neutral
-                }
+                mob_sound_source(m)
             }
             Target::Item(_) | Target::Orb(_) => SoundSource::Ambient,
             Target::Dragon(_) => SoundSource::Hostile,
@@ -188,6 +192,17 @@ impl crate::game::ServerGame<'_> {
         let Some((entity_id, at)) = self.resolve_entity_broadcast_event(lp, entity) else {
             return false;
         };
+        self.broadcast_event_by_id_immediate(lp, entity_id, at, id);
+        true
+    }
+    /// `broadcast_entity_event_immediate` for an entity already known to be in this level.
+    pub(in crate::game::server_side) fn broadcast_event_by_id_immediate(
+        &mut self,
+        lp: &mut crate::game::server_side::ServerTurn,
+        entity_id: i32,
+        at: [f64; 3],
+        id: u8,
+    ) {
         let key = u32::try_from(entity_id)
             .ok()
             .filter(|_| self.server.lan.is_some())
@@ -205,7 +220,6 @@ impl crate::game::ServerGame<'_> {
         if !routed {
             self.lan_queue_entity_event(lp, entity_id, id as i8, at);
         }
-        true
     }
     /// `Entity.isSpectator`: true for a player in spectator mode, false for
     /// every other entity.

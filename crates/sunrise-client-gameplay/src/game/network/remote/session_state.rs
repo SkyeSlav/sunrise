@@ -6,6 +6,7 @@ use std::{
 };
 use sunrise_client_lib::net::Session;
 use sunrise_core::geometry::Vec3;
+use sunrise_gameplay_common::game::side_ops::modapi_hooks::UsePrediction;
 use sunrise_items::items::ItemStack;
 use sunrise_level::{
     chunk::Chunk,
@@ -305,6 +306,14 @@ pub struct Remote {
     /// sequence its block updates only replace the remembered state; then the block
     /// takes it.
     pub(in crate::game) predictions: HashMap<[i32; 3], Prediction>,
+    /// The use this client is predicting now, if one is open.
+    pub(in crate::game) use_prediction: Option<UsePrediction>,
+    /// Whether a client item-use slot prediction scope is open
+    /// (`Item.use` in the air, `Item.onUseTick`, `Item.releaseUsing`, `Item.finishUsingItem`,
+    /// `on_stop_using`).
+    pub(in crate::game) item_slot_prediction: bool,
+    /// The uses whose held request a mod dropped; the next input turn settles them.
+    pub(in crate::game) abandoned_uses: Vec<i32>,
     /// The entities the level held when its `LocalPlayer` was added
     /// (`ClientLevel.addEntity` on login or respawn): `ClientLevel.tickEntities`
     /// ticks in the order entities were added, so these tick before the
@@ -510,25 +519,76 @@ pub(in crate::game) const BACKLOG_LIMIT: Duration = Duration::from_millis(50);
 /// How long a tick about to run waits for one chunk column still decoding;
 /// past it the column, and what came after it, wait for the next frame.
 pub(in crate::game) const TICK_DECODE_WAIT: Duration = Duration::from_millis(250);
-#[derive(Default)]
+
 pub struct ClientMenu {
     pub(in crate::game) current: Option<(i32, String)>,
     pub generation: u64,
     pub(in crate::game) opening: Option<u64>,
+    /// The current opening's mod attachments (`Holder::Menu`), dropped when it ends.
+    pub(in crate::game) attachments: sunrise_mod_runtime::attachments::Attachments,
+}
+
+impl Default for ClientMenu {
+    fn default() -> Self {
+        Self {
+            current: None,
+            generation: sunrise_sim::lan::guest::next_menu_generation(),
+            opening: None,
+            attachments: Default::default(),
+        }
+    }
 }
 
 impl ClientMenu {
     pub fn set(&mut self, current: Option<(i32, String)>) {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("menu generation exhausted");
+        self.generation = sunrise_sim::lan::guest::next_menu_generation();
         self.current = current;
         self.opening = None;
+        self.attachments = Default::default();
+    }
+
+    pub fn set_opening(&mut self, opening: Option<u64>) {
+        self.opening = opening;
     }
 
     pub fn as_ref(&self) -> Option<&(i32, String)> {
         self.current.as_ref()
+    }
+
+    /// Borrow the attachment map of the active menu opening `window`/`opening`, or None if stale.
+    pub fn attachments(
+        &mut self,
+        window: i32,
+        opening: u64,
+    ) -> Option<&mut sunrise_mod_runtime::attachments::Attachments> {
+        let current = self.current.as_ref().map_or(0, |entry| entry.0);
+        (self.generation == opening && current == window).then_some(&mut self.attachments)
+    }
+
+    /// Apply negotiated menu attachments only to the matching server opening.
+    pub fn apply_attachment_sync(
+        &mut self,
+        revision: u8,
+        window: i32,
+        opening: u64,
+        replace: bool,
+        changes: Vec<sunrise_mod_runtime::attachments::AttachmentSync>,
+    ) -> bool {
+        let matches = revision >= sunrise_protocol::menu_extra::ATTACHMENT_REVISION
+            && window != 0
+            && self.opening == Some(opening)
+            && self.current.as_ref().is_some_and(|(w, _)| *w == window);
+        if !matches {
+            return false;
+        }
+        if replace {
+            self.attachments
+                .replace_contents(sunrise_mod_runtime::attachments::Attachments::default());
+        }
+        for change in changes {
+            self.attachments.apply_sync(change);
+        }
+        true
     }
 }
 
@@ -690,7 +750,7 @@ impl crate::game::ClientGame<'_> {
             return Some((b.entity_type(), false));
         }
         if let Some(c) = bodies.carts.get(key) {
-            return Some((c.kind.id().to_owned(), false));
+            return Some((c.id().to_owned(), false));
         }
         if bodies.armor_stands.contains(key) {
             return Some(("minecraft:armor_stand".to_owned(), true));

@@ -795,6 +795,13 @@ impl mod_api::AttachmentHost for super::GameLevel<'_> {
         world_attachment_ref(self.world, holder)
     }
     #[inline]
+    fn lent_attachments(&self, holder: Holder) -> Result<Option<&Attachments>, AttachmentError> {
+        if !self.native_authoritative {
+            return Err(AttachmentError::MissingHolder);
+        }
+        world_attachment_ref(self.world, holder)
+    }
+    #[inline]
     fn attachment_decode_context(&self) -> sunrise_mod_runtime::attachments::SharedCodecContext {
         self.attachment_decode_context.clone()
     }
@@ -870,6 +877,10 @@ impl mod_api::LevelHost for super::native_hooks::HitLevel<'_> {
         self.0.block(pos).try_into_api().ok()
     }
     #[inline]
+    fn fluid_state(&self, pos: [i32; 3]) -> Option<mod_api::FluidState> {
+        super::native_world_read_common::api_fluid_state(self.0.fluid_state(pos)?)
+    }
+    #[inline]
     fn state_block(&self, state: mod_api::BlockState) -> Option<&str> {
         self.0
             .registry()
@@ -931,6 +942,10 @@ impl mod_api::AttachmentHost for super::native_hooks::HitLevel<'_> {
         &mut self,
         holder: Holder,
     ) -> Result<Option<&Attachments>, AttachmentError> {
+        self.0.attachments_read(holder).map(Some)
+    }
+    #[inline]
+    fn lent_attachments(&self, holder: Holder) -> Result<Option<&Attachments>, AttachmentError> {
         self.0.attachments_read(holder).map(Some)
     }
     #[inline]
@@ -1433,13 +1448,13 @@ impl<'a: 'b, 'b, T: std::ops::Deref<Target = Ticks>> mod_api::LevelRandomHost
     }
 }
 
-impl<
-    'a: 'b,
-    'b,
-    L: std::ops::Deref<Target = super::GameLevel<'a>>,
-    T: std::ops::DerefMut<Target = Ticks>,
-> mod_api::LevelTicksHost for LevelTicks<'b, L, T>
+impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelTicksHost
+    for LevelTicks<'b, &mut super::GameLevel<'a>, T>
 {
+    fn cancel_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey) -> bool {
+        self.level
+            .native_cancel_block_tick(&mut self.ticks, pos, block)
+    }
     fn schedule_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey, delay: i32) -> bool {
         self.level
             .native_schedule_block_tick(&mut self.ticks, pos, block, delay)
@@ -1471,6 +1486,63 @@ impl<
         priority: mod_api::TickPriority,
     ) -> bool {
         self.level.native_schedule_fluid_tick_with_priority(
+            &mut self.ticks,
+            pos,
+            fluid,
+            delay,
+            priority,
+        )
+    }
+}
+
+impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelTicksHost
+    for LevelTicks<'b, &super::GameLevel<'a>, T>
+{
+    fn cancel_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey) -> bool {
+        self.level
+            .native_cancel_block_tick_shared(&mut self.ticks, pos, block)
+    }
+    fn schedule_block_tick(&mut self, pos: [i32; 3], block: mod_api::BlockKey, delay: i32) -> bool {
+        self.level.native_schedule_block_tick_with_priority_shared(
+            &mut self.ticks,
+            pos,
+            block,
+            delay,
+            mod_api::TickPriority::Normal,
+        )
+    }
+    fn schedule_fluid_tick(&mut self, pos: [i32; 3], fluid: &str, delay: i32) -> bool {
+        self.level.native_schedule_fluid_tick_with_priority_shared(
+            &mut self.ticks,
+            pos,
+            fluid,
+            delay,
+            mod_api::TickPriority::Normal,
+        )
+    }
+    fn schedule_block_tick_with_priority(
+        &mut self,
+        pos: [i32; 3],
+        block: mod_api::BlockKey,
+        delay: i32,
+        priority: mod_api::TickPriority,
+    ) -> bool {
+        self.level.native_schedule_block_tick_with_priority_shared(
+            &mut self.ticks,
+            pos,
+            block,
+            delay,
+            priority,
+        )
+    }
+    fn schedule_fluid_tick_with_priority(
+        &mut self,
+        pos: [i32; 3],
+        fluid: &str,
+        delay: i32,
+        priority: mod_api::TickPriority,
+    ) -> bool {
+        self.level.native_schedule_fluid_tick_with_priority_shared(
             &mut self.ticks,
             pos,
             fluid,
@@ -1723,6 +1795,21 @@ impl<'a: 'b, 'b, T: std::ops::DerefMut<Target = Ticks>> mod_api::LevelWriteHost
         self.level
             .native_queue_entity_teleport(entity, Some(dimension), pos, rotation)
     }
+
+    fn push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old_state: mod_api::BlockState,
+        new_state: mod_api::BlockState,
+    ) -> bool {
+        let (Ok(old), Ok(new)) = (
+            old_state.try_into_engine(&()),
+            new_state.try_into_engine(&()),
+        ) else {
+            return false;
+        };
+        self.level.native_push_entities_up(pos, old, new)
+    }
 }
 
 // Each side binds its own loaded tags, so a predicting client's level answers from the synced ones.
@@ -1801,6 +1888,32 @@ impl super::GameLevel<'_> {
         }
         self.events
             .push(LevelEvent::ContextualGameEvent { at, event, context });
+        true
+    }
+
+    /// `Block.pushEntitiesUp(old, new, level, pos)` for a hook that holds the level's write host:
+    /// queues both states, so the push runs after the write that follows, in order with the
+    /// events that write emits (`server_process_level_events`), whatever the cell holds then.
+    /// False off an authoritative server, at a position that isn't loaded, or for a state the
+    /// game does not know.
+    pub(in crate::game) fn native_push_entities_up(
+        &mut self,
+        pos: [i32; 3],
+        old: sunrise_world::registry::BlockStateId,
+        new: sunrise_world::registry::BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(old).is_none()
+            || self.registry.state(new).is_none()
+        {
+            return false;
+        }
+        self.events.push(LevelEvent::PushEntitiesUp {
+            pos: sunrise_core::position::BlockPos::new(pos[0], pos[1], pos[2]),
+            old,
+            new,
+        });
         true
     }
 }

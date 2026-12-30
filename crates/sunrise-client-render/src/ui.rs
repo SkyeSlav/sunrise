@@ -1189,6 +1189,122 @@ pub fn button_mounted(
     });
 }
 
+/// A Realms `FrameButton`: a framed 56-pixel picture with its label below. The full
+/// 60x69 rectangle is registered as one button so keyboard and controller focus use
+/// the same area as the pointer.
+pub fn frame_button(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    label: &Text,
+    image: &str,
+    active: bool,
+    hovered: bool,
+    focused: bool,
+) {
+    let (
+        rect,
+        message,
+        active,
+        hovered,
+        alpha,
+        label_text_color,
+        tab_order_group,
+        sprites,
+        tooltip_hint,
+        highlighted_override,
+    ) = match crate::widgets::resolve_engine_widget(crate::widgets::EngineWidgetInput {
+        bucket: crate::widgets::WidgetBucket::Button,
+        rect,
+        label: Some(label),
+        explicit_key: None,
+        active,
+        hovered,
+        focused,
+        tab_order_group: 0,
+    }) {
+        crate::widgets::ResolvedEngineWidget::Skip => return,
+        crate::widgets::ResolvedEngineWidget::Unchanged => {
+            (rect, None, active, hovered, 1.0, None, 0, None, None, None)
+        }
+        crate::widgets::ResolvedEngineWidget::Draw(props) => (
+            props.rect,
+            props.message,
+            props.active,
+            props.hovered,
+            props.alpha,
+            props.label_text_color,
+            props.tab_order_group,
+            props.sprites,
+            props.tooltip_narration,
+            props.override_render_highlighted_sprite,
+        ),
+    };
+    let label = message.as_ref().unwrap_or(label);
+    let [x, y, _, _] = rect;
+    let plain = label.plain();
+    crate::widgets::record(&plain, rect, active);
+    crate::widgets::narratable(|| {
+        let mut narration = crate::widgets::Narratable::button(plain.clone(), rect, active)
+            .hovered(hovered)
+            .order(tab_order_group);
+        if let Some(hint) = tooltip_hint {
+            narration = narration.hint(hint);
+        }
+        narration
+    });
+    crate::widgets::widget_cursor(hovered, active);
+
+    let highlighted = highlighted_override
+        .map(|forced| active && forced)
+        .unwrap_or(active && (hovered || focused));
+    let frame =
+        crate::widgets::scale_abgr_alpha(if highlighted { 0xFF90_9090 } else { u32::MAX }, alpha);
+    let dark = crate::widgets::scale_abgr_alpha(0xFF20_2020, alpha);
+    batch.fill(atlas, x + 2.0, y + 2.0, 56.0, 56.0, dark);
+    nine_slice(batch, atlas, image, x + 2.0, y + 2.0, 56.0, 56.0, frame);
+    let frame_sprite = sprites.and_then(|sprites| {
+        let state = if !active {
+            sprites.disabled.as_deref()
+        } else if highlighted {
+            sprites.highlighted.as_deref()
+        } else {
+            None
+        };
+        [state, Some(sprites.normal.as_str())]
+            .into_iter()
+            .flatten()
+            .find(|id| matches!(atlas.gui_lookup(id), Some(GuiSprite::Present { .. })))
+            .map(str::to_owned)
+    });
+    nine_slice(
+        batch,
+        atlas,
+        frame_sprite.as_deref().unwrap_or("widget/slot_frame"),
+        x,
+        y,
+        60.0,
+        60.0,
+        frame,
+    );
+    let width = HudBatch::text_width(atlas, &plain);
+    let color = crate::widgets::label_abgr_color(active, label_text_color, alpha);
+    if (color >> 24) != 0 {
+        batch.text(
+            atlas,
+            &plain,
+            x + 28.0 - (width / 2.0).floor(),
+            y - 14.0,
+            if highlighted && label_text_color.is_none() {
+                crate::widgets::scale_abgr_alpha(0xFFA0_A0A0, alpha)
+            } else {
+                color
+            },
+            true,
+        );
+    }
+}
+
 /// A button with optional action declaration, icon decoration, custom art, and narration.
 /// Focus highlights its sprite while pointer hover alone drives cursor and hover narration.
 pub fn button_decorated(
@@ -2030,6 +2146,17 @@ pub fn tooltip_style_sprites(namespace: &str, path: &str) -> [String; 2] {
     };
     ["background", "frame"].map(|part| format!("{prefix}tooltip/{path}_{part}"))
 }
+/// One warning per tooltip sprite a pack removed or the atlas lacks; the box draws its solid fills instead.
+fn warn_tooltip_sprites_absent(sprites: &[&str]) {
+    static WARNED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    for sprite in sprites {
+        if warned.insert((*sprite).to_owned()) {
+            log::warn!("tooltip sprite {sprite:?} is unavailable; drawing the solid-colour box");
+        }
+    }
+}
 /// `TooltipRenderUtil.renderTooltipBackground`: the background sprite, then the frame sprite,
 /// each drawn by `blitSprite` (nine-sliced as its `gui.scaling` says, stretched without it)
 /// 12 pixels out from the tooltip's contents `[x, y, w, h]` (`PADDING` 3 and `MARGIN` 9 on
@@ -2040,10 +2167,12 @@ pub fn tooltip_sprites(
     [background, frame]: [&str; 2],
     [x, y, w, h]: [f32; 4],
 ) -> bool {
-    if ![background, frame]
-        .iter()
-        .all(|sprite| atlas.gui_rect(sprite).is_some())
-    {
+    let absent: Vec<&str> = [background, frame]
+        .into_iter()
+        .filter(|sprite| !matches!(atlas.gui_lookup(sprite), Some(GuiSprite::Present { .. })))
+        .collect();
+    if !absent.is_empty() {
+        warn_tooltip_sprites_absent(&absent);
         return false;
     }
     for sprite in [background, frame] {
@@ -2059,6 +2188,50 @@ pub fn tooltip_sprites(
         );
     }
     true
+}
+/// The vanilla tooltip's background and the top and bottom border colours, as `0xAARRGGBB`.
+pub const DEFAULT_TOOLTIP_ARGB: [u32; 3] = [0xf0100010, 0x505000ff, 0x5028007f];
+/// [`tooltip_fills`] for `0xAARRGGBB` colours.
+pub fn tooltip_fills_argb(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    colors: [u32; 3],
+) {
+    tooltip_fills(
+        batch,
+        atlas,
+        rect,
+        colors.map(|color| {
+            let [a, r, g, b] = color.to_be_bytes();
+            rgba(r, g, b, a)
+        }),
+    );
+}
+/// The legacy solid-colour tooltip box around contents `[x, y, w, h]`: the frame's four corner pixels stay background.
+pub fn tooltip_fills(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    [background, border_top, border_bottom]: [u32; 3],
+) {
+    batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
+    batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
+    batch.fill(atlas, x - 2.0, y - 3.0, w + 4.0, 1.0, border_top);
+    batch.fill(atlas, x - 2.0, y + h + 2.0, w + 4.0, 1.0, border_bottom);
+    batch.fill_gradient(
+        atlas,
+        (x - 3.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
+    batch.fill_gradient(
+        atlas,
+        (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
+        border_top,
+        border_bottom,
+    );
 }
 pub(crate) fn tooltip_box(
     batch: &mut HudBatch,
@@ -2088,13 +2261,15 @@ fn tooltip_box_styled(
             [x, y, w, h],
         )
     });
-    if !drew {
-        tooltip_sprites(
+    if !drew
+        && !tooltip_sprites(
             batch,
             atlas,
             ["tooltip/background", "tooltip/frame"],
             [x, y, w, h],
-        );
+        )
+    {
+        tooltip_fills_argb(batch, atlas, [x, y, w, h], DEFAULT_TOOLTIP_ARGB);
     }
     let mut ly = y;
     for (i, line) in lines.iter().enumerate() {
@@ -3586,6 +3761,46 @@ mod tests {
     }
 
     #[test]
+    fn frame_button_registers_its_full_rectangle_for_focus() {
+        let atlas = atlas();
+        let saved = crate::widgets::take();
+        crate::widgets::set_narrating(false);
+        crate::widgets::end_frame(9_020);
+        let rect = [50.0, 80.0, 60.0, 69.0];
+        let mut batch = HudBatch::scratch([640, 480]);
+        frame_button(
+            &mut batch,
+            &atlas,
+            rect,
+            &Text::literal("Generate New World"),
+            "gui/realms/new_world",
+            true,
+            false,
+            false,
+        );
+        crate::widgets::end_frame(9_021);
+
+        let buttons = crate::widgets::last();
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label, "Generate New World");
+        assert_eq!(
+            [buttons[0].x, buttons[0].y, buttons[0].w, buttons[0].h],
+            rect
+        );
+        assert_eq!(
+            crate::widgets::last_drawn_targets()
+                .iter()
+                .map(|target| target.rect)
+                .collect::<Vec<_>>(),
+            [rect]
+        );
+
+        crate::widgets::set_narrating(false);
+        crate::widgets::take_cursor();
+        crate::widgets::put(saved);
+    }
+
+    #[test]
     fn a_label_wider_than_its_widget_stays_inside_it() {
         let atlas = atlas();
         let label = Text::literal("Graphics API: Prefer Vulkan (Experimental)");
@@ -4385,6 +4600,74 @@ mod tests {
             panic!("no nine slice");
         };
         assert_eq!((frame.width, frame.border), (40, [6; 4]));
+    }
+    #[test]
+    fn a_removed_tooltip_sprite_draws_nothing_so_the_fills_take_over() {
+        let mut atlas = atlas();
+        let rect = sprite(16, 16);
+        for (background, frame) in [
+            (GuiSprite::Missing, GuiSprite::Missing),
+            (
+                GuiSprite::Missing,
+                GuiSprite::Present {
+                    rect,
+                    scaling: None,
+                },
+            ),
+            (
+                GuiSprite::Present {
+                    rect,
+                    scaling: None,
+                },
+                GuiSprite::Missing,
+            ),
+        ] {
+            atlas.gui.insert("tooltip/background".into(), background);
+            atlas.gui.insert("tooltip/frame".into(), frame);
+            let mut batch = HudBatch::scratch([640, 480]);
+            assert!(!tooltip_sprites(
+                &mut batch,
+                &atlas,
+                ["tooltip/background", "tooltip/frame"],
+                [20.0, 20.0, 50.0, 8.0]
+            ));
+            assert!(batch.vertices.is_empty());
+        }
+    }
+    #[test]
+    fn a_tooltip_box_draws_its_fills_when_the_default_frame_is_removed() {
+        let mut atlas = atlas();
+        atlas.gui.insert("tooltip/frame".into(), GuiSprite::Missing);
+        let mut batch = HudBatch::scratch([640, 480]);
+        tooltip_box_styled(&mut batch, &atlas, &[], None, [20.0, 20.0, 50.0, 8.0]);
+        assert_eq!(batch.vertices.len(), 7 * 6);
+    }
+    #[test]
+    fn a_tooltip_fill_box_leaves_its_four_inner_corner_pixels_background() {
+        let atlas = atlas();
+        for h in [8.0, 18.0, 40.0] {
+            let mut batch = HudBatch::scratch([640, 480]);
+            let (x, y, w) = (20.0, 30.0, 50.0);
+            tooltip_fills(&mut batch, &atlas, [x, y, w, h], [1, 2, 3]);
+            let q = quads(&batch);
+            let covers = |px: f32, py: f32, from: usize| {
+                q[from..]
+                    .iter()
+                    .any(|(r, _)| r[0] <= px && px < r[2] && r[1] <= py && py < r[3])
+            };
+            // Quads 0..3 are background; the border rows and side columns follow them.
+            for (px, py) in [
+                (x - 3.0, y - 3.0),
+                (x + w + 2.0, y - 3.0),
+                (x - 3.0, y + h + 2.0),
+                (x + w + 2.0, y + h + 2.0),
+            ] {
+                assert!(covers(px, py, 0), "background missing at {px},{py}");
+                assert!(!covers(px, py, 3), "border paints corner {px},{py}");
+            }
+            assert!(covers(x - 2.0, y - 3.0, 3) && covers(x + w + 1.0, y + h + 2.0, 3));
+            assert!(covers(x - 3.0, y - 2.0, 3) && covers(x + w + 2.0, y + h + 1.0, 3));
+        }
     }
     /// A tooltip style names its sprites as `TooltipRenderUtil` does, by GUI id;
     /// the box draws the background, then the frame, 12 pixels out from the contents, each

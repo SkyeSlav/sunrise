@@ -6,10 +6,35 @@ use sunrise_items::creative_catalog::{Catalog, Holders, TabContents};
 use sunrise_items::items::ItemStack;
 use sunrise_level::chunk::Chunk;
 
+/// This side's open use prediction and what mods wrote in it, which is not a stale click.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsePrediction {
+    pub sequence: i32,
+    pub click: [i32; 3],
+    pub wrote_click: bool,
+    pub wrote_main: bool,
+    pub wrote_off: bool,
+    pub dropped: bool,
+}
+
+impl UsePrediction {
+    pub fn wrote_hand(&self, hand: mod_api::Hand) -> bool {
+        match hand {
+            mod_api::Hand::Main => self.wrote_main,
+            mod_api::Hand::Off => self.wrote_off,
+        }
+    }
+}
+
 pub trait ModapiHooksSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
     #[inline(always)]
     fn side_has_remote(&self) -> bool {
         <Self::State as SideOps>::side_has_remote(self.side_state())
+    }
+
+    #[inline(always)]
+    fn side_use_prediction(&self) -> Option<UsePrediction> {
+        <Self::State as SideOps>::side_use_prediction(self.side_state())
     }
 
     fn side_fire_pending_block_entity_loads(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) {
@@ -61,6 +86,10 @@ pub trait ModapiHooksSideGameExt<'__sg>: crate::game::SideGame<'__sg> {
         <Self::State as SideOps>::side_player_capture(lp, self, uuid)
     }
 
+    fn side_click_sneaking(&mut self, lp: &crate::game::Turn<Self::TurnSide>) -> bool {
+        <Self::State as SideOps>::side_click_sneaking(lp, self)
+    }
+
     fn side_clicker(&mut self, lp: &mut crate::game::Turn<Self::TurnSide>) -> (u128, i32) {
         <Self::State as SideOps>::side_clicker(lp, self)
     }
@@ -100,6 +129,8 @@ pub trait SideOps: Sized + crate::game::HasTurn {
 
     fn side_has_remote(&self) -> bool;
 
+    fn side_use_prediction(&self) -> Option<UsePrediction>;
+
     fn side_fire_pending_block_entity_loads(
         lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,
@@ -129,6 +160,10 @@ pub trait SideOps: Sized + crate::game::HasTurn {
         game: &mut Self::Game<'_>,
         uuid: u128,
     ) -> Option<PlayerCapture>;
+    fn side_click_sneaking(
+        lp: &crate::game::Turn<Self::TurnSide>,
+        game: &mut Self::Game<'_>,
+    ) -> bool;
     fn side_clicker(
         lp: &mut crate::game::Turn<Self::TurnSide>,
         game: &mut Self::Game<'_>,

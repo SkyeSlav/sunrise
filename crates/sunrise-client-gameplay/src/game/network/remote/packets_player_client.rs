@@ -819,7 +819,8 @@ impl crate::game::ClientGame<'_> {
             );
         }
     }
-    /// `C::SetCursorItem`: its arms of `apply_packet`, guard and order kept.
+    /// `ClientPacketListener.handleSetCursorItem`: the tutorial always hears of
+    /// the item, but the creative screen owns the cursor and keeps its own stack.
     pub(in crate::game) fn apply_set_cursor_item_packet(
         &mut self,
         lp: &mut crate::game::ClientTurn,
@@ -827,7 +828,9 @@ impl crate::game::ClientGame<'_> {
     ) {
         let stack = self.to_stack(&p.item);
         self.tutorial_get_item(lp, stack.as_ref());
-        lp.common.pl.carried = stack;
+        if self.client.screen != Screen::Creative {
+            lp.common.pl.carried = stack;
+        }
     }
     /// `C::SetDisplayObjective`: its arms of `apply_packet`, guard and order kept.
     pub(in crate::game) fn apply_set_display_objective_packet(
@@ -930,24 +933,9 @@ impl crate::game::ClientGame<'_> {
         if let Ok(slot) = usize::try_from(p.slot) {
             self.remote_hand_slot_set(lp, slot, changed);
         }
-        match p.slot {
-            0..=35 => lp.common.pl.inventory[p.slot as usize] = stack,
-            36..=39 => lp.common.pl.armor[3 - (p.slot - 36) as usize] = stack,
-            // Inventory.EQUIPMENT_SLOT_MAPPING: SLOT_OFFHAND, SLOT_BODY_ARMOR, SLOT_SADDLE.
-            40 => lp.common.pl.offhand = stack,
-            41 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::BODY, stack);
-            }
-            42 => {
-                lp.common
-                    .pl
-                    .equipment
-                    .set(sunrise_items::equipment::SADDLE, stack);
-            }
-            _ => {}
+        // Inventory.setItem: a slot past the player's own is ignored.
+        if let Ok(slot) = u32::try_from(p.slot) {
+            self.client_set_inventory_slot(lp, slot, stack);
         }
         self.remote_synced_since(lp, &before);
     }
