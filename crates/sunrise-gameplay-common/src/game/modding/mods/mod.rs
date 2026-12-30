@@ -435,8 +435,6 @@ pub mod item_data_load;
 pub use item_data_load::{LoadRole, load_item_data};
 
 /// The built-in registries' names in ID order, with Sunrise's own data components.
-/// Custom names include both sync audiences so registration and item-data load
-/// treat server-only ids as known. Client registry sync still lists wire ids only.
 pub(in crate::game) fn builtin_registry_names(
     root: &Path,
 ) -> sunrise_game_data::Result<BTreeMap<String, Vec<String>>> {
@@ -446,7 +444,7 @@ pub(in crate::game) fn builtin_registry_names(
         .map(|(name, ids)| (name, ids.names))
         .collect();
     if let Some(types) = registries.get_mut("minecraft:data_component_type") {
-        types.extend(sunrise_protocol::item::custom::known_entries().map(str::to_owned));
+        types.extend(sunrise_protocol::item::custom::entries().map(|(_, name)| name.to_owned()));
     }
     Ok(registries)
 }
@@ -504,62 +502,9 @@ pub(in crate::game) fn builtin_registries(
     ))
 }
 
-/// Validate native component registrations and split them by sync audience.
-///
-/// Every id is checked against invalid ids, built-in component names and duplicates across
-/// both audiences, in registration order, so one id is registered once whatever its sync.
-/// Returns the client-synced ids that get wire IDs, the server-only ids that stay in the
-/// known registry without a wire id, and the ids that carry per-stack instance identity
-/// (either audience). Server-only ids persist, parse, and take part in defaults, ingredients
-/// and loot, but are never sent to a client.
-fn partition_component_registrations(
-    entries: Vec<(mod_api::ComponentType, &'static str)>,
-    builtin_names: &[String],
-) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
-    let mut seen =
-        sunrise_core::fast_hash::FxHashMap::<String, &'static str>::with_capacity_and_hasher(
-            entries.len(),
-            Default::default(),
-        ); // LOOKUP
-    let mut wire_names = Vec::with_capacity(entries.len());
-    let mut server_only = Vec::new();
-    let mut instance_identity = Vec::new();
-    for (reg, mod_id) in entries {
-        let id = reg.id;
-        if sunrise_core::identifier::Identifier::parse_namespaced(&id).is_none() {
-            return Err(format!(
-                "mod {mod_id}: invalid native component name {id:?}"
-            ));
-        }
-        if builtin_names.contains(&id) {
-            return Err(format!(
-                "mod {mod_id}: native component {id} conflicts with a built-in data component type"
-            ));
-        }
-        if let Some(first) = seen.insert(id.clone(), mod_id) {
-            return Err(format!(
-                "mod {mod_id}: duplicate native component {id} (already registered by mod {first})"
-            ));
-        }
-        if reg.per_stack_instance_identity {
-            instance_identity.push(id.clone());
-        }
-        if reg.sync == mod_api::ComponentSync::Clients {
-            wire_names.push(id);
-        } else {
-            server_only.push(id);
-        }
-    }
-    Ok((wire_names, server_only, instance_identity))
-}
-
 /// Freeze native component IDs before reading content or opening a connection.
-/// Client-synced types get wire IDs after the built-in component IDs; server-only
-/// types join the known registry without a wire ID, so they persist and parse but
-/// are never sent. With no mod registering any, nothing is installed, which every
-/// reader treats as no custom components, and `registries.json` isn't read.
-/// Server-only registrations alone still install the known registry; client sync
-/// stays off until a Clients type is present.
+/// With no mod registering any, nothing is installed, which every reader
+/// treats as no custom components, and `registries.json` isn't read.
 pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<()> {
     let mut entries = Vec::new();
     crate::game::native_hooks::native_component_types(&RegistrationContext::new(), &mut entries);
@@ -570,83 +515,54 @@ pub fn register_components(root: &std::path::Path) -> sunrise_game_data::Result<
     let types = builtin
         .get("minecraft:data_component_type")
         .ok_or("missing data component registry")?;
-    let registrations = entries
-        .into_iter()
-        .map(|entry| (entry.answer, entry.mod_id))
-        .collect();
-    let (names, server_only, instance_identity) =
-        partition_component_registrations(registrations, &types.names)?;
+    let mut seen =
+        sunrise_core::fast_hash::FxHashMap::<String, &'static str>::with_capacity_and_hasher(
+            entries.len(),
+            Default::default(),
+        ); // LOOKUP
+    let mut names = Vec::with_capacity(entries.len());
+    let mut instance_identity = Vec::new();
+    let mut shared = Vec::new();
+    let mut server_only = Vec::new();
+    let mut registered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let reg = entry.answer;
+        let id = reg.id.clone();
+        let mod_id = entry.mod_id;
+        let Some(component) = mod_api::ComponentId::new(&id) else {
+            return Err(format!("mod {mod_id}: invalid native component name {id:?}").into());
+        };
+        if types.names.contains(&id) {
+            return Err(format!(
+                "mod {mod_id}: native component {id} conflicts with a built-in data component type"
+            )
+            .into());
+        }
+        if let Some(first) = seen.insert(id.clone(), mod_id) {
+            return Err(format!(
+                "mod {mod_id}: duplicate native component {id} (already registered by mod {first})"
+            )
+            .into());
+        }
+        if reg.per_stack_instance_identity {
+            instance_identity.push(id.clone());
+        }
+        if reg.shared_value {
+            shared.push(component);
+        }
+        if reg.sync == mod_api::ComponentSync::ServerOnly {
+            server_only.push(id.clone());
+        }
+        registered.push(reg);
+        names.push(id);
+    }
     let first = i32::try_from(types.names.len())?;
     sunrise_protocol::item::custom::install(first, names, server_only)
         .map_err(|error| format!("invalid native component registration: {error}"))?;
     sunrise_items::item_data::install_instance_identity_components(instance_identity);
+    mod_api::__private::install_shared_components(shared);
+    sunrise_items::item_data::encoder_cache::install_component_types(registered);
     Ok(())
-}
-
-#[cfg(test)]
-mod component_partition_tests {
-    use super::partition_component_registrations;
-    use mod_api::ComponentType;
-
-    #[test]
-    fn server_only_is_validated_and_persisted_but_kept_off_the_wire() {
-        let entries = vec![
-            (ComponentType::new("mymod:synced"), "mymod"),
-            (ComponentType::new("mymod:secret").server_only(), "mymod"),
-            (
-                ComponentType::new("mymod:id")
-                    .server_only()
-                    .per_stack_instance_identity(),
-                "mymod",
-            ),
-            (
-                ComponentType::new("mymod:client_id").per_stack_instance_identity(),
-                "mymod",
-            ),
-        ];
-        let (wire_names, server_only, instance_identity) =
-            partition_component_registrations(entries, &[]).unwrap();
-        assert_eq!(
-            wire_names,
-            vec!["mymod:synced".to_owned(), "mymod:client_id".to_owned()]
-        );
-        assert_eq!(
-            server_only,
-            vec!["mymod:secret".to_owned(), "mymod:id".to_owned()]
-        );
-        assert_eq!(
-            instance_identity,
-            vec!["mymod:id".to_owned(), "mymod:client_id".to_owned()]
-        );
-    }
-
-    #[test]
-    fn a_duplicate_across_audiences_is_refused_naming_both_mods() {
-        let entries = vec![
-            (ComponentType::new("mymod:thing"), "mymod"),
-            (ComponentType::new("mymod:thing").server_only(), "othermod"),
-        ];
-        let error = partition_component_registrations(entries, &[]).unwrap_err();
-        assert_eq!(
-            error,
-            "mod othermod: duplicate native component mymod:thing (already registered by mod mymod)"
-        );
-    }
-
-    #[test]
-    fn invalid_and_built_in_colliding_ids_are_refused_by_name() {
-        let invalid = vec![(ComponentType::new("bare"), "mymod")];
-        let error = partition_component_registrations(invalid, &[]).unwrap_err();
-        assert_eq!(error, "mod mymod: invalid native component name \"bare\"");
-
-        let colliding = vec![(ComponentType::new("minecraft:damage"), "mymod")];
-        let error = partition_component_registrations(colliding, &["minecraft:damage".to_owned()])
-            .unwrap_err();
-        assert_eq!(
-            error,
-            "mod mymod: native component minecraft:damage conflicts with a built-in data component type"
-        );
-    }
 }
 
 /// Finish every once-only content declaration on the registration thread.
@@ -943,6 +859,52 @@ pub struct ContentOverlay {
     pub announce: bool,
     /// The accepted content-only mods, each with its version, for the worlds saved to record.
     pub content_mods: Vec<sunrise_sim::save::level_mods::ModRecord>,
+    /// What a saved world keeps while these mods are away ([`kept_names`]).
+    pub kept_names: Vec<String>,
+}
+
+/// The ids and namespaces of `mods`, and the `registered` components by their full name: a mod may
+/// register one in any namespace, another mod's too. A file a mod brings for another doesn't count,
+/// nor do the `shipped` mods, which put nothing in a world.
+fn kept_names<'a>(
+    mods: &[sunrise_sim::mod_content::ContentMod],
+    shipped: &[&str],
+    registered: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = mods
+        .iter()
+        .filter(|m| !shipped.contains(&m.id.as_str()))
+        .flat_map(|m| std::iter::once(&m.id).chain(&m.content.namespaces))
+        .cloned()
+        .chain(registered.map(str::to_owned))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(test)]
+mod kept_names_tests {
+    #[test]
+    fn a_mods_names_are_its_own_and_not_those_it_brings_files_for() {
+        let mut content = sunrise_mod_package::Content::declared("shop");
+        content.namespaces = vec!["shop".into(), "things".into()];
+        let of = |id: &str, content| sunrise_sim::mod_content::ContentMod {
+            id: id.into(),
+            content,
+            jars: Vec::new(),
+        };
+        let mods = [
+            of("shop", content),
+            of("pad", sunrise_mod_package::Content::declared("pad")),
+        ];
+        let registered = ["things:a", "pad:b", "gone:c"];
+        assert_eq!(
+            super::kept_names(&mods, &["pad"], registered.into_iter()),
+            ["gone:c", "pad:b", "shop", "things", "things:a"]
+        );
+        assert_eq!(super::kept_names(&[], &[], std::iter::empty()), [""; 0]);
+    }
 }
 
 /// A package's primary namespace is not an alias another layer can acquire.
@@ -1348,6 +1310,17 @@ pub(in crate::game) fn content_overlay_with_refusals(
             ));
         }
     }
+    let shipped: Vec<&str> = packages
+        .iter()
+        .map(|source| source.manifest)
+        .filter(|m| m.builtin && m.side == sunrise_mod_package::manifest::Side::Client)
+        .map(|m| m.id.as_str())
+        .collect();
+    let kept_names = kept_names(
+        &mods,
+        &shipped,
+        sunrise_protocol::item::custom::entries().map(|(_, name)| name),
+    );
     let cache = sunrise_level::logging::cache_dir();
     // Content admission and the live code-dispatch boundary jointly determine
     // what loaded. Namespaces and raw startup metadata cannot answer this.
@@ -1371,6 +1344,7 @@ pub(in crate::game) fn content_overlay_with_refusals(
         announced,
         announce,
         content_mods,
+        kept_names,
     })
 }
 
@@ -1486,6 +1460,7 @@ pub fn content_root_with(
     // What every level.dat saved from here on records, and what a world is checked against
     // before it opens (`level_mods`).
     sunrise_sim::save::level_mods::set_content_mods(Some(overlay.content_mods));
+    sunrise_sim::save::level_mods::set_namespaces(Some(overlay.kept_names));
     if overlay.root.prepared() != root {
         log::info!(
             "Sunrise: content from {} mod(s) in {}",

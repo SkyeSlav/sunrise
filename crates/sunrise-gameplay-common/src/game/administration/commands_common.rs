@@ -8,6 +8,7 @@ pub use sunrise_core::{
     version::{BUILD_TIME, DATA_VERSION, STABLE, VANILLA_VERSION, VERSION_ID},
 };
 pub use sunrise_game_data::text::{self, Style, Text};
+use sunrise_items::item_data::{self, encoder_cache::encoding_live};
 pub use sunrise_items::items::ItemStack;
 
 pub use sunrise_level::containers::BlockEntity;
@@ -507,17 +508,22 @@ pub trait CommandsCommonGameExt1<'__sg>: crate::game::SideGame<'__sg> {
         if s.count != 1 {
             shown["count"] = s.count.into();
         }
-        // ItemStackTemplate.fromNonEmptyStack keeps the stack's component patch.
-        // Packet encoding redacts server-only entries.
-        if let Some(patch) = sunrise_items::item_data::encode_components(s, self.items())
-            && !matches!(&patch, Tag::Compound(entries) if entries.is_empty())
-            && let Ok(components) = sunrise_core::json_nbt::tag_to_json(&patch)
-        {
+        // ItemStackTemplate.fromNonEmptyStack keeps the component patch, which is encoded when the text is written.
+        let live = encoding_live(|| item_data::encode_components(s, self.items()));
+        let write = live
+            .as_ref()
+            .and_then(|live| item_data::encode_components_when_written(s, self.items(), live));
+        let json = |patch: Option<Tag>| sunrise_core::json_nbt::tag_to_json(&patch?).ok();
+        if let Some(components) = json(live) {
             shown["components"] = components;
         }
-        wrapped
+        let name = wrapped
             .with_color(self.stack_rarity_color(s))
-            .with_component_fields(vec![("hover_event".into(), shown)])
+            .with_component_fields(vec![("hover_event".into(), shown)]);
+        match write {
+            Some(write) => name.written_as("/hover_event/components", move || json(write())),
+            None => name,
+        }
     }
 
     /// `ItemStack.getMaxStackSize`: the `max_stack_size` component, else the item's.

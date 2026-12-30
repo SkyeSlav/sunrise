@@ -77,13 +77,12 @@ impl ServerGame<'_> {
             return;
         }
         if self.server.players.actor_conn().is_some() {
-            let content = sunrise_sim::lan::data::component_nbt(&text.component());
             lp.pl
                 .out
                 .packets
                 .push(sunrise_protocol::packets::play::Clientbound::SystemChat(
                     sunrise_protocol::packets::play::SystemChat {
-                        content,
+                        content: sunrise_sim::lan::data::component_nbt(&text.written_component()),
                         overlay: false,
                     },
                 ));
