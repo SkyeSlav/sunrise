@@ -1,0 +1,13 @@
+ids = [
+    "type:EntityRenderPayload.Boat",
+    "type:BoatRenderState",
+    "type:BoatRenderState.hurt",
+    "type:BoatRenderState.damage",
+    "type:BoatRenderState.hurt_dir",
+    "type:BoatRenderState.bubble_angle",
+    "type:BoatRenderState.rowing_time",
+    "type:BoatRenderState.under_water",
+    "handle:EntityRenderState::boat",
+]
+why = "Boats, chest boats and rafts read the registered entity renderer table (#1296): the tagged EntityRenderPayload gains a Boat variant carrying BoatRenderState (hurt, damage, hurt_dir, bubble_angle, rowing_time, under_water) interpolated to the partial tick, and EntityRenderState::boat reads it. Per-type relaxed atomic flags keep unregistered boats off the table lock, with no clone or allocation. A registered renderer draws in place of the hull; an Err or panic falls back to the hull for that draw. The water patch stays route finishing with a fixed opaque mask source (the stock hull texture when sunrise/white is missing), and render-state modifiers run once per entity per frame on every outcome."
+migrate = "Additive public surface. Rebuild native mods against the new SDK; read the payload with EntityRenderState::boat(), and match EntityRenderPayload::Boat for a boat, chest boat or raft frame. Existing renderers need no changes."

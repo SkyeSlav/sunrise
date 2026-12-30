@@ -8,8 +8,10 @@
 //! (`ProjectileKind::Thrown`, by [`ThrownType::slot`]), the living types drawn as mobs (by
 //! their shared `MobType`, which the game's types never replace while it runs), whose renderer
 //! draws in place of the model and its vanilla layers, primed TNT (`minecraft:tnt`), experience
-//! orbs (`minecraft:experience_orb`), paintings (`minecraft:painting`), and item frames
-//! (`minecraft:item_frame`, `minecraft:glow_item_frame`), and a mod's general entity types (by
+//! orbs (`minecraft:experience_orb`), paintings (`minecraft:painting`), boats, chest boats and
+//! rafts (the 22 `minecraft:<wood>_boat`, `minecraft:<wood>_chest_boat`, `minecraft:bamboo_raft`
+//! and `minecraft:bamboo_chest_raft` types), and item frames (`minecraft:item_frame`,
+//! `minecraft:glow_item_frame`), and a mod's general entity types (by
 //! their slot in the frozen catalog, `general_type_catalog`). Each other entity family becomes a route
 //! of its own; until then a registration for one of its types is kept and the type keeps its
 //! drawing.
@@ -30,6 +32,7 @@ use std::{
     },
 };
 use sunrise_client::{block_entity_render::diffuse_lights, mesher::Vertex};
+use sunrise_gameplay_common::game::boats_common::{BOAT_SLOTS, any_boat_wood, boat_catalog_slot};
 use sunrise_gameplay_common::game::general::{GeneralTypeCatalog, general_type_catalog};
 use sunrise_level::fast_hash::FxHashMap;
 use sunrise_sim::{
@@ -86,6 +89,11 @@ static ANY_PAINTING: AtomicBool = AtomicBool::new(false);
 /// checks only this when none was registered, so the vanilla frame route stays off the table lock.
 static ANY_ITEM_FRAME: AtomicBool = AtomicBool::new(false);
 
+/// Whether the last load resolved a renderer for each boat, chest boat or raft catalog slot: a
+/// boat checks only its own slot's flag, so unregistered boats stay off the table lock and a
+/// registered variant does not send the other variants through it.
+static ANY_BOAT: [AtomicBool; BOAT_SLOTS] = [const { AtomicBool::new(false) }; BOAT_SLOTS];
+
 /// Whether the last load resolved a renderer for any general entity type: a frame checks only this
 /// when none was registered, so the general route stays off the table lock.
 static ANY_GENERAL: AtomicBool = AtomicBool::new(false);
@@ -137,6 +145,8 @@ pub struct EntityRendererTable {
     item_frame: Option<RegisteredEntityRenderer>,
     /// A glow item frame (`minecraft:glow_item_frame`).
     glow_item_frame: Option<RegisteredEntityRenderer>,
+    /// By the canonical boat catalog slot (`boat_catalog_slot`: wood, then chest).
+    boats: Vec<Option<RegisteredEntityRenderer>>,
     /// By the general type's slot in the frozen catalog (`GeneralTypeCatalog::slot`).
     general: Vec<Option<RegisteredEntityRenderer>>,
 }
@@ -162,6 +172,7 @@ impl EntityRendererTable {
             painting: None,
             item_frame: None,
             glow_item_frame: None,
+            boats: vec![None; BOAT_SLOTS],
             general: vec![None; general.len()],
         };
         let mut unknown = Vec::new();
@@ -183,6 +194,10 @@ impl EntityRendererTable {
                 table.item_frame = Some(renderer.clone());
             } else if id == GLOW_ITEM_FRAME {
                 table.glow_item_frame = Some(renderer.clone());
+            } else if let Some((wood, chest)) = any_boat_wood(id)
+                && let Some(slot) = boat_catalog_slot(wood, chest)
+            {
+                table.boats[slot] = Some(renderer.clone());
             } else if let Some(slot) = general.slot(id) {
                 table.general[slot] = Some(renderer.clone());
             } else if !known(id) {
@@ -237,6 +252,15 @@ impl EntityRendererTable {
         } else {
             self.item_frame.as_ref()
         }
+    }
+
+    /// The renderer of `wood`'s boat, chest boat or raft, when a mod registered one for it.
+    pub(in crate::game) fn boat(
+        &self,
+        wood: &str,
+        chest: bool,
+    ) -> Option<&RegisteredEntityRenderer> {
+        self.boats.get(boat_catalog_slot(wood, chest)?)?.as_ref()
     }
 }
 
@@ -316,6 +340,21 @@ pub(in crate::game) fn item_frame_renderer(glow: bool) -> Option<RegisteredEntit
         .cloned()
 }
 
+/// The renderer the last resource load resolved for `wood`'s boat, chest boat or raft, when a mod
+/// registered one: with none registered for that catalog slot, one flag check, with no lock.
+pub(in crate::game) fn boat_renderer(wood: &str, chest: bool) -> Option<RegisteredEntityRenderer> {
+    let slot = boat_catalog_slot(wood, chest)?;
+    if !ANY_BOAT[slot].load(Ordering::Relaxed) {
+        return None;
+    }
+    let table = TABLE.read().unwrap_or_else(PoisonError::into_inner);
+    table
+        .as_ref()?
+        .boat(wood, chest)
+        .filter(|r| r.is_enabled())
+        .cloned()
+}
+
 /// A frame's immutable renderer table. Capture it once, releasing the lock before calling mods.
 pub(in crate::game) fn general_renderers() -> Option<Arc<EntityRendererTable>> {
     if !ANY_GENERAL.load(Ordering::Relaxed) {
@@ -355,6 +394,7 @@ impl crate::game::ClientGame<'_> {
         let any_experience_orb = table.experience_orb.is_some();
         let any_painting = table.painting.is_some();
         let any_item_frame = table.item_frame.is_some() || table.glow_item_frame.is_some();
+        let any_boat: [bool; BOAT_SLOTS] = std::array::from_fn(|slot| table.boats[slot].is_some());
         let any_general = table.general.iter().any(Option::is_some);
         *TABLE.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(table));
         ANY_LIVING.store(any_living, Ordering::Relaxed);
@@ -362,6 +402,9 @@ impl crate::game::ClientGame<'_> {
         ANY_EXPERIENCE_ORB.store(any_experience_orb, Ordering::Relaxed);
         ANY_PAINTING.store(any_painting, Ordering::Relaxed);
         ANY_ITEM_FRAME.store(any_item_frame, Ordering::Relaxed);
+        for (flag, any) in ANY_BOAT.iter().zip(any_boat) {
+            flag.store(any, Ordering::Relaxed);
+        }
         ANY_GENERAL.store(any_general, Ordering::Relaxed);
         self.resolve_entity_layers(lp, &rows, registered);
         self.resolve_render_state_modifiers(&rows);
