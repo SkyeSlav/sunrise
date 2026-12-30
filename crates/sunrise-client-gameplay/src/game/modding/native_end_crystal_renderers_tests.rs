@@ -1,7 +1,9 @@
 //! `register_entity_renderers` for end crystals (#1296): a renderer registered for
-//! `minecraft:end_crystal` draws in place of the crystal, reading its base and beam state; with no
-//! renderer the crystal is unchanged; a failing renderer falls back to the crystal; missing stock
-//! assets never run modifiers or draw the respawn beam without a successful replacement.
+//! `minecraft:end_crystal` draws in place of the crystal, reading its base and beam state; a
+//! successful replacement draws the vanilla beam only when it calls `end_crystal_beam`, even
+//! without stock body assets; with no renderer the crystal is unchanged; a failing renderer falls
+//! back to the crystal; missing stock assets never run modifiers or draw the respawn beam without
+//! a successful replacement.
 use super::native_entity_renderers::{EntityRendererTable, RegisteredEntityRenderer};
 use crate::game::client_side::end_client::CrystalDrawFrame;
 use mod_api::__private::entity_types as vt;
@@ -31,16 +33,32 @@ fn raised_quad(draw: &mut dyn BlockEntityDrawContext, height: f32) {
 #[derive(Default)]
 struct Heard {
     state: Option<EntityRenderState>,
+    beam_returns: Vec<bool>,
 }
 
-struct Paint(Arc<Mutex<Heard>>);
+const PAINT_CALL_TWICE: u32 = 1;
+const PAINT_CALL_ONCE: u32 = 2;
+
+struct Paint {
+    heard: Arc<Mutex<Heard>>,
+    mode: Arc<AtomicU32>,
+}
 impl EntityRenderer for Paint {
     fn submit(
         &self,
         entity: &EntityRenderState,
         draw: &mut dyn BlockEntityDrawContext,
     ) -> Result<(), String> {
-        self.0.lock().unwrap().state = Some(entity.clone());
+        let calls = match self.mode.load(Ordering::Relaxed) {
+            PAINT_CALL_TWICE => 2,
+            PAINT_CALL_ONCE => 1,
+            _ => 0,
+        };
+        let returns: Vec<bool> = (0..calls).map(|_| draw.end_crystal_beam()).collect();
+        let mut heard = self.heard.lock().unwrap();
+        heard.state = Some(entity.clone());
+        heard.beam_returns.extend(returns);
+        drop(heard);
         raised_quad(draw, 100.0);
         Ok(())
     }
@@ -67,6 +85,7 @@ impl EntityRenderer for Flaky {
             .end_crystal()
             .is_some_and(|c| c.beam_target == Some([7, 7, 7]));
         if first || sentinel {
+            draw.end_crystal_beam();
             return Err("refused this frame".into());
         }
         Ok(())
@@ -233,6 +252,7 @@ fn expected_crystal(
 
 struct Scene {
     heard: Arc<Mutex<Heard>>,
+    paint_mode: Arc<AtomicU32>,
     flaky: Arc<Flaky>,
     modifier_calls: Arc<AtomicU32>,
     modifier_seen: Arc<Mutex<Option<(bool, Option<[i32; 3]>)>>>,
@@ -258,6 +278,7 @@ fn in_scene(
     }
     let scene = Scene {
         heard: Arc::new(Mutex::new(Heard::default())),
+        paint_mode: Arc::new(AtomicU32::new(0)),
         flaky: Arc::new(Flaky::default()),
         modifier_calls: Arc::new(AtomicU32::new(0)),
         modifier_seen: Arc::new(Mutex::new(None)),
@@ -268,6 +289,7 @@ fn in_scene(
     };
     struct CallScene {
         heard: Arc<Mutex<Heard>>,
+        paint_mode: Arc<AtomicU32>,
         modifier: CrystalModifier,
     }
     #[mod_api::__subscriptions]
@@ -279,7 +301,10 @@ fn in_scene(
         ) {
             event.renderers.register(
                 "minecraft:end_crystal".into(),
-                Arc::new(Paint(self.heard.clone())),
+                Arc::new(Paint {
+                    heard: self.heard.clone(),
+                    mode: self.paint_mode.clone(),
+                }),
             );
         }
         fn register_render_state_modifiers(
@@ -373,6 +398,7 @@ fn in_scene(
             "scene",
             Box::new(CallScene {
                 heard: scene.heard.clone(),
+                paint_mode: scene.paint_mode.clone(),
                 modifier: modifier(),
             }),
         )
@@ -444,17 +470,16 @@ fn a_registered_end_crystal_draws_its_renderer_in_place_of_the_crystal() {
                 .iter()
                 .filter(|v| !is_beam(v) && (100.0..=101.0).contains(&above(v)))
                 .collect();
-            assert_eq!(
-                raised.len(),
-                4,
-                "only the renderer quad and beam: {drawn:?}"
-            );
+            assert_eq!(raised.len(), 4, "only the renderer quad: {drawn:?}");
             for v in &raised {
                 assert!((0.0..=1.0).contains(&v.pos[0]), "quad x at the pose: {v:?}");
                 assert_eq!(v.pos[2], -4.0, "quad z at the pose: {v:?}");
                 assert!(!bright(v), "renderer vertices stay un-brightened: {v:?}");
             }
-            assert!(drawn.iter().any(is_beam), "the respawn beam stays vanilla");
+            assert!(
+                drawn.iter().all(|v| !is_beam(v)),
+                "a successful replacement draws no beam without calling end_crystal_beam"
+            );
             assert!(
                 witnesses
                     .iter()
@@ -521,6 +546,88 @@ fn a_registered_end_crystal_draws_its_renderer_in_place_of_the_crystal() {
             let payload = state.end_crystal().copied().expect("end crystal payload");
             assert!(!payload.show_bottom);
             assert_eq!(payload.beam_target, None);
+
+            scene.paint_mode.store(PAINT_CALL_ONCE, Ordering::Relaxed);
+            let (single, _) = crystal_frame(
+                game,
+                lp,
+                101,
+                make_crystal(Some(BEAM_TARGET), true, 6),
+                Assets::Full,
+                CAMERA,
+            );
+            let single_beam = single.iter().filter(|v| is_beam(v)).count();
+            assert!(single_beam > 0, "asking for the beam draws it: {single:?}");
+            assert_eq!(
+                std::mem::take(&mut scene.heard.lock().unwrap().beam_returns),
+                vec![true],
+                "the beam was drawn once"
+            );
+            assert_eq!(scene.modifier_calls.load(Ordering::Relaxed), 2);
+
+            scene.paint_mode.store(PAINT_CALL_TWICE, Ordering::Relaxed);
+            let (double, _) = crystal_frame(
+                game,
+                lp,
+                102,
+                make_crystal(Some(BEAM_TARGET), true, 6),
+                Assets::Full,
+                CAMERA,
+            );
+            assert_eq!(
+                double.iter().filter(|v| is_beam(v)).count(),
+                single_beam,
+                "calling end_crystal_beam twice still draws exactly one beam: {double:?}"
+            );
+            assert_eq!(
+                std::mem::take(&mut scene.heard.lock().unwrap().beam_returns),
+                vec![true, true],
+                "both beams requests succeeded"
+            );
+            assert_eq!(scene.modifier_calls.load(Ordering::Relaxed), 3);
+
+            scene.paint_mode.store(PAINT_CALL_ONCE, Ordering::Relaxed);
+            let (no_target, _) = crystal_frame(
+                game,
+                lp,
+                103,
+                make_crystal(None, true, 6),
+                Assets::Full,
+                CAMERA,
+            );
+            assert!(
+                no_target.iter().all(|v| !is_beam(v)),
+                "no beam target draws no beam: {no_target:?}"
+            );
+            assert_eq!(
+                std::mem::take(&mut scene.heard.lock().unwrap().beam_returns),
+                vec![false],
+                "end_crystal_beam refuses without a beam target"
+            );
+            assert_eq!(scene.modifier_calls.load(Ordering::Relaxed), 4);
+
+            let (beam_without_model, _) = crystal_frame(
+                game,
+                lp,
+                104,
+                make_crystal(Some(BEAM_TARGET), true, 6),
+                Assets::NoModel,
+                CAMERA,
+            );
+            assert!(
+                beam_without_model.iter().any(is_beam),
+                "a successful replacement draws the beam without stock assets: {beam_without_model:?}"
+            );
+            assert_eq!(
+                std::mem::take(&mut scene.heard.lock().unwrap().beam_returns),
+                vec![true],
+                "end_crystal_beam succeeds without stock assets"
+            );
+            assert_eq!(
+                scene.modifier_calls.load(Ordering::Relaxed),
+                4,
+                "missing stock assets do not run modifiers"
+            );
         },
     );
 }
@@ -531,14 +638,9 @@ fn a_failed_end_crystal_renderer_falls_back_to_the_crystal_for_that_frame_only()
     in_scene(
         "a_failed_end_crystal_renderer_falls_back_to_the_crystal_for_that_frame_only",
         |game, lp, scene| {
-            let (drawn, witnesses) = crystal_frame(
-                game,
-                lp,
-                93,
-                make_crystal(Some(BEAM_TARGET), true, 6),
-                Assets::Full,
-                CAMERA,
-            );
+            let crystal = make_crystal(Some(BEAM_TARGET), true, 6);
+            let (drawn, witnesses) =
+                crystal_frame(game, lp, 93, crystal.clone(), Assets::Full, CAMERA);
             assert!(drawn.iter().any(is_beam), "the fallback keeps the beam");
             let body: Vec<_> = drawn.iter().filter(|v| !is_beam(v)).collect();
             assert!(!body.is_empty(), "the fallback draws the crystal");
@@ -549,6 +651,11 @@ fn a_failed_end_crystal_renderer_falls_back_to_the_crystal_for_that_frame_only()
             assert!(
                 body.iter().all(|v| bright(v)),
                 "vanilla body keeps HDR BRIGHT"
+            );
+            assert_eq!(
+                body_verts(&drawn),
+                verts(&expected_crystal(game, lp, &crystal, CAMERA)),
+                "the fallback body is the vanilla crystal"
             );
             assert_eq!(scene.flaky.calls(), 1);
             assert_eq!(scene.modifier_calls.load(Ordering::Relaxed), 1);
@@ -583,8 +690,8 @@ fn a_failed_end_crystal_renderer_falls_back_to_the_crystal_for_that_frame_only()
                 "mod vertices stay un-brightened"
             );
             assert!(
-                drawn.iter().any(is_beam),
-                "the successful replacement keeps the beam"
+                drawn.iter().all(|v| !is_beam(v)),
+                "the successful replacement draws no beam without calling end_crystal_beam"
             );
             assert_eq!(scene.modifier_calls.load(Ordering::Relaxed), 2);
             assert!(

@@ -198,7 +198,18 @@ impl crate::game::ClientGame<'_> {
             ))
             .build()
         };
+        // Only a replacement renderer can invoke the beam, so the sprite
+        // lookup stays off the unregistered path.
+        let has_beam = resolved.is_some()
+            && crystal.beam.is_some()
+            && self
+                .client
+                .gui
+                .atlas
+                .sprites
+                .contains_key("entity/end_crystal/end_crystal_beam");
         let mut drew_mod = false;
+        let mut beam_requested = false;
         if let Some(resolved) = resolved.as_ref() {
             let mut entity = make_state();
             // Modifiers run only with vanilla assets; a failed missing-asset replacement leaves them unrun.
@@ -211,7 +222,7 @@ impl crate::game::ClientGame<'_> {
                     &mut entity,
                 );
             }
-            if self.mod_entity_renderer_geometry_prepared(
+            let (drew, requested) = self.mod_entity_renderer_geometry_prepared_with_beam(
                 lp,
                 resolved,
                 &entity,
@@ -222,9 +233,12 @@ impl crate::game::ClientGame<'_> {
                 None,
                 block,
                 packed,
+                has_beam,
                 out,
-            ) {
+            );
+            if drew {
                 drew_mod = true;
+                beam_requested = requested;
                 #[cfg(any(test, feature = "test-support"))]
                 super::native_render_pair_tests::witness_body(id, start, out.len());
             }
@@ -265,8 +279,8 @@ impl crate::game::ClientGame<'_> {
             #[cfg(any(test, feature = "test-support"))]
             super::native_render_pair_tests::witness_body(id, start, out.len());
         }
-        if (drew_mod || has_assets)
-            && let Some(target) = crystal.beam
+        if let Some(target) = crystal.beam
+            && (beam_requested || (!drew_mod && has_assets))
         {
             // The beam from the target's centre up to the bobbing crystal.
             let from = glam::DVec3::new(

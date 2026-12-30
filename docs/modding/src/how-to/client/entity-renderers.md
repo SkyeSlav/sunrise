@@ -182,12 +182,17 @@ position, not interpolated and not turned (an end crystal has no interpolation h
 | `show_bottom` | `showBottom`: the bedrock base under the crystal shows. |
 | `beam_target` | The beam's target block (`beamTarget`), when the crystal has one. |
 
-The renderer replaces the crystal body only. The beam to `beam_target` stays vanilla and draws
-whether or not a renderer replaces the crystal or fails, when the stock model and sprite are
-present. HDR bright marking is vanilla-only and does not brighten mod vertices. A failed renderer
-falls back to the vanilla crystal. A registered renderer is asked even when the stock model or
-sprite is missing, but an unregistered or failed replacement then runs no render-state modifiers
-and draws no respawn beam.
+The renderer replaces the crystal body and owns the respawn beam. Vanilla's beam to `beam_target`
+draws only when the renderer calls `draw.end_crystal_beam()` in `submit`: it is submitted after
+everything the renderer drew through the context, once however many times it is called, and a call
+answers `false` when the crystal has no `beam_target`, when the beam sprite is missing, or when the
+draw is not an end crystal replacement's. A renderer may draw its own beam instead or none. A
+registered renderer is asked even when the stock model or sprite is missing; render-state modifiers
+do not run then, so it receives unmodified state, and it may still invoke the vanilla beam. An
+unregistered draw or a failed replacement with the stock model or sprite missing draws no body and
+no beam and runs no modifiers. A failed replacement with the assets present falls back to the
+vanilla body and beam for that frame, rolling back any beam request with the rest of its draw. HDR
+bright marking is vanilla-only and does not brighten mod vertices.
 
 A living renderer replaces the type's whole renderer: its model and its vanilla layers (armour, held
 items, a worn head), as a NeoForge `LivingEntityRenderer` does. Vanilla's turn, scale and death
@@ -264,11 +269,16 @@ Registered renderers draw these routes:
   `item_frame()`. `age` is the unsaved `Entity.tickCount` plus the partial tick. Yaw and pitch
   follow `ItemFrame.setDirection` and are not interpolated (it has no previous rotation).
   Without a renderer, that geometry is unchanged.
-- end crystals (`minecraft:end_crystal`): the renderer draws instead of the crystal body, and reads
-  `end_crystal()`. `age` is the crystal's own time plus the partial tick; yaw and pitch are 0. The
-  pose stack starts at the crystal's current stored position, not interpolated, not turned. The
-  beam stays vanilla; missing stock model or sprite gates the unregistered and failed paths. Without
-  a renderer, the crystal body is unchanged.
+- end crystals (`minecraft:end_crystal`): the renderer draws instead of the crystal body and owns
+  the respawn beam, and reads `end_crystal()`. `age` is the crystal's own time plus the partial
+  tick; yaw and pitch are 0. The pose stack starts at the crystal's current stored position, not
+  interpolated, not turned. Vanilla's beam draws only when the renderer calls
+  `draw.end_crystal_beam()`, submitted after the renderer's geometry, once, and rolled back with
+  the draw on `Err` or panic; a renderer may draw its own beam instead or none. A registered
+  renderer is asked even with the stock model or sprite missing, receiving unmodified state since
+  modifiers do not run then, and may still invoke the vanilla beam; unregistered or failed
+  replacement with missing stock assets draws no body and no beam and runs no modifiers. Without
+  a renderer, the crystal body and beam are unchanged.
 
 Registrations for other known entity families, including boats, displays, vanilla projectiles, the
 player (whose model goes by its skin), the armour stand and the ender dragon (which draw through

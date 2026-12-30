@@ -486,8 +486,45 @@ impl crate::game::ClientGame<'_> {
         light: u32,
         out: &mut Vec<Vertex>,
     ) -> bool {
+        self.mod_entity_renderer_geometry_prepared_with_beam(
+            lp,
+            resolved,
+            entity,
+            entity_type,
+            at,
+            world_origin,
+            camera,
+            explicit_view,
+            block,
+            light,
+            false,
+            out,
+        )
+        .0
+    }
+
+    /// Submits an already-extracted (and modifier-projected) [`EntityRenderState`] to `resolved`
+    /// without re-running render-state modifiers, offering the vanilla end crystal respawn beam
+    /// when `end_crystal_beam` is true. Returns whether it drew and whether the beam was
+    /// requested.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game) fn mod_entity_renderer_geometry_prepared_with_beam(
+        &self,
+        lp: &crate::game::ClientTurn,
+        resolved: &RegisteredEntityRenderer,
+        entity: &EntityRenderState,
+        entity_type: &str,
+        at: DVec3,
+        world_origin: Option<DVec3>,
+        camera: DVec3,
+        explicit_view: Option<&mod_api::WorldRenderView<'_>>,
+        block: [i32; 3],
+        light: u32,
+        end_crystal_beam: bool,
+        out: &mut Vec<Vertex>,
+    ) -> (bool, bool) {
         let pose = Mat4::from_translation(at.as_vec3());
-        self.guarded_entity_draw(
+        self.guarded_entity_draw_with_beam(
             lp,
             resolved.owner.as_ref(),
             "entity renderer",
@@ -501,6 +538,7 @@ impl crate::game::ClientGame<'_> {
             camera,
             explicit_view,
             out,
+            end_crystal_beam,
             |draw| resolved.renderer.submit(entity, draw),
         )
     }
@@ -530,8 +568,47 @@ impl crate::game::ClientGame<'_> {
         out: &mut Vec<Vertex>,
         submit: impl FnOnce(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
     ) -> bool {
+        self.guarded_entity_draw_with_beam(
+            lp,
+            owner,
+            kind,
+            operation,
+            partial,
+            entity_type,
+            block,
+            pose,
+            light,
+            world_origin,
+            camera,
+            explicit_view,
+            out,
+            false,
+            submit,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn guarded_entity_draw_with_beam(
+        &self,
+        lp: &crate::game::ClientTurn,
+        owner: Option<&CallbackOwner>,
+        kind: &'static str,
+        operation: &'static str,
+        partial: f32,
+        entity_type: &str,
+        block: [i32; 3],
+        pose: Mat4,
+        light: u32,
+        world_origin: Option<DVec3>,
+        camera: DVec3,
+        explicit_view: Option<&mod_api::WorldRenderView<'_>>,
+        out: &mut Vec<Vertex>,
+        end_crystal_beam: bool,
+        submit: impl FnOnce(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
+    ) -> (bool, bool) {
         if owner.is_some_and(|owner| !owner.is_enabled()) {
-            return false;
+            return (false, false);
         }
         let start = out.len();
         self.with_world_view(lp, camera, partial, explicit_view, |view| {
@@ -544,6 +621,9 @@ impl crate::game::ClientGame<'_> {
                 std::mem::take(out),
             )
             .with_submit_rules(self.entity_draw_rules());
+            if end_crystal_beam {
+                surface = surface.with_end_crystal_beam();
+            }
             if world_origin.is_some() {
                 surface.track_entity_local_light_pose();
             }
@@ -564,8 +644,9 @@ impl crate::game::ClientGame<'_> {
                         origin,
                         light_at: &light_at,
                     });
+                    let beam_requested = surface.end_crystal_beam_requested();
                     *out = surface.into_vertices_with_light(level.as_ref());
-                    true
+                    (true, beam_requested)
                 }
                 Ok(Err(error)) => {
                     *out = surface.into_vertices();
@@ -584,7 +665,7 @@ impl crate::game::ClientGame<'_> {
                             "Sunrise: {kind} for {entity_type} failed ({error}); skipping this draw"
                         ),
                     }
-                    false
+                    (false, false)
                 }
                 Err(error) => {
                     *out = surface.into_vertices();
@@ -599,7 +680,7 @@ impl crate::game::ClientGame<'_> {
                             "Sunrise: {kind} for {entity_type} panicked ({error}); skipping this draw"
                         );
                     }
-                    false
+                    (false, false)
                 }
             }
         })

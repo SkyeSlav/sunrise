@@ -388,7 +388,10 @@ pub struct ItemFrameRenderState {
 pub struct EndCrystalRenderState {
     /// `showBottom`: the bedrock base under the crystal shows.
     pub show_bottom: bool,
-    /// The beam's target block (`beamTarget`), when the crystal has one; the beam itself stays vanilla.
+    /// The beam's target block (`beamTarget`), when the crystal has one. The replacement renderer
+    /// owns the beam: vanilla's beam draws only when the renderer calls
+    /// [`BlockEntityDrawContext::end_crystal_beam`], and the renderer may draw its own beam instead
+    /// or none.
     pub beam_target: Option<[i32; 3]>,
 }
 
