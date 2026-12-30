@@ -380,7 +380,7 @@ impl<'a> MaterialDecodeScope<'a> {
         self
     }
     /// A condition type's scope: nested rule decode refuses at load.
-    pub(super) fn from_condition(mut self) -> Self {
+    pub(super) fn mark_from_condition(mut self) -> Self {
         self.from_condition = true;
         self
     }

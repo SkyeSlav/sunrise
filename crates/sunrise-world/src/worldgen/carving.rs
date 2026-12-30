@@ -63,7 +63,7 @@ impl CarvingBlocks {
 /// remembers grass/mycelium even if its aquifer returns no replacement. Exposed
 /// dirt below subsequent carved cells is restored through `top_material`.
 /// Earlier writes, aquifer state and fluid postprocessing survive later errors.
-pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
+pub fn apply_carving_mask<R, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     mask: &CarvingMask,
     rule: MaterialRule,
@@ -73,7 +73,7 @@ pub fn apply_carving_mask<R: RandomSource, S: MaterialSurfaceQueries, B: Terrain
     filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R: Send + 'static,
+    R: RandomSource + Send + 'static,
     R::Positional: Clone + Send + 'static,
 {
     apply_carving_mask_shared(
@@ -82,11 +82,7 @@ where
 }
 /// `apply_carving_mask` with the rule compiled once for the chunks `shared`
 /// serves (`MaterialConditions::add_shared_rule`).
-pub fn apply_carving_mask_shared<
-    R: RandomSource,
-    S: MaterialSurfaceQueries,
-    B: TerrainBlockStates,
->(
+pub fn apply_carving_mask_shared<R, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     mask: &CarvingMask,
     rule: &MaterialRule,
@@ -97,7 +93,7 @@ pub fn apply_carving_mask_shared<
     filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R: Send + 'static,
+    R: RandomSource + Send + 'static,
     R::Positional: Clone + Send + 'static,
 {
     if mask.is_empty() {
@@ -139,7 +135,7 @@ where
     worker.finish_shared(shared);
     result
 }
-fn carve_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
+fn carve_columns<R, S: MaterialSurfaceQueries, B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     mask: &CarvingMask,
     rule: &MaterialRule,
@@ -151,7 +147,7 @@ fn carve_columns<R: RandomSource, S: MaterialSurfaceQueries, B: TerrainBlockStat
     mut filter: impl FnMut([i32; 3]) -> bool,
 ) -> Result<(), SurfaceError>
 where
-    R: Send + 'static,
+    R: RandomSource + Send + 'static,
     R::Positional: Clone + Send + 'static,
 {
     let rule = worker.add_shared_rule(rule, shared)?;

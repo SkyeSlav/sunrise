@@ -421,9 +421,7 @@ impl MaterialCompileContext for CompileView<'_> {
                 message_error("nested material condition payload is not an engine condition")
             })?;
         let compiled = self.inner.condition(condition).map_err(material_error)?;
-        Ok(CompiledMaterialCondition::from_payload(
-            Box::new(compiled),
-        ))
+        Ok(CompiledMaterialCondition::from_payload(Box::new(compiled)))
     }
     fn rule(&mut self, rule: &MaterialRuleRef) -> Result<CompiledMaterialRule, MaterialRuleError> {
         let payload = mod_api::__private::material_rule_payload(rule);
@@ -431,9 +429,7 @@ impl MaterialCompileContext for CompileView<'_> {
             .downcast_ref::<Arc<EngineRule>>()
             .ok_or_else(|| message_error("nested material rule payload is not an engine rule"))?;
         let compiled = self.inner.rule(rule).map_err(material_error)?;
-        Ok(CompiledMaterialRule::from_payload(Box::new(
-            compiled,
-        )))
+        Ok(CompiledMaterialRule::from_payload(Box::new(compiled)))
     }
     fn sea_level(&self) -> i32 {
         self.inner.sea_level()

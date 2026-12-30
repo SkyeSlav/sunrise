@@ -391,7 +391,7 @@ impl ConditionSession<'_> {
             other => {
                 let value: serde_json::Value = serde_json::from_str(raw.get())?;
                 let scope = super::mod_types::MaterialDecodeScope::new(None, Some(self), None)
-                    .from_condition()
+                    .mark_from_condition()
                     .with_depth(depth + 1);
                 return super::mod_types::decode_mod_condition(other, &value, &scope);
             }
